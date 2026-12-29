@@ -7,7 +7,6 @@ use fx_core::ops::Resolution;
 use std::cell::Cell;
 use std::fs;
 use std::os::windows::fs::OpenOptionsExt;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 /// (moving, to another volume)
@@ -69,7 +68,7 @@ fn an_unrecognisable_alias_does_not_cost_the_only_copy() {
     junction(&d.join("alias"), &d.join("real"));
     // An empty folder has nothing in it that could be compared.
     fs::create_dir(d.join("real/empty")).unwrap();
-    held::ALIAS.store(true, Ordering::Relaxed);
+    *held::ALIAS.lock() = Some(real(&d));
     let shared = Arc::new(Shared::new(Arc::default(), Arc::default(), quiet()));
     let worker = std::thread::spawn({
         let (shared, source, dest) = (shared.clone(), d.join("real"), d.join("alias"));
@@ -89,7 +88,7 @@ fn an_unrecognisable_alias_does_not_cost_the_only_copy() {
         }
         std::thread::sleep(Duration::from_millis(1));
     }
-    held::ALIAS.store(false, Ordering::Relaxed);
+    *held::ALIAS.lock() = None;
     let out = worker.join().unwrap();
     assert!(out.records.is_empty() && out.errors.len() == 1, "{out:?}");
     assert_eq!(
@@ -508,4 +507,446 @@ fn large_files() {
             }
         }
     }
+}
+
+fn deny(path: &Path, what: &str) {
+    assert!(tool(
+        "icacls",
+        &[path.to_str().unwrap(), "/deny", &format!("*S-1-1-0:{what}")]
+    ));
+}
+fn reset(path: &Path) {
+    tool("icacls", &[path.to_str().unwrap(), "/reset"]);
+}
+fn case_matters_in(folder: &Path) -> bool {
+    let done = tool(
+        "fsutil",
+        &[
+            "file",
+            "setCaseSensitiveInfo",
+            folder.to_str().unwrap(),
+            "enable",
+        ],
+    );
+    if !done {
+        println!("case-sensitive folders are not available: not tested");
+    }
+    done
+}
+
+/// The name is taken, but by whom may not be seen.
+#[test]
+fn unreadable_targets_are_reported() {
+    for (moving, far) in WAYS {
+        for folder in [false, true] {
+            let (_t, d) = temp();
+            let source = if folder {
+                write(&d.join("s/f/inside"), "new");
+                d.join("s/f")
+            } else {
+                write(&d.join("s/f"), "new")
+            };
+            let target = write(&d.join("t/f"), "old");
+            deny(&target, "(RA)");
+            deny(&d.join("t"), "(RD)");
+            let start = Instant::now();
+            let (out, _) = answered(transfer(moving, &[&source], &d.join("t")), far, |_| {
+                Resolution::KeepBoth
+            });
+            reset(&d.join("t"));
+            reset(&target);
+            assert!(start.elapsed() < Duration::from_secs(5));
+            assert!(
+                out.records.is_empty() && out.errors.len() == 1 && !out.not_undoable,
+                "{moving} {far}: {out:?}"
+            );
+            assert!(source.exists() && read(&target) == "old");
+        }
+    }
+}
+
+/// Different items whose names could be taken for the same, both selected.
+#[test]
+fn no_selected_item_is_forgotten() {
+    for (what, a, b) in [
+        ("case", "a.txt", "A.txt"),
+        ("kelvin", "k.txt", "\u{212A}.txt"),
+        ("sharp s", "\u{df}.txt", "\u{1E9E}.txt"),
+        ("ohm", "\u{3c9}.txt", "\u{2126}.txt"),
+    ] {
+        for op in 0..6 {
+            let (_t, d) = temp();
+            fs::create_dir(d.join("s")).unwrap();
+            fs::create_dir(d.join("t")).unwrap();
+            // In odd rounds case matters at the destination as well.
+            if what == "case"
+                && !(case_matters_in(&d.join("s"))
+                    && (op % 2 == 0 || case_matters_in(&d.join("t"))))
+            {
+                break;
+            }
+            let (a, b) = (
+                write(&d.join("s").join(a), "first"),
+                write(&d.join("s").join(b), "second"),
+            );
+            assert_eq!(names(&d.join("s")).len(), 2, "{what}");
+            let (request, far, expected) = match op {
+                0 | 1 => (copy(&[&a, &b], &d.join("t"), false), false, (2, 2)),
+                2 | 3 => (mv(&[&a, &b], &d.join("t"), false), true, (0, 2)),
+                4 => (mv(&[&a, &b], &d.join("t"), false), false, (0, 2)),
+                _ => (
+                    OpRequest::Delete {
+                        paths: vec![a, b],
+                        permanent: true,
+                    },
+                    false,
+                    (0, 0),
+                ),
+            };
+            let (out, asked) = answered(request, far, |_| Resolution::KeepBoth);
+            assert_eq!(
+                (names(&d.join("s")).len(), names(&d.join("t")).len()),
+                expected,
+                "{what} {op} {out:?}"
+            );
+            assert_eq!(
+                asked.len(),
+                usize::from(what == "case" && op % 2 == 0),
+                "{what} {op}"
+            );
+            assert!(
+                out.errors.is_empty() && out.records.len() == 2,
+                "{what} {op} {out:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn folders_that_differ_in_case_are_different() {
+    let (_t, d) = temp();
+    fs::create_dir(d.join("s")).unwrap();
+    fs::create_dir(d.join("t")).unwrap();
+    if !case_matters_in(&d.join("s")) {
+        return;
+    }
+    let inside = write(&d.join("s/f/x"), "x");
+    fs::create_dir(d.join("s/F")).unwrap();
+    // "x" is not inside the other selected folder.
+    let out = run(mv(&[&d.join("s/F"), &inside], &d.join("t"), false));
+    assert!(
+        out.errors.is_empty() && names(&d.join("t")) == ["F", "x"],
+        "{out:?}"
+    );
+    // Nor is "f" the folder "F" itself.
+    fs::rename(d.join("t/F"), d.join("s/F")).unwrap();
+    let out = run(mv(&[&d.join("s/f")], &d.join("s/F"), false));
+    assert!(out.errors.is_empty() && d.join("s/F/f").is_dir(), "{out:?}");
+    // But the same path written differently is, and a folder never goes into itself.
+    write(&d.join("plain/y"), "y");
+    let out = run(mv(&[&d.join("plain")], &d.join("PLAIN"), false));
+    assert!(
+        out.errors.len() == 1 && d.join("plain/y").exists(),
+        "{out:?}"
+    );
+    let twice = [d.join("plain/y"), d.join("PLAIN/Y")];
+    let out = run(copy(&[&twice[0], &twice[1]], &d.join("t"), false));
+    assert!(out.errors.is_empty() && out.records.len() == 1, "{out:?}");
+    // Renaming one leaves the other alone.
+    write(&d.join("s/n"), "small");
+    write(&d.join("s/N"), "capital");
+    let out = run(OpRequest::Rename {
+        renames: vec![(d.join("s/n"), "N".into()), (d.join("s/N"), "m".into())],
+    });
+    assert!(out.errors.len() == 1 && out.records.len() == 1, "{out:?}");
+    assert_eq!(
+        (read(d.join("s/n")), read(d.join("s/m"))),
+        ("small".into(), "capital".into())
+    );
+}
+
+/// A selected link does not take along what is reached through it.
+#[test]
+fn items_behind_a_selected_link_are_not_forgotten() {
+    let (_t, d) = temp();
+    write(&d.join("real/f"), "f");
+    fs::create_dir(d.join("t")).unwrap();
+    junction(&d.join("link"), &d.join("real"));
+    let out = run(mv(
+        &[&d.join("link/f"), &d.join("link")],
+        &d.join("t"),
+        false,
+    ));
+    assert!(
+        out.errors.is_empty() && names(&d.join("t")) == ["f", "link"],
+        "{out:?}"
+    );
+}
+
+/// Two copies of one drive, on which everything has the same identity (simulated).
+#[test]
+fn cloned_drives_are_different_drives() {
+    let facts = |path: &Path| held::facts(path, false).unwrap();
+    for moving in [false, true] {
+        let (_t, d) = temp();
+        let source = write(&d.join("one/f"), "new");
+        let target = write(&d.join("two/f"), "old");
+        let fresh = write(&d.join("one/g"), "g");
+        junction(&d.join("alias"), &d.join("two"));
+        *held::CLONES.lock() = Some(real(&d));
+        // The same folder under two names is still recognised.
+        let hidden = held::is_same_item(
+            &real(&d).join("two/f"),
+            &facts(&target),
+            &d.join("alias/f"),
+            &facts(&target),
+        );
+        let (out, _) = answered(
+            transfer(moving, &[&source, &fresh], &d.join("two")),
+            true,
+            |_| Resolution::Replace,
+        );
+        *held::CLONES.lock() = None;
+        assert!(hidden);
+        assert!(out.errors.is_empty() && out.records.len() == 2, "{out:?}");
+        assert_eq!(
+            (read(d.join("two/f")), read(d.join("two/g"))),
+            ("new".into(), "g".into())
+        );
+        assert_eq!(source.exists(), !moving);
+    }
+}
+
+#[test]
+fn what_records_do_not_cover_is_admitted() {
+    // Deleted in part.
+    let (_t, d) = temp();
+    write(&d.join("F/a"), "a");
+    let locked = write(&d.join("F/b"), "b");
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&locked)
+        .unwrap();
+    let out = run(OpRequest::Delete {
+        paths: vec![d.join("F")],
+        permanent: true,
+    });
+    drop(lock);
+    assert!(
+        out.not_undoable && out.records.is_empty() && !d.join("F/a").exists(),
+        "{out:?}"
+    );
+
+    // Only an empty folder has gone.
+    for far in [false, true] {
+        let (_t, d) = temp();
+        for n in ["s/F/a", "t/F/a"] {
+            write(&d.join(n), n);
+        }
+        fs::create_dir(d.join("s/F/empty")).unwrap();
+        fs::create_dir(d.join("t/F/empty")).unwrap();
+        let (out, _) = answered(mv(&[&d.join("s/F")], &d.join("t"), false), far, |_| {
+            Resolution::Skip
+        });
+        assert!(!d.join("s/F/empty").exists());
+        assert!(
+            matches!(out.records[..], [OpRecord::Moved { replaced: true, .. }]),
+            "{far} {out:?}"
+        );
+    }
+
+    // Ordinary operations are not affected.
+    let (_t, d) = temp();
+    let file = write(&d.join("s/f"), "f");
+    fs::create_dir(d.join("t")).unwrap();
+    assert!(!run(mv(&[&file], &d.join("t"), false)).not_undoable);
+}
+
+/// Work done before an internal error is reported, and that it may not be all.
+#[test]
+fn internal_errors_do_not_hide_what_was_done() {
+    let shared = Shared::new(Arc::default(), Arc::default(), quiet());
+    let made = OpRecord::Created {
+        path: "made".into(),
+    };
+    let out = outcome_of(&shared, || {
+        shared.record(made.clone());
+        panic!("simulated");
+    });
+    assert_eq!(out.records, [made]);
+    assert!(out.not_undoable && out.errors.len() == 1, "{out:?}");
+}
+
+fn all_texts(dir: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut open = vec![dir.to_owned()];
+    while let Some(dir) = open.pop() {
+        for name in names(&dir) {
+            assert!(!name.starts_with('~'), "{name} left");
+            let path = dir.join(name);
+            if path.is_dir() {
+                open.push(path)
+            } else {
+                found.push(read(path))
+            }
+        }
+    }
+    found
+}
+
+/// Two moves of the same items at the same time, some of them cancelled, and new files appearing meanwhile.
+#[test]
+fn competing_moves_lose_nothing() {
+    let mut seed = 12345u64;
+    let mut random = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    for round in 0..30 {
+        let (_t, d) = temp();
+        let mut all = Vec::new();
+        for i in 0..12 {
+            let text = format!(
+                "content {i} {}",
+                "x".repeat(if i % 4 == 0 { 1_200_000 } else { 10 })
+            );
+            write(&d.join(format!("s/F/{}/f{i}", i % 3)), &text);
+            all.push(text);
+        }
+        fs::create_dir(d.join("t1")).unwrap();
+        fs::create_dir(d.join("t2")).unwrap();
+        let second = if random(3) == 0 { "t1" } else { "t2" };
+        let source = d.join("s/F");
+        let mut running = Vec::new();
+        for dest in ["t1", second] {
+            running.push(start_engine(
+                mv(&[&source], &d.join(dest), false),
+                0,
+                quiet(),
+                random(2) == 0,
+            ));
+            std::thread::sleep(Duration::from_micros(random(4000)));
+        }
+        for i in 0..3 {
+            let late = format!("late {i}");
+            if fs::write(source.join(format!("{i}/late{i}")), &late).is_ok() {
+                all.push(late);
+            }
+        }
+        if random(2) == 0 {
+            std::thread::sleep(Duration::from_millis(random(15)));
+            running[0].control.cancel();
+        }
+        let start = Instant::now();
+        while !running.is_empty() {
+            running.retain(|handle| {
+                if let Some(question) = handle.control.question() {
+                    handle
+                        .control
+                        .answer(vec![Resolution::KeepBoth; question.len()]);
+                }
+                handle
+                    .outcome
+                    .recv_timeout(Duration::from_millis(1))
+                    .is_err()
+            });
+            assert!(start.elapsed() < Duration::from_secs(60), "hangs");
+        }
+        let found = all_texts(&d);
+        assert!(all.iter().all(|t| found.contains(t)), "round {round}: lost");
+        assert!(
+            found.iter().all(|t| all.contains(t)),
+            "round {round}: damaged"
+        );
+    }
+}
+
+/// Cancelled at any moment while replacing: each file is the old one or the new one.
+#[test]
+fn cancelled_replacements_are_whole() {
+    for round in 0..36u64 {
+        let (moving, far) = WAYS[round as usize % 3];
+        let (_t, d) = temp();
+        let sizes = [10usize, 5_000, 900_000, 1_100_000, 9_000_000];
+        let old = "o".repeat(77);
+        for (i, size) in sizes.iter().enumerate() {
+            write(&d.join(format!("s/F/{i}")), &i.to_string().repeat(*size));
+            write(&d.join(format!("t/F/{i}")), &old);
+        }
+        let handle = start_engine(
+            transfer(moving, &[&d.join("s/F")], &d.join("t")),
+            0,
+            quiet(),
+            far,
+        );
+        while handle.control.question().is_none() {
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        handle
+            .control
+            .answer(vec![Resolution::Replace; sizes.len()]);
+        std::thread::sleep(Duration::from_micros(round * 600));
+        handle.control.cancel();
+        let out = handle
+            .outcome
+            .recv_timeout(Duration::from_secs(60))
+            .unwrap();
+        for (i, size) in sizes.iter().enumerate() {
+            let new = i.to_string().repeat(*size);
+            let source = fs::read_to_string(d.join(format!("s/F/{i}"))).ok();
+            let target = read(d.join(format!("t/F/{i}")));
+            assert!(target == new || target == old, "{i} damaged {out:?}");
+            assert!(
+                source.as_ref() == Some(&new) || (moving && source.is_none() && target == new),
+                "{i} lost {out:?}"
+            );
+        }
+        assert!(names(&d.join("t/F")).iter().all(|n| !n.starts_with('~')));
+    }
+}
+
+/// Leaves nothing behind: whatever has gone to the bin is moved back before anything is judged.
+#[test]
+#[ignore = "uses the user's Recycle Bin"]
+fn recycled_items_that_differ_in_case_are_told_apart() {
+    super::tests::allow_windows();
+    let (_t, d) = temp();
+    fs::create_dir(d.join("s")).unwrap();
+    if !case_matters_in(&d.join("s")) {
+        return;
+    }
+    let (a, b) = (
+        write(&d.join("s/a.txt"), "small"),
+        write(&d.join("s/A.txt"), "capital"),
+    );
+    let out = run(OpRequest::Delete {
+        paths: vec![a.clone(), b.clone()],
+        permanent: false,
+    });
+    let gone = names(&d.join("s"));
+    let items = out.records.iter().filter_map(|r| match r {
+        OpRecord::Recycled { original, physical } => Some((physical.clone(), original.clone())),
+        _ => None,
+    });
+    let back = run(OpRequest::Restore {
+        items: items.collect(),
+    });
+    let rest = super::tests::bin_items_of(&d);
+    let rescue = rest
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.clone(), d.join(format!("rest{i}"))));
+    run(OpRequest::Restore {
+        items: rescue.collect(),
+    });
+    assert!(super::tests::bin_items_of(&d).is_empty());
+    assert!(rest.is_empty() && gone.is_empty(), "{out:?} {back:?}");
+    assert_eq!(
+        (read(a), read(b)),
+        ("small".into(), "capital".into()),
+        "{out:?} {back:?}"
+    );
 }

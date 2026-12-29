@@ -2,6 +2,7 @@
 //! saved anew, a folder makes way for a link that leads elsewhere. So everything that destroys something opens the item
 //! first, compares it with what is known, and then works through that same handle.
 use super::disk::{self, Step, Trouble, handle, open};
+use super::names::exact;
 use fx_core::entry::{ATTR_DIRECTORY, ATTR_REPARSE_POINT};
 use parking_lot::Mutex;
 use std::ffi::OsString;
@@ -9,7 +10,7 @@ use std::fs::{File, OpenOptions};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use windows::Win32::Foundation::{
@@ -19,12 +20,13 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO,
-    FILE_INFO_BY_HANDLE_CLASS, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO,
-    FILE_STANDARD_INFO, FILE_WRITE_ATTRIBUTES, FileAttributeTagInfo, FileBasicInfo,
-    FileIdExtdDirectoryInfo, FileIdExtdDirectoryRestartInfo, FileIdInfo, FileRenameInfo,
-    FileRenameInfoEx, FileStandardInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-    SetFileInformationByHandle,
+    FILE_CASE_SENSITIVE_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS, FILE_LIST_DIRECTORY,
+    FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_STANDARD_INFO, FILE_WRITE_ATTRIBUTES,
+    FileAttributeTagInfo, FileBasicInfo, FileCaseSensitiveInfo, FileIdExtdDirectoryInfo,
+    FileIdExtdDirectoryRestartInfo, FileIdInfo, FileRenameInfo, FileRenameInfoEx, FileStandardInfo,
+    GETFINALPATHNAMEBYHANDLE_FLAGS, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    GetFinalPathNameByHandleW, SetFileInformationByHandle,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -139,15 +141,108 @@ pub fn facts(path: &Path, follow: bool) -> Result<Facts, Trouble> {
 }
 
 #[cfg(test)]
-pub static ALIAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static ALIAS: Mutex<Option<PathBuf>> = Mutex::new(None);
 
-fn same_item(a: &Facts, b: &Facts) -> bool {
-    // Some servers give the same file another identity under another name; tests play that.
+/// Plays two copies of the same drive: everything below this folder has the same identity, but is on different drives.
+#[cfg(test)]
+pub static CLONES: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Whether two items, given by paths without links in them, are one and the same: `b` is to replace or to outlive `a`.
+pub fn is_same_item(a: &Path, a_facts: &Facts, b: &Path, b_facts: &Facts) -> bool {
+    let same_id = a_facts.id.is_same(&b_facts.id);
+    let same_drive = drive(a) == drive(b);
+    // Some servers give the same file another identity under another name; tests play that below a folder.
     #[cfg(test)]
-    if ALIAS.load(Ordering::Relaxed) {
+    if ALIAS.lock().as_ref().is_some_and(|dir| a.starts_with(dir)) {
         return false;
     }
-    a.id.is_same(&b.id)
+    #[cfg(test)]
+    let (same_id, same_drive) = match &*CLONES.lock() {
+        Some(dir) if a.starts_with(dir) => (true, false),
+        _ => (same_id, same_drive),
+    };
+    // The copy of a drive has the same number, and so do the files on it. Only a look tells them apart then.
+    same_id
+        && (same_drive
+            || match (a.parent(), b.parent()) {
+                (Some(a), Some(b)) => is_alias(b, a),
+                _ => true,
+            })
+}
+
+/// Whether two folders, given without links, are the same one.
+pub fn is_same_folder(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    let (Ok(fa), Ok(fb)) = (facts(a, true), facts(b, true)) else {
+        return false;
+    };
+    fa.id.is_same(&fb.id) && (drive(a) == drive(b) || is_alias(b, a))
+}
+
+/// `C:` or `\\server\share`.
+pub fn drive(path: &Path) -> Option<Component<'_>> {
+    path.components().next()
+}
+
+/// The path under which an item is really known: names as they are stored, links in the way resolved, but not the item
+/// itself if it is one. Two paths lead to the same entry of the same folder exactly if this is equal.
+pub fn own_path(path: &Path) -> Option<PathBuf> {
+    let file = open(
+        &crate::util::disk_path(path),
+        FILE_READ_ATTRIBUTES.0,
+        FILE_FLAG_OPEN_REPARSE_POINT.0,
+    )
+    .ok()?;
+    let mut buf = vec![0u16; 32768];
+    // SAFETY: valid handle; the buffer is passed with its length.
+    let len = unsafe {
+        GetFinalPathNameByHandleW(handle(&file), &mut buf, GETFINALPATHNAMEBYHANDLE_FLAGS(0))
+    } as usize;
+    (len > 0)
+        .then(|| Some(PathBuf::from(OsString::from_wide(buf.get(..len)?))))
+        .flatten()
+}
+
+/// Whether two paths lead to the same entry of the same folder. Files of different names are different, even if they are
+/// links to the same contents. `None`: cannot be told.
+pub fn same_entry(a: &Path, b: &Path) -> Option<bool> {
+    if exact(a) == exact(b) {
+        return Some(true);
+    }
+    Some(own_path(a)? == own_path(b)?)
+}
+
+/// Names in this folder that differ only in case are different names.
+pub fn is_case_sensitive(folder: &Path) -> bool {
+    let Ok(file) = open(&crate::util::disk_path(folder), FILE_READ_ATTRIBUTES.0, 0) else {
+        return false;
+    };
+    query::<FILE_CASE_SENSITIVE_INFO>(&file, FileCaseSensitiveInfo).is_ok_and(|i| i.Flags & 1 != 0)
+}
+
+/// Certainly nothing there. Not being allowed to look is something else.
+pub fn is_gone(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+pub const UNREADABLE: &str = "There is already an item with this name in this location, but it cannot be examined. Nothing was done with it.";
+
+/// What has taken a name. `None`: nothing (any more).
+pub fn occupant(path: &Path) -> Result<Option<Facts>, Trouble> {
+    match open(path, FILE_READ_ATTRIBUTES.0, FILE_FLAG_OPEN_REPARSE_POINT.0) {
+        Ok(file) => facts_of(&file).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(Trouble::Other(UNREADABLE.into())),
+    }
+}
+
+/// For names that were taken, but by nothing that could be found. Each time a little later; false = give up.
+pub fn try_again(tries: &mut u8) -> bool {
+    *tries += 1;
+    std::thread::sleep(std::time::Duration::from_millis(10 * u64::from(*tries)));
+    *tries <= 5
 }
 
 /// One folder under two names, however different their identities look: what is created in one appears in the other.
@@ -163,9 +258,9 @@ pub fn is_alias(a: &Path, b: &Path) -> bool {
     let Ok(file) = options.open(&path) else {
         return true;
     };
-    let appeared = std::fs::symlink_metadata(b.join(&name));
+    let gone = is_gone(&b.join(&name));
     let _ = disk::dispose(&path, &file);
-    !appeared.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    !gone
 }
 
 /// A folder that cannot be renamed, moved or deleted while this exists, and neither can those it is in. So paths into it
@@ -465,12 +560,28 @@ fn put_over(file: &File, from: &Path, to: &Path, shown: &Facts) -> Step {
 
 /// Is there anything to be said against replacing `to` by `from`? Asked before the work, and again at the end of it.
 pub fn may_replace(from: &Path, to: &Path, shown: &Facts) -> Step {
-    if let Some(target) = hold_target(to, shown)?
-        && same_item(&facts(from, false)?, &facts_of(&target)?)
+    let Some(target) = hold_target(to, shown)? else {
+        return Ok(());
+    };
+    let (source, target) = (facts(from, false)?, facts_of(&target)?);
+    let end_of = |path: &Path, link: &Facts| {
+        (link.attrs & ATTR_REPARSE_POINT != 0).then(|| facts(path, true).ok())?
+    };
+    let (source_end, target_end) = (end_of(from, &source), end_of(to, &target));
+    if is_same_item(from, &source, to, &target)
+        || leads_to(source_end.as_ref(), &target, target_end.as_ref())
     {
         return Err(same_file());
     }
     Ok(())
+}
+
+/// A link must not take the place of the file it leads to: that would destroy the file and leave a link to itself.
+/// `source_end`: what the source leads to if it is a link.
+fn leads_to(source_end: Option<&Facts>, target: &Facts, target_end: Option<&Facts>) -> bool {
+    source_end.is_some_and(|end| {
+        end.id.is_same(&target.id) || target_end.is_some_and(|t| end.id.is_same(&t.id))
+    })
 }
 
 pub fn same_file() -> Trouble {
@@ -793,6 +904,37 @@ mod tests {
         drop(pinned);
         fs::rename(d.join("dir"), d.join("other")).unwrap();
         fs::remove_dir(d.join("link")).unwrap();
+    }
+
+    #[test]
+    fn own_paths_tell_entries_apart() {
+        let (_t, d) = temp();
+        let a = write(&d.join("Some Folder/a.txt"), "a");
+        fs::hard_link(&a, d.join("Some Folder/b.txt")).unwrap();
+        crate::ops::safety_tests::junction(&d.join("link"), &d.join("Some Folder"));
+        let same = |x: &str, y: &str| same_entry(&d.join(x), &d.join(y));
+        assert_eq!(same("Some Folder/a.txt", "SOME folder/A.TXT"), Some(true));
+        assert_eq!(same("Some Folder/a.txt", "link/a.txt"), Some(true));
+        assert_eq!(same("Some Folder/a.txt", "Some Folder/b.txt"), Some(false));
+        assert_eq!(same("Some Folder", "link"), Some(false));
+        assert_eq!(same("Some Folder/x", "Some Folder/X"), None);
+        assert_eq!(same("nothing", "nothing"), Some(true));
+        assert!(!is_case_sensitive(&d) && !is_case_sensitive(&d.join("nothing")));
+    }
+
+    /// Creating symbolic links needs a right that is missing on most computers, hence only the decision is tested.
+    #[test]
+    fn links_must_not_replace_what_they_lead_to() {
+        let (_t, d) = temp();
+        let of = |name: &str| facts(&write(&d.join(name), name), false).unwrap();
+        let (file, other, link) = (of("file"), of("other"), of("link"));
+        // Onto the file, onto another link to it, onto anything else, and a file onto a link to it.
+        assert!(leads_to(Some(&file), &file, None));
+        assert!(leads_to(Some(&file), &link, Some(&file)));
+        assert!(
+            !leads_to(Some(&file), &other, None) && !leads_to(Some(&file), &link, Some(&other))
+        );
+        assert!(!leads_to(None, &link, Some(&file)));
     }
 
     #[test]

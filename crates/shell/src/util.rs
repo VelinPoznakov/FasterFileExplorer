@@ -38,6 +38,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{Error, Free, HRESULT, HSTRING, PCWSTR, PWSTR, Result};
 
 /// COM apartment for the current scope. Declare it before any COM object so that it is dropped last.
+///
+/// Needed around every call into shell32, also those that look harmless: when the last thread of the process leaves COM,
+/// the system unloads the libraries behind it, even while a thread that never joined is still running code in them.
 pub struct Apartment {
     leave: Option<unsafe fn()>,
     _not_send: PhantomData<*const ()>,

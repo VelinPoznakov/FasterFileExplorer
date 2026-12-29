@@ -62,6 +62,7 @@ impl Host {
 
 fn thread_main(jobs: Receiver<Job>, hook: Hook, ready: &Sender<Option<isize>>) {
     let _com = Apartment::ole();
+    crate::lifetime::offer();
     LOCAL.with(|l| {
         let _ = l.set(Local {
             jobs,

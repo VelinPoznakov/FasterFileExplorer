@@ -7,7 +7,7 @@
 use super::crew::Crew;
 use super::disk::{self, Trouble, Volume};
 use super::held::{self, Entry, Facts, Holds, Id, Pinned, Temporary};
-use super::names::{NameSet, copy_name, free_name};
+use super::names::{NameSet, copy_name, free_name, taken_in};
 use super::sink::Shared;
 use super::{Engine, How, Leftover, NOT_FOUND, Shown, real};
 use crate::util::{literal, plain, pump_pending};
@@ -121,6 +121,8 @@ struct Root {
     node: Node,
     /// Something at the destination has been created or changed for it.
     touched: AtomicBool,
+    /// Something of the original has been deleted.
+    shrunk: AtomicBool,
 }
 
 pub struct Copying<'a> {
@@ -255,10 +257,8 @@ impl<'a> Copying<'a> {
                 }
             };
             if self.taken == Taken::NewName {
-                let dest = &self.dest.real;
-                let taken = |n: &OsStr| {
-                    names.contains(n) || std::fs::symlink_metadata(dest.join(n)).is_ok()
-                };
+                let on_disk = taken_in(&self.dest.real);
+                let taken = |n: &OsStr| names.contains(n) || on_disk(n);
                 if taken(&name) {
                     let is_dir = facts.is_dir();
                     name = if self.moving {
@@ -283,6 +283,7 @@ impl<'a> Copying<'a> {
                 source,
                 node,
                 touched: AtomicBool::new(false),
+                shrunk: AtomicBool::new(false),
             });
             collisions.extend(collision);
             self.walk(first, &mut collisions);
@@ -567,12 +568,13 @@ impl<'a> Copying<'a> {
         coming: &HashMap<usize, NameSet>,
     ) -> Option<OsString> {
         let parent = self.parent_of(node);
-        let into = &self.folders[parent].target;
+        let into = self.folders[parent].target.clone();
+        let on_disk = taken_in(&into);
         let taken = |n: &OsStr| {
             coming
                 .get(&self.place(parent))
                 .is_some_and(|c| c.contains(n))
-                || std::fs::symlink_metadata(into.join(n)).is_ok()
+                || on_disk(n)
         };
         match (node, answer) {
             (Node::Folder(i), Resolution::KeepBoth) => {
@@ -659,6 +661,8 @@ impl<'a> Copying<'a> {
         let mut denied = Vec::new();
         let mut full = false;
         let without_streams = Mutex::new(Vec::new());
+        // How often a name was taken by something that then could not be found.
+        let mut tries: HashMap<usize, u8> = HashMap::new();
         // More than one round only if something has changed at the destination while we were working.
         while !waiting.is_empty() && crew.go_on() {
             let failed = Mutex::new(Vec::new());
@@ -711,26 +715,32 @@ impl<'a> Copying<'a> {
                         self.files[i].fate = Fate::New;
                         let file = &self.files[i];
                         let target = self.folders[file.folder].target.join(file.target_name());
-                        // If it is gone again: simply try once more.
-                        if let Ok(there) = held::facts(&target, false) {
-                            let (size, modified) = (file.size, file.modified);
-                            let source = ConflictSide {
-                                path: self.shown_file(file),
-                                is_dir: false,
-                                size,
-                                modified,
-                            };
-                            let conflict = Conflict {
-                                source,
-                                target: self.side(&target, &there),
-                            };
-                            collisions.push(Collision {
-                                node: Node::File(i),
-                                conflict,
-                                there,
-                            });
+                        match held::occupant(&target) {
+                            Ok(Some(there)) => {
+                                let (size, modified) = (file.size, file.modified);
+                                let source = ConflictSide {
+                                    path: self.shown_file(file),
+                                    is_dir: false,
+                                    size,
+                                    modified,
+                                };
+                                let conflict = Conflict {
+                                    source,
+                                    target: self.side(&target, &there),
+                                };
+                                collisions.push(Collision {
+                                    node: Node::File(i),
+                                    conflict,
+                                    there,
+                                });
+                                waiting.push(i);
+                            }
+                            Ok(None) if held::try_again(tries.entry(i).or_default()) => {
+                                waiting.push(i)
+                            }
+                            Ok(None) => shared.error(&self.shown_file(file), super::EXISTS),
+                            Err(e) => shared.error(&self.shown_file(file), &e.text()),
                         }
-                        waiting.push(i);
                     }
                     Trouble::Other(text) => shared.error(&self.shown_file(&self.files[i]), &text),
                 }
@@ -827,6 +837,7 @@ impl<'a> Copying<'a> {
         for (i, folder) in self.folders.iter().enumerate() {
             levels[folder.depth].push(i);
         }
+        let mut tries: HashMap<usize, u8> = HashMap::new();
         for mut level in levels.into_iter().skip(1) {
             while !level.is_empty() && crew.go_on() {
                 for &i in &level {
@@ -886,26 +897,35 @@ impl<'a> Copying<'a> {
                         Err(Trouble::Exists) => {
                             // A file or link has taken the name in the meantime.
                             let target = folder.target.clone();
-                            if let Ok(there) = held::facts(&target, false) {
-                                let modified = folder.modified.unwrap_or_default();
-                                let path = self.shown_source(i);
-                                let source = ConflictSide {
-                                    path,
-                                    is_dir: true,
-                                    size: 0,
-                                    modified,
-                                };
-                                let conflict = Conflict {
-                                    source,
-                                    target: self.side(&target, &there),
-                                };
-                                collisions.push(Collision {
-                                    node: Node::Folder(i),
-                                    conflict,
-                                    there,
-                                });
+                            match held::occupant(&target) {
+                                Ok(Some(there)) => {
+                                    let modified = folder.modified.unwrap_or_default();
+                                    let path = self.shown_source(i);
+                                    let source = ConflictSide {
+                                        path,
+                                        is_dir: true,
+                                        size: 0,
+                                        modified,
+                                    };
+                                    let conflict = Conflict {
+                                        source,
+                                        target: self.side(&target, &there),
+                                    };
+                                    collisions.push(Collision {
+                                        node: Node::Folder(i),
+                                        conflict,
+                                        there,
+                                    });
+                                    again.push(i);
+                                }
+                                Ok(None) if held::try_again(tries.entry(i).or_default()) => {
+                                    again.push(i)
+                                }
+                                Ok(None) => {
+                                    self.give_up_folder(i, Trouble::Other(super::EXISTS.into()))
+                                }
+                                Err(e) => self.give_up_folder(i, e),
                             }
-                            again.push(i);
                         }
                         Err(trouble) => self.give_up_folder(i, trouble),
                     }
@@ -942,7 +962,9 @@ impl<'a> Copying<'a> {
             disk::clone_link(&folder.source, target, true)?;
             return Ok(Made {
                 target: target.clone(),
-                id: held::facts(target, false)?.id,
+                id: held::facts(target, false)
+                    .inspect_err(|_| self.shared.unrecorded())?
+                    .id,
                 created: true,
             });
         }
@@ -957,8 +979,9 @@ impl<'a> Copying<'a> {
         if attrs != 0 {
             let _ = disk::set_attributes(target, attrs);
         }
-        let facts = held::facts(target, false)?;
+        let facts = held::facts(target, false).inspect_err(|_| self.shared.unrecorded())?;
         if facts.is_link || !facts.is_dir() {
+            self.shared.unrecorded();
             return Err(Trouble::Exists);
         }
         Ok(Made {
@@ -1085,7 +1108,10 @@ impl<'a> Copying<'a> {
             };
             let problem = match board.hold(file.folder) {
                 Ok(()) => match self.arrived(file, before, &source, &target) {
-                    Ok(()) => held::delete_unchanged(&source, before).err().map(kept),
+                    Ok(()) => held::delete_unchanged(&source, before)
+                        .inspect(|()| self.roots[file.root].shrunk.store(true, Ordering::Relaxed))
+                        .err()
+                        .map(kept),
                     Err(problem) => Some(problem.to_owned()),
                 },
                 Err(Trouble::Reported) => None,
@@ -1124,14 +1150,18 @@ impl<'a> Copying<'a> {
             if !folder.created && held::is_alias(&folder.target, &folder.source) {
                 continue;
             }
-            let _ = held::delete(&folder.source, &folder.source_id);
+            if held::delete(&folder.source, &folder.source_id).is_ok() {
+                self.roots[folder.root]
+                    .shrunk
+                    .store(true, Ordering::Relaxed);
+            }
         }
         if shared.control().is_cancelled() {
             shared.set_cancelled();
         }
         self.roots
             .iter()
-            .map(|r| literal(&r.source).is_some_and(|p| std::fs::symlink_metadata(p).is_err()))
+            .map(|r| literal(&r.source).is_some_and(|p| held::is_gone(&p)))
             .collect()
     }
 
@@ -1157,7 +1187,7 @@ impl<'a> Copying<'a> {
     ) -> Result<(), &'static str> {
         let copy = held::facts(target, false)
             .map_err(|_| "The copy has disappeared. The original was kept.")?;
-        if copy.id.is_same(&before.id) {
+        if held::is_same_item(source, before, target, &copy) {
             return Err("The source and the destination are the same file. It was kept.");
         }
         if file.is_link {
@@ -1182,7 +1212,8 @@ impl<'a> Copying<'a> {
     fn record(&self, gone: &[bool]) {
         for (i, root) in self.roots.iter().enumerate() {
             // An empty folder merged into another has nothing to copy, but after a move it is gone all the same.
-            if !root.touched.load(Ordering::Relaxed) && gone.get(i) != Some(&true) {
+            let shrunk = root.shrunk.load(Ordering::Relaxed);
+            if !root.touched.load(Ordering::Relaxed) && !shrunk {
                 continue;
             }
             let (name, exists, replaced) = match root.node {
@@ -1201,11 +1232,13 @@ impl<'a> Copying<'a> {
                 }
             };
             if !exists {
+                self.shared.unrecorded();
                 continue;
             }
             let (from, to) = (root.source.clone(), self.dest_dir.join(name));
-            let partly = !gone.is_empty() && !gone[i] && self.partly_gone(i);
-            let record = if gone.get(i) == Some(&true) || partly {
+            let whole = gone.get(i) == Some(&true);
+            let partly = shrunk && !whole;
+            let record = if whole || partly {
                 // Partly moved cannot be moved back in one piece, so undo must leave it alone.
                 OpRecord::Moved {
                     from,
@@ -1217,14 +1250,6 @@ impl<'a> Copying<'a> {
             };
             self.shared.record(record);
         }
-    }
-
-    fn partly_gone(&self, root: usize) -> bool {
-        self.files.iter().any(|f| {
-            f.root == root
-                && f.done.get().is_some()
-                && std::fs::symlink_metadata(self.folders[f.folder].source.join(&f.name)).is_err()
-        })
     }
 
     fn leftovers(&self, denied: &[usize]) -> Vec<Leftover> {
