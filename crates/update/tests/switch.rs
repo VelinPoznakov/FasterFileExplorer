@@ -365,6 +365,12 @@ impl World {
     }
 }
 
+/// A program that has just ended can still be open for a moment, for example in a virus scanner.
+fn overwrite(program: &Path, contents: &[u8]) {
+    wait_until("the program can be written to", || {
+        fs::write(program, contents).is_ok()
+    });
+}
 fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     let start = Instant::now();
     while !done() {
@@ -668,7 +674,7 @@ fn two_bad_starts_without_the_old_process() {
         w.run("Started@0.2.0");
         w.run("");
         fs::remove_file(w.beside(".previous.exe")).unwrap();
-        fs::write(&w.exe, program(NEW, "ok")).unwrap();
+        overwrite(&w.exe, &program(NEW, "ok"));
         w.run("");
         w.is_calm(NEW);
     }
@@ -817,7 +823,7 @@ fn locked_file_is_not_the_fault_of_the_version() {
     assert_eq!(w.run(""), window_and_close(OLD, ""));
     // The pause is over, or the clock was wrong.
     for paused in [now - 3700, now + 1_000_000] {
-        fs::write(&w.exe, program(OLD, "ok")).unwrap();
+        overwrite(&w.exe, &program(OLD, "ok"));
         w.stage(1, NEW, &program(NEW, "ok"));
         fs::write(w.ours("state.json"), state(paused)).unwrap();
         w.run("");
@@ -1130,7 +1136,7 @@ fn replaced_by_the_user_meanwhile() {
     let mut w = World::new(true);
     w.stage(1, NEW, &program(NEW, "ok"));
     w.run("Copied@0.2.0");
-    fs::write(&w.exe, program("0.5.0", "ok")).unwrap();
+    overwrite(&w.exe, &program("0.5.0", "ok"));
     w.is_calm("0.5.0");
 }
 
