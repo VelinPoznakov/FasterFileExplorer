@@ -374,48 +374,78 @@ impl Engine {
                 .error(dest_dir, "The destination folder could not be found.");
         }
         let dest_real = real(dest_dir);
+        let dest_volume = held::facts(&dest_real, true).ok().map(|f| f.id.volume);
         let sources = if moving {
             without_nested(sources)
         } else {
             without_duplicates(sources)
         };
         let (mut beside, mut other, mut known) = (Vec::new(), Vec::new(), Vec::new());
-        let mut last_parent = (PathBuf::new(), false);
+        let mut origins: HashMap<PathBuf, Origin> = HashMap::new();
+        let mut counts: HashMap<PathBuf, usize> = HashMap::new();
+        for parent in sources.iter().filter_map(|s| s.parent()) {
+            match counts.get_mut(parent) {
+                Some(count) => *count += 1,
+                None => drop(counts.insert(parent.to_owned(), 1)),
+            }
+        }
         for source in sources {
-            let Some(attrs) = attributes(&source) else {
-                self.shared.error(&source, NOT_FOUND);
+            let (Some(parent), Some(name)) = (source.parent(), source.file_name()) else {
+                let text = match attributes(&source) {
+                    None => NOT_FOUND,
+                    Some(_) => {
+                        "A whole drive cannot be copied or moved. Select its contents instead."
+                    }
+                };
+                self.shared.error(&source, text);
                 continue;
             };
-            let Some(name) = source.file_name().map(OsStr::to_owned) else {
-                self.shared.error(
-                    &source,
-                    "A whole drive cannot be copied or moved. Select its contents instead.",
-                );
-                continue;
+            let origin = match origins.get(parent) {
+                Some(origin) => origin,
+                None => origins
+                    .entry(parent.to_owned())
+                    .or_insert_with(|| Origin::new(parent, &dest_real, counts[parent])),
             };
-            if let Some(refusal) = moving.then(|| self.guard().refusal(&source)).flatten() {
+            let listed = origin.listing.as_ref().and_then(|l| l.get(name).copied());
+            let look = || held::facts(&origin.folder.join(name), false);
+            let facts = match listed.map_or_else(look, Ok) {
+                Ok(facts) => facts,
+                Err(e) => {
+                    let denied = e == disk::Trouble::Denied;
+                    let text = if denied {
+                        e.text()
+                    } else {
+                        NOT_FOUND.to_owned()
+                    };
+                    self.shared.error(&source, &text);
+                    continue;
+                }
+            };
+            let name = name.to_owned();
+            // A file is no place that Windows needs, nor does it contain one. Should a folder take its name before its
+            // turn comes, its identity gives it away, provided that there are any.
+            if moving
+                && (facts.is_dir() || !facts.id.is_known())
+                && let Some(refusal) = self.guard().refusal(&source)
+            {
                 self.shared.error(&source, refusal);
                 continue;
             }
-            let is_link = attrs & ATTR_REPARSE_POINT != 0;
+            let is_link = facts.attrs & ATTR_REPARSE_POINT != 0;
             // Moving a link into the folder it points to is fine; anything else would never end.
-            let resolve = attrs & ATTR_DIRECTORY != 0 && !(is_link && moving);
-            let inside = is_inside(dest_dir, &source, resolve);
-            if let Some(parent) = source.parent().filter(|p| **p != last_parent.0) {
-                last_parent = (
-                    parent.to_owned(),
-                    held::is_same_folder(&real(parent), &dest_real),
-                );
-            }
+            let inside = facts.is_dir() && is_inside(dest_dir, &source, !(is_link && moving));
             if inside {
                 self.shared.error(&source, INTO_ITSELF);
-            } else if last_parent.1 && moving {
+            } else if origin.is_dest && moving {
                 self.shared
                     .error(&source, "The item is already in this folder.");
-            } else if last_parent.1 {
-                beside.push(Item { source, name });
-            } else if moving && attrs & ATTR_DIRECTORY != 0 && self.guard().is_known_folder(&source)
-            {
+            } else if origin.is_dest {
+                beside.push(Item {
+                    source,
+                    name,
+                    seen: Some(facts),
+                });
+            } else if moving && facts.is_dir() && self.guard().is_known_folder(&source) {
                 known.push(Leftover {
                     source,
                     folder: dest_dir.into(),
@@ -423,7 +453,13 @@ impl Engine {
                     selected: true,
                 });
             } else {
-                other.push(Item { source, name });
+                // Moved just by changing its name. The copy of a drive can have the same number, hence both conditions.
+                let near = moving
+                    && !self.other_volume
+                    && origin.same_drive
+                    && dest_volume == Some(facts.id.volume);
+                let seen = Some(facts);
+                other.push((Item { source, name, seen }, near));
             }
         }
         if !beside.is_empty() {
@@ -436,34 +472,33 @@ impl Engine {
         };
         // Items of the same name from different folders come one after the other, so that the later ones find the
         // earlier ones in place and the user can be asked.
-        let mut rounds: Vec<(NameSet, Vec<Item>)> = Vec::new();
+        let mut rounds: Vec<(NameSet, Vec<(Item, bool)>)> = Vec::new();
         for item in other {
             let free = rounds
                 .iter()
-                .position(|(names, _)| keep_both || !names.contains(&item.name));
+                .position(|(names, _)| keep_both || !names.contains(&item.0.name));
             let round = free.unwrap_or_else(|| {
                 rounds.push(Default::default());
                 rounds.len() - 1
             });
-            rounds[round].0.insert(&item.name);
+            rounds[round].0.insert(&item.0.name);
             rounds[round].1.push(item);
         }
         for (_, items) in rounds {
             if self.shared.cancelled() {
                 return;
             }
+            let (near, far): (Vec<_>, Vec<_>) = items.into_iter().partition(|(_, near)| *near);
+            let items = |list: Vec<(Item, bool)>| list.into_iter().map(|(item, _)| item).collect();
             if !moving {
-                Copying::run(self, items, dest_dir, taken, false);
+                Copying::run(self, items(far), dest_dir, taken, false);
                 continue;
             }
-            let (near, far): (Vec<_>, Vec<_>) = items
-                .into_iter()
-                .partition(|i| self.same_volume(&i.source, dest_dir));
             if !near.is_empty() {
-                Moving::run(self, near, dest_dir, taken);
+                Moving::run(self, items(near), dest_dir, taken);
             }
             if !far.is_empty() && !self.shared.cancelled() {
-                Copying::run(self, far, dest_dir, taken, true);
+                Copying::run(self, items(far), dest_dir, taken, true);
             }
         }
         self.by_shell(How::Move, known, dest_dir, keep_both);
@@ -634,6 +669,28 @@ impl Engine {
                 self.shared.error(Path::new("Recycle Bin"), &message(&e))
             }
             _ => {}
+        }
+    }
+}
+
+/// The folder some of the items are in, looked at once for all of them.
+struct Origin {
+    /// Without links.
+    folder: PathBuf,
+    is_dest: bool,
+    same_drive: bool,
+    /// If there are many items from there.
+    listing: Option<held::Listing>,
+}
+
+impl Origin {
+    fn new(folder: &Path, dest: &Path, items: usize) -> Self {
+        let folder = real(folder);
+        Self {
+            listing: held::Listing::of(&folder, items),
+            is_dest: held::is_same_folder(&folder, dest),
+            same_drive: held::drive(&folder) == held::drive(dest),
+            folder,
         }
     }
 }

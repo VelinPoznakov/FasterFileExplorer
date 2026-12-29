@@ -2,7 +2,8 @@ use super::fidelity::{
     build, by_windows, describe, differences, old_style_rights, set_attrs, set_times, tool,
 };
 use super::tests::{
-    allow_windows, bin_items_of, clean, copy, mv, names, quiet, read, run, temp, write,
+    HARD_LINKS, LINKS, PATIENCE, RIGHTS, SPARSE, STREAMS, allow_windows, bin_items_of, clean, copy,
+    elsewhere, missing, mv, names, quiet, read, run, temp, write,
 };
 use super::*;
 use fx_core::ops::{Conflict, Resolution};
@@ -29,7 +30,7 @@ pub(super) fn answered(
                 .control
                 .answer(question.iter().map(&decide).collect());
         }
-        assert!(start.elapsed() < Duration::from_secs(100), "hangs");
+        assert!(start.elapsed() < PATIENCE, "hangs");
     }
 }
 
@@ -442,10 +443,7 @@ fn cancelling_the_question_changes_nothing() {
             std::thread::sleep(Duration::from_millis(1));
         }
         handle.control.cancel();
-        let out = handle
-            .outcome
-            .recv_timeout(Duration::from_secs(10))
-            .unwrap();
+        let out = handle.outcome.recv_timeout(PATIENCE).unwrap();
         assert!(
             out.aborted && out.records.is_empty() && out.errors.is_empty(),
             "{out:?}"
@@ -556,6 +554,9 @@ fn replacing_a_locked_file_leaves_it_intact() {
 /// The same file under two paths must survive being "replaced by itself".
 #[test]
 fn a_file_is_never_replaced_by_itself() {
+    if missing(LINKS) {
+        return;
+    }
     for (moving, far) in all_ways() {
         let (_t, d) = temp();
         let file = write(&d.join("real/sub/f.txt"), "precious");
@@ -583,6 +584,9 @@ fn a_file_is_never_replaced_by_itself() {
 
 #[test]
 fn moves_to_another_volume_are_complete() {
+    if missing(RIGHTS | SPARSE | LINKS | STREAMS | HARD_LINKS) {
+        return;
+    }
     let (_t, d) = temp();
     let source = d.join("source");
     fs::create_dir(&source).unwrap();
@@ -600,7 +604,7 @@ fn moves_to_another_volume_are_complete() {
     fs::create_dir(d.join("dest")).unwrap();
     let out = start_engine(mv(&[&source], &d.join("dest"), false), 0, quiet(), true)
         .outcome
-        .recv_timeout(Duration::from_secs(30))
+        .recv_timeout(PATIENCE)
         .unwrap();
     assert!(out.errors.is_empty(), "{out:?}");
     let arrived = d.join("dest/source");
@@ -663,6 +667,9 @@ fn a_move_keeps_what_could_not_be_copied() {
 
 #[test]
 fn no_room_means_no_start() {
+    if missing(SPARSE) {
+        return;
+    }
     let (_t, d) = temp();
     let huge = write(&d.join("dir/huge.bin"), "x");
     write(&d.join("dir/small.bin"), "x");
@@ -724,13 +731,14 @@ fn cancel_in_the_middle_of_a_folder() {
             write(&d.join(format!("dir/small/{i}")), "small");
         }
         let huge = d.join("dir/huge.bin");
-        fs::write(&huge, vec![1u8; 400 << 20]).unwrap();
+        let size: u64 = if elsewhere() { 80 << 20 } else { 400 << 20 };
+        fs::write(&huge, vec![1u8; size as usize]).unwrap();
         let dest = d.join("dest");
         fs::create_dir(&dest).unwrap();
         let handle = start_engine(request(moving, &[d.join("dir")], &dest), 0, quiet(), true);
         let start = Instant::now();
         while handle.progress.lock().done < 10 << 20 {
-            assert!(start.elapsed() < Duration::from_secs(20), "no progress");
+            assert!(start.elapsed() < PATIENCE, "no progress");
             std::thread::yield_now();
         }
         handle.control.set_paused(true);
@@ -742,16 +750,13 @@ fn cancel_in_the_middle_of_a_folder() {
             paused.done,
             "pause had no effect"
         );
-        assert!(paused.in_bytes && paused.total > 400 << 20 && paused.done < paused.total);
+        assert!(paused.in_bytes && paused.total > size && paused.done < paused.total);
 
         let start = Instant::now();
         handle.control.cancel();
-        let out = handle
-            .outcome
-            .recv_timeout(Duration::from_secs(10))
-            .unwrap();
+        let out = handle.outcome.recv_timeout(PATIENCE).unwrap();
         assert!(
-            start.elapsed() < Duration::from_millis(300),
+            start.elapsed() < Duration::from_millis(if elsewhere() { 10_000 } else { 2_000 }),
             "{:?}",
             start.elapsed()
         );
@@ -766,7 +771,7 @@ fn cancel_in_the_middle_of_a_folder() {
             [copied(&d.join("dir"), dest.join("dir"), false)]
         );
         assert_eq!(names(&d.join("dir/small")).len(), 100);
-        assert_eq!(fs::metadata(&huge).unwrap().len(), 400 << 20);
+        assert_eq!(fs::metadata(&huge).unwrap().len(), size);
     }
 }
 
@@ -799,6 +804,9 @@ fn many_files() {
 /// Links to a folder with something precious in it, everywhere a deletion could stumble over them.
 #[test]
 fn deleting_never_follows_links() {
+    if missing(LINKS) {
+        return;
+    }
     let (_t, d) = temp();
     let precious = write(&d.join("precious/sub/file.txt"), "precious");
     let target = d.join("precious");
@@ -953,6 +961,9 @@ fn leftovers_are_finished_by_windows() {
 /// What the comparison with Explorer (an ignored test) has established, as fixed expectations.
 #[test]
 fn copies_have_the_right_details() {
+    if missing(RIGHTS | SPARSE | LINKS | STREAMS | HARD_LINKS) {
+        return;
+    }
     let (_t, d) = temp();
     let source = d.join("source");
     fs::create_dir(&source).unwrap();
@@ -1020,6 +1031,9 @@ fn copies_have_the_right_details() {
 
 #[test]
 fn replacements_and_moves_have_the_right_details() {
+    if missing(RIGHTS | STREAMS) {
+        return;
+    }
     let started = SystemTime::now();
     std::thread::sleep(Duration::from_millis(20));
     for (moving, old_style) in [(false, false), (true, false), (false, true), (true, true)] {

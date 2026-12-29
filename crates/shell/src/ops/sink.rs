@@ -71,6 +71,11 @@ impl Job {
     }
 }
 
+/// Operations (by the address of their control) that have come to a stop because of a pause.
+#[cfg(test)]
+pub static WAITING: Mutex<std::collections::BTreeSet<usize>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
 pub struct Shared {
     progress: Arc<Mutex<OpProgress>>,
     control: Arc<OpControl>,
@@ -118,7 +123,24 @@ fn fate(hr: HRESULT) -> Fate {
     }
 }
 
+#[cfg(test)]
+impl Drop for Shared {
+    fn drop(&mut self) {
+        // Another control may get the same address later.
+        WAITING
+            .lock()
+            .remove(&(Arc::as_ptr(&self.control) as usize));
+    }
+}
+
 impl Shared {
+    #[cfg(test)]
+    pub fn note_pause(&self) {
+        if self.control.is_paused() {
+            WAITING.lock().insert(Arc::as_ptr(&self.control) as usize);
+        }
+    }
+
     pub fn new(progress: Arc<Mutex<OpProgress>>, control: Arc<OpControl>, wake: Wake) -> Self {
         let state = State {
             job: Job::default(),
@@ -242,6 +264,8 @@ impl Shared {
     /// Waits while paused. False once cancelled.
     pub fn checkpoint(&self) -> bool {
         while self.control.is_paused() && !self.control.is_cancelled() {
+            #[cfg(test)]
+            self.note_pause();
             std::thread::sleep(Duration::from_millis(30));
             // This thread owns (hidden) windows, so it has to stay responsive.
             pump_pending();

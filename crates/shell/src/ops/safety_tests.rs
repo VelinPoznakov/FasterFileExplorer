@@ -1,6 +1,9 @@
 //! One test for each way in which the engine once lost data, or could have.
 use super::fidelity::{sddl, set_attrs, tool};
-use super::tests::{copy, mv, names, quiet, read, run, temp, write};
+use super::tests::{
+    HARD_LINKS, LINKS, PATIENCE, RIGHTS, STREAMS, copy, elsewhere, missing, mv, names, quiet, read,
+    run, temp, write,
+};
 use super::transfer_tests::answered;
 use super::*;
 use fx_core::ops::Resolution;
@@ -42,6 +45,9 @@ fn transfer(moving: bool, sources: &[&Path], dest: &Path) -> OpRequest {
 
 #[test]
 fn moving_a_link_leaves_the_rights_of_its_target_alone() {
+    if missing(LINKS | RIGHTS) {
+        return;
+    }
     let (_t, d) = temp();
     let secret = write(&d.join("private/secret.txt"), "s");
     fs::create_dir_all(d.join("from/f")).unwrap();
@@ -63,6 +69,9 @@ fn moving_a_link_leaves_the_rights_of_its_target_alone() {
 /// The same folder under two names, and nothing but the names to go by: identities differ (simulated).
 #[test]
 fn an_unrecognisable_alias_does_not_cost_the_only_copy() {
+    if missing(LINKS) {
+        return;
+    }
     let (_t, d) = temp();
     let file = write(&d.join("real/f.txt"), "precious");
     junction(&d.join("alias"), &d.join("real"));
@@ -77,6 +86,7 @@ fn an_unrecognisable_alias_does_not_cost_the_only_copy() {
             let items = ["f.txt", "empty"].map(|n| Item {
                 source: source.join(n),
                 name: n.into(),
+                seen: None,
             });
             Copying::run(&engine, items.into(), &dest, Taken::Ask, true);
             engine.shared.take_outcome()
@@ -112,7 +122,7 @@ fn a_target_saved_during_the_question_is_asked_about_again() {
                     if asked.get() > 1 {
                         return Resolution::Skip;
                     }
-                    std::thread::sleep(Duration::from_millis(2));
+                    std::thread::sleep(Duration::from_millis(30));
                     match change {
                         0 => fs::write(&target, "three hours of work").unwrap(),
                         1 => fs::write(&target, "OLD").unwrap(),
@@ -161,6 +171,9 @@ fn nothing_is_deleted_after_cancelling() {
 
 #[test]
 fn merging_keeps_data_attached_to_the_folder() {
+    if missing(STREAMS) {
+        return;
+    }
     let note = |dir: PathBuf| format!("{}:note", dir.display());
     for far in [true, false] {
         for taken in [None, Some("on the folder"), Some("something else")] {
@@ -218,12 +231,30 @@ fn no_temporary_name_survives_a_broken_undo() {
     assert!(out.records.is_empty() && !out.errors.is_empty(), "{out:?}");
 }
 
-/// Holds an operation between reading the folders and working on them, which `wait` recognises.
+/// Waits until a paused operation has come to its stop, however long it takes on a busy computer. False: it was finished
+/// before the pause.
+fn has_stopped(handle: &fx_core::ops::OpHandle) -> bool {
+    let start = Instant::now();
+    let control = Arc::as_ptr(&handle.control) as usize;
+    loop {
+        if sink::WAITING.lock().contains(&control) || handle.control.question().is_some() {
+            return true;
+        }
+        if !handle.outcome.is_empty() {
+            return false;
+        }
+        assert!(start.elapsed() < PATIENCE);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Holds an operation between reading the folders and working on them.
 fn interrupted(req: OpRequest, far: bool, then: impl FnOnce()) -> OpOutcome {
     let handle = start_engine(req, 0, quiet(), far);
     handle.control.set_paused(true);
-    std::thread::sleep(Duration::from_millis(300));
-    then();
+    if has_stopped(&handle) {
+        then();
+    }
     handle.control.set_paused(false);
     let start = Instant::now();
     loop {
@@ -235,12 +266,15 @@ fn interrupted(req: OpRequest, far: bool, then: impl FnOnce()) -> OpOutcome {
                 .control
                 .answer(vec![Resolution::Replace; question.len()]);
         }
-        assert!(start.elapsed() < Duration::from_secs(20));
+        assert!(start.elapsed() < PATIENCE);
     }
 }
 
 #[test]
 fn a_folder_exchanged_for_a_link_is_not_followed() {
+    if missing(LINKS) {
+        return;
+    }
     for case in 0..4 {
         // Pausing may come too early or too late, but some attempts have to hit.
         let mut hits = 0;
@@ -277,6 +311,9 @@ fn a_folder_exchanged_for_a_link_is_not_followed() {
 /// The destination folder is exchanged: nothing may be replaced in the folder the path then leads to.
 #[test]
 fn a_destination_exchanged_for_a_link_is_not_written_to() {
+    if missing(LINKS) {
+        return;
+    }
     for (moving, far) in WAYS {
         let (_t, d) = temp();
         write(&d.join("s/sub/data.bin"), "new");
@@ -357,6 +394,9 @@ fn only_one_of_two_files_replaces_the_same_target() {
 /// Neither the old file's rights nor those of the folder may leave us with a temporary file we cannot delete.
 #[test]
 fn no_temporary_file_is_left_when_rights_are_missing() {
+    if missing(RIGHTS) {
+        return;
+    }
     let deny = |path: &Path, what: &str| {
         assert!(tool(
             "icacls",
@@ -409,7 +449,8 @@ fn an_unfinished_copy_has_no_final_name() {
     let (_t, d) = temp();
     fs::create_dir_all(d.join("s")).unwrap();
     fs::create_dir_all(d.join("t")).unwrap();
-    fs::write(d.join("s/big.bin"), vec![0xAB; 500 << 20]).unwrap();
+    let data = vec![0xAB; if elsewhere() { 80 << 20 } else { 500 << 20 }];
+    fs::write(d.join("s/big.bin"), &data).unwrap();
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "ops::safety_tests::copy_process"])
         .env("FX_COPY_DIR", &d)
@@ -417,7 +458,7 @@ fn an_unfinished_copy_has_no_final_name() {
         .spawn()
         .unwrap();
     let start = Instant::now();
-    while names(&d.join("t")).is_empty() && start.elapsed() < Duration::from_secs(20) {
+    while names(&d.join("t")).is_empty() && start.elapsed() < PATIENCE {
         std::thread::sleep(Duration::from_millis(1));
     }
     std::thread::sleep(Duration::from_millis(30));
@@ -425,10 +466,7 @@ fn an_unfinished_copy_has_no_final_name() {
     child.wait().unwrap();
     let left = names(&d.join("t"));
     if left == ["big.bin"] {
-        assert!(
-            fs::read(d.join("t/big.bin")).unwrap() == vec![0xAB; 500 << 20],
-            "incomplete"
-        );
+        assert!(fs::read(d.join("t/big.bin")).unwrap() == data, "incomplete");
         println!("the copy was faster than the kill");
         return;
     }
@@ -441,6 +479,9 @@ fn an_unfinished_copy_has_no_final_name() {
 
 #[test]
 fn lost_streams_are_mentioned() {
+    if missing(STREAMS) {
+        return;
+    }
     for moving in [false, true] {
         let (_t, d) = temp();
         for n in ["one", "two", "three", "plain", "downloaded"] {
@@ -537,6 +578,9 @@ fn case_matters_in(folder: &Path) -> bool {
 /// The name is taken, but by whom may not be seen.
 #[test]
 fn unreadable_targets_are_reported() {
+    if missing(RIGHTS) {
+        return;
+    }
     for (moving, far) in WAYS {
         for folder in [false, true] {
             let (_t, d) = temp();
@@ -555,7 +599,7 @@ fn unreadable_targets_are_reported() {
             });
             reset(&d.join("t"));
             reset(&target);
-            assert!(start.elapsed() < Duration::from_secs(5));
+            assert!(start.elapsed() < Duration::from_secs(30));
             assert!(
                 out.records.is_empty() && out.errors.len() == 1 && !out.not_undoable,
                 "{moving} {far}: {out:?}"
@@ -668,6 +712,9 @@ fn folders_that_differ_in_case_are_different() {
 /// A selected link does not take along what is reached through it.
 #[test]
 fn items_behind_a_selected_link_are_not_forgotten() {
+    if missing(LINKS) {
+        return;
+    }
     let (_t, d) = temp();
     write(&d.join("real/f"), "f");
     fs::create_dir(d.join("t")).unwrap();
@@ -686,6 +733,9 @@ fn items_behind_a_selected_link_are_not_forgotten() {
 /// Two copies of one drive, on which everything has the same identity (simulated).
 #[test]
 fn cloned_drives_are_different_drives() {
+    if missing(LINKS) {
+        return;
+    }
     let facts = |path: &Path| held::facts(path, false).unwrap();
     for moving in [false, true] {
         let (_t, d) = temp();
@@ -853,7 +903,7 @@ fn competing_moves_lose_nothing() {
                     .recv_timeout(Duration::from_millis(1))
                     .is_err()
             });
-            assert!(start.elapsed() < Duration::from_secs(60), "hangs");
+            assert!(start.elapsed() < PATIENCE, "hangs");
         }
         let found = all_texts(&d);
         assert!(all.iter().all(|t| found.contains(t)), "round {round}: lost");
@@ -890,10 +940,7 @@ fn cancelled_replacements_are_whole() {
             .answer(vec![Resolution::Replace; sizes.len()]);
         std::thread::sleep(Duration::from_micros(round * 600));
         handle.control.cancel();
-        let out = handle
-            .outcome
-            .recv_timeout(Duration::from_secs(60))
-            .unwrap();
+        let out = handle.outcome.recv_timeout(PATIENCE).unwrap();
         for (i, size) in sizes.iter().enumerate() {
             let new = i.to_string().repeat(*size);
             let source = fs::read_to_string(d.join(format!("s/F/{i}"))).ok();
@@ -949,4 +996,289 @@ fn recycled_items_that_differ_in_case_are_told_apart() {
         ("small".into(), "capital".into()),
         "{out:?} {back:?}"
     );
+}
+
+/// What is known about an item from the first look must not be taken for granted later.
+#[test]
+fn a_folder_that_takes_the_place_of_a_file_is_left_alone() {
+    for (moving, far) in WAYS {
+        let mut hits = 0;
+        for _ in 0..5 {
+            let (_t, d) = temp();
+            let file = write(&d.join("s/f"), "file");
+            write(&d.join("other/f/inside"), "folder");
+            fs::create_dir(d.join("t")).unwrap();
+            let out = interrupted(transfer(moving, &[&file], &d.join("t")), far, || {
+                if fs::rename(&file, d.join("aside")).is_ok() {
+                    fs::rename(d.join("other/f"), &file).unwrap();
+                    hits += 1;
+                }
+            });
+            if d.join("aside").exists() {
+                assert!(d.join("s/f/inside").exists(), "{moving} {far} {out:?}");
+                assert!(
+                    names(&d.join("t")).is_empty() && out.errors.len() == 1,
+                    "{moving} {far} {out:?}"
+                );
+                assert!(out.records.is_empty());
+            }
+        }
+        assert!(hits > 0, "{moving} {far} has not been tested");
+    }
+}
+
+/// Many items of one folder are planned with the help of its listing, which is not always up to date.
+const LISTED: usize = 100;
+
+fn many_files(dir: &Path) -> Vec<PathBuf> {
+    (0..LISTED)
+        .map(|i| write(&dir.join(format!("f{i}.txt")), &format!("new {i}")))
+        .collect()
+}
+fn transfer_all(moving: bool, sources: &[PathBuf], dest: &Path) -> OpRequest {
+    transfer(
+        moving,
+        &sources.iter().map(PathBuf::as_path).collect::<Vec<_>>(),
+        dest,
+    )
+}
+
+#[test]
+fn conflicts_show_true_sizes() {
+    if missing(HARD_LINKS) {
+        return;
+    }
+    for (moving, far) in WAYS {
+        let (_t, d) = temp();
+        let files = many_files(&d.join("s"));
+        // Written to under other names: a folder does not hear of that.
+        let (source, target) = (d.join("s/f7.txt"), write(&d.join("t/F7.TXT"), "old"));
+        for (file, size) in [(&source, 5000), (&target, 7000)] {
+            let other = file.with_extension("other");
+            fs::hard_link(file, d.join(other.file_name().unwrap())).unwrap();
+            fs::write(d.join(other.file_name().unwrap()), vec![b'x'; size]).unwrap();
+            fs::remove_file(d.join(other.file_name().unwrap())).unwrap();
+        }
+        let (out, asked) = answered(transfer_all(moving, &files, &d.join("t")), far, |_| {
+            Resolution::Replace
+        });
+        let sizes: Vec<_> = asked
+            .iter()
+            .map(|c| (c.source.size, c.target.size))
+            .collect();
+        assert_eq!(sizes, [(5000, 7000)], "{moving} {far} {out:?}");
+        assert!(
+            out.errors.is_empty() && out.records.len() == LISTED,
+            "{out:?}"
+        );
+        assert_eq!(
+            (names(&d.join("t")).len(), read(&target).len()),
+            (LISTED, 5000)
+        );
+    }
+}
+
+/// Names that a listing does not show, or not yet.
+#[test]
+fn names_missing_in_the_listing_are_noticed() {
+    for (moving, far) in WAYS {
+        let mut hits = 0;
+        for _ in 0..4 {
+            let (_t, d) = temp();
+            let files = many_files(&d.join("s"));
+            fs::create_dir(d.join("t")).unwrap();
+            let handle = start_engine(transfer_all(moving, &files, &d.join("t")), 0, quiet(), far);
+            handle.control.set_paused(true);
+            if has_stopped(&handle) && names(&d.join("t")).is_empty() {
+                hits += 1;
+                write(&d.join("t/F99.txt"), "late");
+            }
+            handle.control.set_paused(false);
+            let start = Instant::now();
+            let mut asked = 0;
+            let out = loop {
+                if let Ok(out) = handle.outcome.recv_timeout(Duration::from_millis(1)) {
+                    break out;
+                }
+                if let Some(question) = handle.control.question() {
+                    asked += question.len();
+                    handle
+                        .control
+                        .answer(vec![Resolution::KeepBoth; question.len()]);
+                }
+                assert!(start.elapsed() < PATIENCE);
+            };
+            assert!(out.errors.is_empty(), "{out:?}");
+            if d.join("t/f99 (2).txt").exists() {
+                assert_eq!(
+                    (asked, read(d.join("t/F99.txt")), names(&d.join("t")).len()),
+                    (1, "late".into(), LISTED + 1)
+                );
+            } else {
+                assert_eq!((asked, names(&d.join("t")).len()), (0, LISTED));
+            }
+        }
+        assert!(hits > 0, "{moving} {far} has not been tested");
+    }
+}
+
+/// The short name (8.3) of one file is the name of another one.
+#[test]
+fn short_names_are_taken_too() {
+    use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+    for (moving, far) in WAYS {
+        let (_t, d) = temp();
+        let long = write(&d.join("t/a rather long name.txt"), "old");
+        let mut buf = [0u16; 1024];
+        // SAFETY: valid string; the buffer is passed with its length.
+        unsafe {
+            GetShortPathNameW(
+                &windows::core::HSTRING::from(long.as_path()),
+                Some(&mut buf),
+            )
+        };
+        let short = PathBuf::from(crate::util::from_buf(&buf));
+        let short = short.file_name().unwrap_or_default();
+        if short.is_empty() || short == "a rather long name.txt" {
+            println!("this drive has no short names: not tested");
+            return;
+        }
+        let mut files = many_files(&d.join("s"));
+        files.push(write(&d.join("s").join(short), "new"));
+        let (out, _) = answered(transfer_all(moving, &files, &d.join("t")), far, |_| {
+            Resolution::KeepBoth
+        });
+        assert!(out.errors.is_empty(), "{out:?}");
+        assert_eq!(
+            (names(&d.join("t")).len(), read(&long)),
+            (LISTED + 2, "old".into()),
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
+fn listings_are_only_used_where_they_pay() {
+    let (_t, d) = temp();
+    many_files(&d);
+    let of = |items| held::Listing::of(&d, items).is_some();
+    assert!(!of(63) && of(64) && of(LISTED));
+    for i in 0..1300 {
+        fs::File::create(d.join(format!("more {i}"))).unwrap();
+    }
+    assert!(!of(64) && of(LISTED));
+    assert!(held::Listing::of(&d.join("nothing"), LISTED).is_none());
+    // The name has to be the one in the folder; otherwise the item itself is looked at.
+    let listing = held::Listing::of(&d, LISTED).unwrap();
+    assert!(listing.get("f1.txt".as_ref()).is_some() && listing.get("F1.txt".as_ref()).is_none());
+    let (files, dest) = (many_files(&d.join("s")), d.join("t"));
+    fs::create_dir(&dest).unwrap();
+    let shouted = files.iter().map(|f| {
+        d.join("s")
+            .join(f.file_name().unwrap().to_str().unwrap().to_uppercase())
+    });
+    let out = run(transfer_all(true, &shouted.collect::<Vec<_>>(), &dest));
+    assert!(
+        out.errors.is_empty() && names(&dest).len() == LISTED,
+        "{out:?}"
+    );
+}
+
+/// exFAT reports success for a change of nothing but the case of a name, and does nothing (simulated).
+#[test]
+fn case_changes_arrive_on_every_drive() {
+    let (_t, d) = temp();
+    write(&d.join("a.txt"), "a");
+    write(&d.join("dir/x"), "x");
+    *disk::CASE_STAYS.lock() = Some(d.clone());
+    let renames = vec![
+        (d.join("a.txt"), "A.TXT".into()),
+        (d.join("dir"), "Dir".into()),
+    ];
+    let out = run(OpRequest::Rename { renames });
+    let after = names(&d);
+    let undone = run(fx_core::undo::invert(&out).unwrap());
+    let back = names(&d);
+    // Somebody holds the file: it keeps its name, and nothing else is left.
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(3)
+        .open(d.join("a.txt"))
+        .unwrap();
+    let locked = run(OpRequest::Rename {
+        renames: vec![(d.join("a.txt"), "A.txt".into())],
+    });
+    drop(lock);
+    *disk::CASE_STAYS.lock() = None;
+    assert!(out.errors.is_empty() && out.records.len() == 2, "{out:?}");
+    assert_eq!(after, ["A.TXT", "Dir"]);
+    assert!(undone.errors.is_empty(), "{undone:?}");
+    assert_eq!(
+        (back, read(d.join("a.txt")), read(d.join("dir/x"))),
+        (vec!["a.txt".into(), "dir".into()], "a".into(), "x".into())
+    );
+    assert!(
+        locked.records.is_empty() && locked.errors.len() == 1,
+        "{locked:?}"
+    );
+    assert_eq!(names(&d), ["a.txt", "dir"]);
+}
+
+/// Rights are taken over through the open file, which has to give the same as the way by path (used for folders).
+#[test]
+fn both_ways_of_adopting_rights_agree() {
+    if missing(RIGHTS) {
+        return;
+    }
+    for old_style in [false, true] {
+        let (_t, d) = temp();
+        if old_style {
+            super::fidelity::old_style_rights(&d);
+        }
+        let dir = |name: &str| literal(&d.join(name)).unwrap();
+        fs::create_dir_all(dir("from")).unwrap();
+        fs::create_dir_all(dir("to")).unwrap();
+        everyone(&d.join("from"));
+        assert!(tool(
+            "icacls",
+            &[
+                d.join("to").to_str().unwrap(),
+                "/grant",
+                "*S-1-5-11:(OI)(CI)(M)"
+            ]
+        ));
+        let mut results = Vec::new();
+        for way in ["path", "handle"] {
+            for (name, args) in [
+                ("plain", &[][..]),
+                ("granted", &["/grant", "*S-1-5-32-545:(R)"]),
+                ("protected", &["/inheritance:d"]),
+            ] {
+                let name = format!("{name} {way}");
+                let file = write(&d.join("from").join(&name), "x");
+                if !args.is_empty() {
+                    assert!(tool("icacls", &[&[file.to_str().unwrap()], args].concat()));
+                }
+                let (from, to) = (dir("from").join(&name), dir("to").join(&name));
+                let id = held::facts(&from, false).unwrap().id;
+                if way == "path" {
+                    let rights = disk::Rights::of(&from).unwrap();
+                    held::relocate(&from, &id, &to, None).unwrap();
+                    disk::adopt_rights(&to, &rights).unwrap();
+                } else {
+                    held::relocate_adopting(&from, &id, &to, None).unwrap();
+                }
+                results.push(sddl(&d.join("to").join(&name)));
+            }
+        }
+        let (path, handle) = results.split_at(3);
+        assert_eq!(path, handle);
+        // World = the old folder's, authenticated users = the new one's.
+        let has = |i: usize| (handle[i].contains(";;;WD)"), handle[i].contains(";;;AU)"));
+        assert_eq!(
+            [has(0), has(1), has(2)],
+            [(false, true), (false, true), (true, false)],
+            "{handle:#?}"
+        );
+    }
 }

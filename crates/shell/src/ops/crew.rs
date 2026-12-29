@@ -46,6 +46,8 @@ impl<'a> Crew<'a> {
 
     /// Waits while paused. False = stop.
     pub fn go_on(&self) -> bool {
+        #[cfg(test)]
+        self.shared.note_pause();
         self.shared.control().checkpoint() && self.stop.load(Ordering::Relaxed) == 0
     }
 
