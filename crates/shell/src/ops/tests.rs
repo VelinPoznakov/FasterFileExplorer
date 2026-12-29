@@ -19,6 +19,9 @@ static WINDOWS_ALLOWED: AtomicBool = AtomicBool::new(false);
 pub(super) fn allow_windows() {
     WINDOWS_ALLOWED.store(true, Ordering::Relaxed);
 }
+pub(super) fn windows_allowed() -> bool {
+    WINDOWS_ALLOWED.load(Ordering::Relaxed)
+}
 /// Called by the engine before it does.
 pub(super) fn require_windows() {
     assert!(

@@ -45,6 +45,9 @@ fn speed() {
     let (_t, d) = temp();
     let source = d.join("many");
     many(&source, 5000);
+    for i in 0..100 {
+        many(&d.join(format!("tree/{}/{i}", i % 10)), 50);
+    }
     let data: Vec<u8> = (0..64u32 << 20)
         .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
         .collect();
@@ -81,6 +84,10 @@ fn speed() {
         });
         add("delete folder of 5000", timed(delete(&d.join("moved"))));
         add("copy folder of 5000", timed(copy(vec![source.clone()])));
+        add(
+            "copy tree of 5000 in 100",
+            timed(copy(vec![d.join("tree")])),
+        );
         add("copy 1 GB file", timed(copy(vec![d.join("large.bin")])));
         add("copy 1 small file", timed(copy(vec![source.join("7.txt")])));
         timed(delete(&dest));
@@ -88,4 +95,39 @@ fn speed() {
     for (what, times) in times {
         report(what, times);
     }
+}
+
+/// Leaves nothing behind: everything is restored from the Recycle Bin again.
+#[test]
+#[ignore = "measurement, uses the user's Recycle Bin"]
+fn recycling_speed() {
+    super::tests::allow_windows();
+    let (_t, d) = temp();
+    many(&d.join("many"), 300);
+    let files = children(&d.join("many"));
+    let start = Instant::now();
+    let out = run(OpRequest::Delete {
+        paths: files,
+        permanent: false,
+    });
+    println!("300 files recycled in {:?}", start.elapsed());
+    let items: Vec<_> = out
+        .records
+        .iter()
+        .filter_map(|r| match r {
+            OpRecord::Recycled { original, physical } => Some((physical.clone(), original.clone())),
+            _ => None,
+        })
+        .collect();
+    let start = Instant::now();
+    let restored = run(OpRequest::Restore {
+        items: items.clone(),
+    });
+    println!("and restored in {:?}", start.elapsed());
+    assert!(out.errors.is_empty() && items.len() == 300, "{out:?}");
+    assert!(
+        restored.errors.is_empty() && restored.records.len() == 300,
+        "{restored:?}"
+    );
+    assert!(super::tests::bin_items_of(&d).is_empty());
 }

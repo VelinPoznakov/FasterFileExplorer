@@ -9,11 +9,14 @@ mod exact;
 #[cfg(test)]
 mod fidelity;
 mod guard;
+mod held;
 #[cfg(test)]
 mod model_tests;
 mod moving;
 mod names;
 mod removing;
+#[cfg(test)]
+mod safety_tests;
 mod sink;
 #[cfg(test)]
 mod speed_tests;
@@ -117,10 +120,26 @@ struct Engine {
     shared: Arc<Shared>,
     hwnd: isize,
     other_volume: bool,
+    /// Treat the destination as a file system without named streams (for tests).
+    no_streams: bool,
     guard: OnceCell<Guard>,
     items: RefCell<Items>,
     /// Only entered when Windows' engine is needed. Last, because COM objects must be gone before it is left.
     com: OnceCell<Apartment>,
+}
+
+/// A folder by its path without links, and as the user knows it.
+struct Shown {
+    real: PathBuf,
+    given: PathBuf,
+}
+
+impl Shown {
+    /// `path`, which is in the folder, as the user knows it.
+    fn path(&self, path: &Path) -> PathBuf {
+        path.strip_prefix(&self.real)
+            .map_or_else(|_| plain(path), |rest| self.given.join(rest))
+    }
 }
 
 /// What Windows' engine is to do.
@@ -138,8 +157,7 @@ struct Leftover {
     /// Where it goes, and its name there.
     folder: PathBuf,
     name: OsString,
-    /// The user has agreed to replace what is there.
-    replace: bool,
+
     /// One of the items of the request, so that success is worth a record.
     selected: bool,
 }
@@ -150,6 +168,7 @@ impl Engine {
             shared,
             hwnd,
             other_volume,
+            no_streams: false,
             guard: OnceCell::new(),
             items: RefCell::default(),
             com: OnceCell::new(),
@@ -275,67 +294,71 @@ impl Engine {
         if left.is_empty() || self.shared.cancelled() {
             return;
         }
-        let (replacing, others): (Vec<_>, Vec<_>) = left.into_iter().partition(|l| l.replace);
-        for (group, replace) in [(others, false), (replacing, true)] {
-            let mut folders = Items::default();
-            let mut work = Vec::new();
-            let mut asks = false;
-            for left in group {
-                let Some(item) = self.item(&left.source) else {
-                    continue;
-                };
-                let folder = match how {
-                    How::Delete => None,
-                    _ => match folders.get(&left.folder) {
-                        Ok(folder) => Some(folder),
-                        Err(e) => {
-                            self.shared.error(&left.source, &message(&e));
-                            continue;
-                        }
-                    },
-                };
-                asks |= folder.is_some() && attributes(&left.folder.join(&left.name)).is_some();
-                work.push((left, item, folder));
+        #[cfg(test)]
+        if !tests::windows_allowed() {
+            for left in left {
+                self.shared.error(&left.source, "Access was denied.");
             }
-            if work.is_empty() {
-                continue;
-            }
-            let dest = if how == How::Delete {
-                None
-            } else {
-                Items::default().get(dest_dir).ok()
-            };
-            let selected = work
-                .iter()
-                .filter(|w| w.0.selected)
-                .map(|w| (w.0.source.as_path(), &w.1));
-            let job = Job::new(selected, dest.as_ref().map(|d| (dest_dir, d)));
-            let flags = match how {
-                // The user has confirmed the deletion, or the replacement, in our own UI.
-                How::Delete => FOF_NOCONFIRMATION | FOF_SILENT,
-                _ if replace => FOF_NOCONFIRMATION | FOF_SILENT,
-                _ if rename => FOF_RENAMEONCOLLISION | FOF_SILENT,
-                // Only with its own window does Windows show its current "Replace or Skip Files" dialog.
-                _ if asks => FILEOPERATION_FLAGS(0),
-                _ => FOF_SILENT,
-            };
-            self.perform(flags, job, |op| {
-                let mut queued = 0;
-                for (left, item, folder) in &work {
-                    let name = HSTRING::from(left.name.as_os_str());
-                    // SAFETY: plain COM calls with live items and strings.
-                    let result = unsafe {
-                        match (how, folder) {
-                            (How::Copy, Some(folder)) => op.CopyItem(item, folder, &name, None),
-                            (How::Move, Some(folder)) => op.MoveItem(item, folder, &name, None),
-                            _ => op.DeleteItem(item, None),
-                        }
-                    };
-                    queued += self.check(&left.source, result);
-                }
-                queued
-            });
+            return;
         }
+        let mut folders = Items::default();
+        let mut work = Vec::new();
+        let mut asks = false;
+        for left in left {
+            let Some(item) = self.item(&left.source) else {
+                continue;
+            };
+            let folder = match how {
+                How::Delete => None,
+                _ => match folders.get(&left.folder) {
+                    Ok(folder) => Some(folder),
+                    Err(e) => {
+                        self.shared.error(&left.source, &message(&e));
+                        continue;
+                    }
+                },
+            };
+            asks |= folder.is_some() && attributes(&left.folder.join(&left.name)).is_some();
+            work.push((left, item, folder));
+        }
+        if work.is_empty() {
+            return;
+        }
+        let dest = if how == How::Delete {
+            None
+        } else {
+            Items::default().get(&real(dest_dir)).ok()
+        };
+        let selected = work
+            .iter()
+            .filter(|w| w.0.selected)
+            .map(|w| (w.0.source.as_path(), &w.1));
+        let job = Job::new(selected, dest.as_ref().map(|d| (dest_dir, d)));
+        let flags = match how {
+            // The user has confirmed the deletion in our own UI. For everything else Windows has to ask itself, even if
+            // the user has agreed to replace a file: "yes to all" would also agree to losing encryption and the like.
+            How::Delete => FOF_NOCONFIRMATION | FOF_SILENT,
+            _ if rename => FOF_RENAMEONCOLLISION | FOF_SILENT,
+            // Only with its own window does Windows show its current "Replace or Skip Files" dialog.
+            _ if asks => FILEOPERATION_FLAGS(0),
+            _ => FOF_SILENT,
+        };
+        self.perform(flags, job, |op| {
+            let mut queued = 0;
+            for (left, item, folder) in &work {
+                let name = HSTRING::from(left.name.as_os_str());
+                // SAFETY: plain COM calls with live items and strings.
+                let result = unsafe {
+                    match (how, folder) {
+                        (How::Copy, Some(folder)) => op.CopyItem(item, folder, &name, None),
+                        (How::Move, Some(folder)) => op.MoveItem(item, folder, &name, None),
+                        _ => op.DeleteItem(item, None),
+                    }
+                };
+                queued += self.check(&left.source, result);
+            }
+            queued
+        });
     }
 
     fn transfer(&self, sources: &[PathBuf], dest_dir: &Path, keep_both: bool, moving: bool) {
@@ -373,7 +396,13 @@ impl Engine {
             let resolve = attrs & ATTR_DIRECTORY != 0 && !(is_link && moving);
             let inside = is_inside(dest_dir, &source, resolve);
             if let Some(parent) = source.parent().filter(|p| **p != last_parent.0) {
-                last_parent = (parent.to_owned(), real(parent) == dest_real);
+                let folder = real(parent);
+                let id = |path: &Path| held::facts(path, true).ok().map(|f| f.id);
+                let same = folder == dest_real
+                    || id(&folder)
+                        .zip(id(&dest_real))
+                        .is_some_and(|(a, b)| a.is_same(&b));
+                last_parent = (parent.to_owned(), same);
             }
             if inside {
                 self.shared.error(&source, INTO_ITSELF);
@@ -388,7 +417,6 @@ impl Engine {
                     source,
                     folder: dest_dir.into(),
                     name,
-                    replace: false,
                     selected: true,
                 });
             } else {
@@ -444,11 +472,8 @@ impl Engine {
             return false;
         };
         !self.other_volume
-            && match (
-                disk::identity(&source, false),
-                disk::identity(&folder, true),
-            ) {
-                (Some(a), Some(b)) => a.0 == b.0,
+            && match (held::facts(&source, false), held::facts(&folder, true)) {
+                (Ok(a), Ok(b)) => a.id.volume == b.id.volume,
                 _ => false,
             }
     }
@@ -630,7 +655,7 @@ fn notify_folder(path: &Path) {
 fn real(path: &Path) -> PathBuf {
     disk_path(path)
         .canonicalize()
-        .unwrap_or_else(|_| path.to_owned())
+        .unwrap_or_else(|_| literal(path).unwrap_or_else(|| path.to_owned()))
 }
 
 fn without_duplicates(paths: &[PathBuf]) -> Vec<PathBuf> {

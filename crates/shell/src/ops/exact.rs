@@ -13,6 +13,7 @@ use fx_core::entry::{ATTR_DIRECTORY, ATTR_REPARSE_POINT};
 use fx_core::ops::OpRecord;
 use fx_core::rename::validate_name;
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use windows::Win32::UI::Shell::{
     FOF_RENAMEONCOLLISION, FOF_SILENT, SHCNE_RENAMEFOLDER, SHCNE_RENAMEITEM, SHCNF_PATHW,
@@ -65,95 +66,97 @@ struct Parked {
 }
 
 impl Engine {
-    /// Strictly in the order given: bulk renames resolve cycles through temporary names, so later steps may refer to
-    /// the results of earlier ones.
     pub(super) fn rename(&self, renames: &[(PathBuf, String)]) {
-        let last_use: HashMap<String, usize> = renames
+        let steps = renames
+            .iter()
+            .filter(|(from, name)| from.file_name() != Some(OsStr::new(name)))
+            .map(|(from, name)| {
+                let to = match (from.file_name().and(from.parent()), validate_name(name)) {
+                    (None, _) => Err("This item cannot be renamed.".to_owned()),
+                    (_, Err(e)) => Err(format!("{e}.")),
+                    (Some(parent), Ok(())) => Ok(parent.join(name)),
+                };
+                (from.clone(), to)
+            });
+        self.run_steps(steps.collect(), |from, to| OpRecord::Renamed { from, to });
+    }
+
+    pub(super) fn move_exact(&self, pairs: &[(PathBuf, PathBuf)]) {
+        let steps = pairs
+            .iter()
+            .map(|(from, to)| (from.clone(), Ok(to.clone())))
+            .collect();
+        self.run_steps(steps, |from, to| OpRecord::Moved {
+            from,
+            to,
+            replaced: false,
+        });
+    }
+
+    /// Strictly in the order given: cycles are resolved through temporary names, so later steps may refer to the results
+    /// of earlier ones. If a cycle breaks, whatever waits under a temporary name gets its old one back.
+    fn run_steps(
+        &self,
+        steps: Vec<(PathBuf, Result<PathBuf, String>)>,
+        record: fn(PathBuf, PathBuf) -> OpRecord,
+    ) {
+        let last_use: HashMap<String, usize> = steps
             .iter()
             .enumerate()
             .map(|(i, (p, _))| (key(p), i))
             .collect();
-        let mut parked: HashMap<String, Parked> = HashMap::new();
+        let mut parked: Vec<Parked> = Vec::new();
         // Intermediate names that never came into being; the failure behind them has been reported.
         let mut broken = HashSet::new();
-        for (i, (from, name)) in renames.iter().enumerate() {
-            let source = key(from);
+        for (i, (from, to)) in steps.into_iter().enumerate() {
+            let source = key(&from);
             if broken.contains(&source) {
                 continue;
             }
-            let shown = parked.get(&source).map_or(from, |p| &p.original).clone();
+            let waiting = parked.iter().position(|p| key(&p.current) == source);
+            let shown = waiting.map_or(&from, |p| &parked[p].original).clone();
             if !self.shared.step(&shown) {
                 break;
             }
-            let (Some(old), Some(parent)) = (from.file_name(), from.parent()) else {
-                self.shared.error(&shown, "This item cannot be renamed.");
-                continue;
-            };
-            if old == name.as_str() {
-                continue;
-            }
-            let to = parent.join(name);
-            let result = match validate_name(name) {
-                Ok(()) => self.relocate(from, &to),
-                Err(e) => Err(format!("{e}.")),
-            };
+            let result = to.clone().and_then(|to| self.relocate(&from, &to));
             if let Err(e) = &result {
                 self.shared.error(&shown, e);
             }
+            let Ok(target) = to else { continue };
             let intermediate =
-                key(&to) != source && last_use.get(&key(&to)).is_some_and(|&j| j > i);
+                key(&target) != source && last_use.get(&key(&target)).is_some_and(|&j| j > i);
             if let Ok(Some(to)) = result {
-                self.shared.record(OpRecord::Renamed {
-                    from: from.clone(),
-                    to: to.clone(),
-                });
-                parked.remove(&source);
-                if intermediate {
-                    parked.insert(
-                        key(&to),
-                        Parked {
-                            original: from.clone(),
-                            current: to,
-                        },
-                    );
+                self.shared.record(record(from.clone(), to.clone()));
+                if let Some(waiting) = waiting {
+                    parked.remove(waiting);
                 }
-            } else if intermediate && attributes(&to).is_none() {
-                broken.insert(key(&to));
+                if intermediate {
+                    parked.push(Parked {
+                        original: from,
+                        current: to,
+                    });
+                }
+            } else if intermediate && attributes(&target).is_none() {
+                broken.insert(key(&target));
             }
         }
-        for item in parked.into_values() {
-            self.put_back(&item);
+        for item in parked.iter().rev() {
+            self.put_back(item);
         }
     }
 
     /// The final step for a parked item did not happen: it must not keep its temporary name.
     fn put_back(&self, item: &Parked) {
-        let is_dir = attributes(&item.current).is_some_and(|a| a & ATTR_DIRECTORY != 0);
-        let home = unique(&item.original, is_dir);
+        let Some(attrs) = attributes(&item.current) else {
+            return;
+        };
+        let home = unique(&item.original, attrs & ATTR_DIRECTORY != 0);
         match move_raw(&item.current, &home) {
             Ok(()) => {
                 let new = (home != item.original).then_some(home);
-                self.shared
-                    .correct_rename(&item.original, &item.current, new);
+                self.shared.correct_move(&item.original, &item.current, new);
             }
             Err(e) => self.shared.error(&item.current, &e.text()),
-        }
-    }
-
-    pub(super) fn move_exact(&self, pairs: &[(PathBuf, PathBuf)]) {
-        for (from, to) in pairs {
-            if !self.shared.step(from) {
-                return;
-            }
-            match self.relocate(from, to) {
-                Ok(Some(to)) => self.shared.record(OpRecord::Moved {
-                    from: from.clone(),
-                    to,
-                    replaced: false,
-                }),
-                Ok(None) => {}
-                Err(e) => self.shared.error(from, &e),
-            }
         }
     }
 
@@ -256,7 +259,6 @@ impl Engine {
                 source,
                 folder,
                 name: name.to_owned(),
-                replace: false,
                 selected: true,
             };
             self.by_shell(How::Move, vec![left], parent, true);

@@ -14,9 +14,10 @@ use std::sync::atomic::AtomicI32;
 use windows::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_DIR_NOT_EMPTY, ERROR_DISK_FULL,
     ERROR_ELEVATION_REQUIRED, ERROR_ENCRYPTION_FAILED, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND,
-    ERROR_HANDLE_DISK_FULL, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_LOCK_VIOLATION,
-    ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND, ERROR_PRIVILEGE_NOT_HELD, ERROR_REQUEST_ABORTED,
-    ERROR_SHARING_VIOLATION, FILETIME, HANDLE, HLOCAL, LocalFree, WIN32_ERROR,
+    ERROR_HANDLE_DISK_FULL, ERROR_HANDLE_EOF, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER,
+    ERROR_LOCK_VIOLATION, ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND, ERROR_PRIVILEGE_NOT_HELD,
+    ERROR_REQUEST_ABORTED, ERROR_SHARING_VIOLATION, FILETIME, HANDLE, HLOCAL, LocalFree,
+    WIN32_ERROR,
 };
 use windows::Win32::Security::Authorization::{
     GetNamedSecurityInfoW, SE_FILE_OBJECT, SetNamedSecurityInfoW,
@@ -28,17 +29,17 @@ use windows::Win32::Security::{
     UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
 use windows::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, COPY_FILE_FAIL_IF_EXISTS, COPYFILE2_EXTENDED_PARAMETERS, CopyFile2,
-    CreateDirectoryW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_DISPOSITION_FLAG_DELETE,
+    COPY_FILE_FAIL_IF_EXISTS, COPYFILE2_EXTENDED_PARAMETERS, CopyFile2, CreateDirectoryW,
+    FILE_ATTRIBUTE_NORMAL, FILE_DISPOSITION_FLAG_DELETE,
     FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
     FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES,
-    FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES, FileDispositionInfo,
-    FileDispositionInfoEx, FileIdInfo, FindClose, FindFirstStreamW, FindNextStreamW,
-    FindStreamInfoStandard, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileInformationByHandle,
-    GetFileInformationByHandleEx, GetVolumeInformationW, GetVolumePathNameW, MOVE_FILE_FLAGS,
-    MOVEFILE_REPLACE_EXISTING, MoveFileExW, PCOPYFILE2_PROGRESS_ROUTINE, SetFileAttributesW,
-    SetFileInformationByHandle, SetFileTime, WIN32_FIND_STREAM_DATA,
+    FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES, FileDispositionInfo, FileDispositionInfoEx,
+    FindClose, FindFirstFileW, FindFirstStreamW, FindNextFileW, FindNextStreamW,
+    FindStreamInfoStandard, GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeInformationW,
+    GetVolumePathNameW, MOVE_FILE_FLAGS, MOVEFILE_REPLACE_EXISTING, MoveFileExW,
+    PCOPYFILE2_PROGRESS_ROUTINE, SetFileAttributesW, SetFileInformationByHandle, SetFileTime,
+    WIN32_FIND_DATAW, WIN32_FIND_STREAM_DATA,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{
@@ -59,6 +60,8 @@ pub enum Trouble {
     /// No space left.
     Full,
     Cancelled,
+    /// The user has been told already.
+    Reported,
     Other(String),
 }
 
@@ -66,12 +69,14 @@ impl From<Error> for Trouble {
     fn from(e: Error) -> Self {
         match WIN32_ERROR::from_error(&e) {
             Some(ERROR_FILE_EXISTS | ERROR_ALREADY_EXISTS) => Self::Exists,
-            Some(
-                ERROR_ACCESS_DENIED
-                | ERROR_ELEVATION_REQUIRED
-                | ERROR_PRIVILEGE_NOT_HELD
-                | ERROR_ENCRYPTION_FAILED,
-            ) => Self::Denied,
+            Some(ERROR_ACCESS_DENIED | ERROR_ELEVATION_REQUIRED | ERROR_PRIVILEGE_NOT_HELD) => {
+                Self::Denied
+            }
+            // Never to be answered by copying without encryption.
+            Some(ERROR_ENCRYPTION_FAILED) => Self::Other(
+                "The file is encrypted, and could not be stored encrypted at the destination."
+                    .into(),
+            ),
             Some(ERROR_DISK_FULL | ERROR_HANDLE_DISK_FULL) => Self::Full,
             Some(ERROR_REQUEST_ABORTED) => Self::Cancelled,
             Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION) => {
@@ -95,22 +100,22 @@ impl Trouble {
             Self::Exists => super::EXISTS.into(),
             Self::Denied => "Access was denied.".into(),
             Self::Full => "There is not enough space on the destination disk.".into(),
-            Self::Cancelled => "The operation was cancelled.".into(),
+            Self::Cancelled | Self::Reported => "The operation was cancelled.".into(),
             Self::Other(text) => text.clone(),
         }
     }
 }
 
-type Step = std::result::Result<(), Trouble>;
+pub type Step = std::result::Result<(), Trouble>;
 
-fn open(path: &Path, access: u32, flags: u32) -> std::io::Result<File> {
+pub fn open(path: &Path, access: u32, flags: u32) -> std::io::Result<File> {
     OpenOptions::new()
         .access_mode(access)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | flags)
         .open(path)
 }
 
-fn handle(file: &File) -> HANDLE {
+pub fn handle(file: &File) -> HANDLE {
     HANDLE(file.as_raw_handle())
 }
 
@@ -167,14 +172,8 @@ pub fn rename_new(from: &Path, to: &Path) -> Step {
     })
 }
 
-/// Atomically puts the file `from` in the place of the existing file `to`, which may be read-only.
+/// Puts the file `from` in the place of the existing file `to`, which may be read-only. The older way; see `held`.
 pub fn rename_over(from: &Path, to: &Path) -> Step {
-    // The system calls a target in use "access denied", which would lead to a pointless question for more rights.
-    drop(open(
-        to,
-        DELETE.0 | FILE_READ_ATTRIBUTES.0,
-        FILE_FLAG_OPEN_REPARSE_POINT.0,
-    )?);
     let (from, target) = (HSTRING::from(from), HSTRING::from(to));
     // SAFETY: valid strings.
     let replace = || unsafe { MoveFileExW(&from, &target, MOVEFILE_REPLACE_EXISTING) };
@@ -356,13 +355,9 @@ pub fn adopt_rights(path: &Path) -> Step {
     }
 }
 
-/// Deletes a file, an empty folder, or a link (never what it points to), also if read-only.
-pub fn delete(path: &Path) -> Step {
-    let file = open(
-        path,
-        DELETE.0 | FILE_READ_ATTRIBUTES.0,
-        FILE_FLAG_OPEN_REPARSE_POINT.0,
-    )?;
+/// Deletes a file, an empty folder, or a link (never what it points to), also if read-only. `file` is open for that;
+/// `path` is only used where the file system is too old.
+pub fn dispose(path: &Path, file: &File) -> Step {
     let flags = FILE_DISPOSITION_FLAG_DELETE.0
         | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS.0
         | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE.0;
@@ -373,7 +368,7 @@ pub fn delete(path: &Path) -> Step {
     let result = unsafe {
         let size = size_of_val(&info) as u32;
         SetFileInformationByHandle(
-            handle(&file),
+            handle(file),
             FileDispositionInfoEx,
             (&raw const info).cast(),
             size,
@@ -382,7 +377,7 @@ pub fn delete(path: &Path) -> Step {
     let Err(error) = result else { return Ok(()) };
     match WIN32_ERROR::from_error(&error) {
         Some(ERROR_INVALID_PARAMETER | ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED) => {
-            delete_classic(path, &file)
+            delete_classic(path, file)
         }
         Some(ERROR_DIR_NOT_EMPTY) => Err(Trouble::Other("The folder is not empty.".into())),
         _ => Err(error.into()),
@@ -459,56 +454,55 @@ pub fn clone_link(from: &Path, to: &Path, is_dir: bool) -> Step {
         Ok(())
     };
     write().inspect_err(|_| {
-        // Still the empty item created above.
-        let _ = delete(to);
+        // Still the empty item created above; neither call removes anything with contents.
+        let _ = std::fs::remove_dir(to);
+        if std::fs::metadata(to).is_ok_and(|m| m.is_file() && m.len() == 0) {
+            let _ = std::fs::remove_file(to);
+        }
     })
 }
 
-/// Volume and number of an item. Two paths with the same identity are the same item (or hard links to it).
-pub fn identity(path: &Path, follow: bool) -> Option<(u64, [u8; 16])> {
-    let flags = if follow {
-        0
-    } else {
-        FILE_FLAG_OPEN_REPARSE_POINT.0
-    };
-    let file = open(path, FILE_READ_ATTRIBUTES.0, flags).ok()?;
-    let mut info = FILE_ID_INFO::default();
-    let mut classic = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: structures and size match the calls.
+/// Names in a folder that match a pattern.
+pub fn find(pattern: &Path) -> windows::core::Result<Vec<OsString>> {
+    let mut data = WIN32_FIND_DATAW::default();
+    let mut found = Vec::new();
+    // SAFETY: valid string; the search handle is closed.
     unsafe {
-        let size = size_of_val(&info) as u32;
-        if GetFileInformationByHandleEx(handle(&file), FileIdInfo, (&raw mut info).cast(), size)
-            .is_ok()
-        {
-            return Some((info.VolumeSerialNumber, info.FileId.Identifier));
+        let search = FindFirstFileW(&HSTRING::from(pattern), &mut data)?;
+        loop {
+            found.push(from_buf(&data.cFileName));
+            if FindNextFileW(search, &mut data).is_err() {
+                break;
+            }
         }
-        // FAT and older servers.
-        GetFileInformationByHandle(handle(&file), &mut classic).ok()?;
+        let _ = FindClose(search);
     }
-    let index = (u128::from(classic.nFileIndexHigh) << 32) | u128::from(classic.nFileIndexLow);
-    Some((u64::from(classic.dwVolumeSerialNumber), index.to_ne_bytes()))
-}
-
-/// When in doubt yes: the answer protects a file from being replaced by itself.
-pub fn same_item(a: &Path, b: &Path) -> bool {
-    match (identity(a, false), identity(b, false)) {
-        (Some(a), Some(b)) => a == b,
-        _ => true,
-    }
+    Ok(found)
 }
 
 /// Named streams with contents that cannot be recreated (":name"). The mark of downloaded files does not count.
-fn named_streams(path: &Path) -> Vec<OsString> {
+pub fn named_streams(path: &Path) -> std::result::Result<Vec<OsString>, Trouble> {
     let mut data = WIN32_FIND_STREAM_DATA::default();
     let mut found = Vec::new();
     // SAFETY: the structure matches the information level; the search handle is closed.
     unsafe {
         let name = HSTRING::from(path);
-        let Ok(search) =
-            FindFirstStreamW(&name, FindStreamInfoStandard, (&raw mut data).cast(), None)
-        else {
-            return found;
-        };
+        let search =
+            match FindFirstStreamW(&name, FindStreamInfoStandard, (&raw mut data).cast(), None) {
+                Ok(search) => search,
+                Err(e) => {
+                    return match WIN32_ERROR::from_error(&e) {
+                        // None at all, or a file system that knows none.
+                        Some(
+                            ERROR_HANDLE_EOF
+                            | ERROR_INVALID_PARAMETER
+                            | ERROR_NOT_SUPPORTED
+                            | ERROR_INVALID_FUNCTION,
+                        ) => Ok(found),
+                        _ => Err(e.into()),
+                    };
+                }
+            };
         loop {
             let name = from_buf(&data.cStreamName);
             let own = name.to_str().map(|n| n.trim_end_matches(":$DATA"));
@@ -521,28 +515,36 @@ fn named_streams(path: &Path) -> Vec<OsString> {
         }
         let _ = FindClose(search);
     }
-    found
+    Ok(found)
 }
 
-pub fn has_named_streams(path: &Path) -> bool {
-    !named_streams(path).is_empty()
-}
-
-/// Copies the named streams of a folder. Existing ones are not touched, and make it fail.
+/// Copies the named streams of a folder. Existing ones are not touched, and make it fail unless they are the same.
 pub fn carry_streams(from: &Path, to: &Path) -> Step {
-    for name in named_streams(from) {
+    for name in named_streams(from)? {
         let stream = |path: &Path| {
             let mut stream = path.as_os_str().to_owned();
             stream.push(&name);
             stream
         };
         let mut source = File::open(stream(from))?;
-        let mut target = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(stream(to))?;
-        std::io::copy(&mut source, &mut target)?;
-        target.sync_all()?;
+        let there = stream(to);
+        match OpenOptions::new().write(true).create_new(true).open(&there) {
+            Ok(mut target) => {
+                let written =
+                    std::io::copy(&mut source, &mut target).and_then(|_| target.sync_all());
+                if let Err(e) = written {
+                    drop(target);
+                    let _ = std::fs::remove_file(&there);
+                    return Err(e.into());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if std::fs::read(stream(from))? != std::fs::read(&there)? {
+                    return Err(Trouble::Exists);
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
     }
     Ok(())
 }
@@ -595,9 +597,9 @@ fn root_of(path: &Path) -> Option<HSTRING> {
     Some(HSTRING::from(from_buf(&buf).as_os_str()))
 }
 
-/// Working on many files at once only helps where reading and writing at several places costs nothing. More than four
-/// gained nothing in measurements (5000 small files, NVMe, 4 to 32 threads): the virus scanner sets the pace then, and
-/// other programs need the processor as well.
+/// Working on many files at once only helps where reading and writing at several places costs nothing. More than six
+/// threads gained nothing in measurements (small files, NVMe): the virus scanner seems to set the pace then, and other
+/// programs need the processor as well.
 pub fn threads(path: &Path) -> usize {
     let Some(volume) = root_of(path) else {
         return 2;
@@ -606,7 +608,7 @@ pub fn threads(path: &Path) -> usize {
     if unsafe { GetDriveTypeW(&volume) } != DRIVE_FIXED || seek_penalty(&volume) {
         return 2;
     }
-    std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 4))
+    std::thread::available_parallelism().map_or(4, |n| (n.get() / 2).clamp(2, 6))
 }
 
 /// Mechanical disk. Unknown counts as no.
@@ -652,6 +654,7 @@ fn seek_penalty(volume: &HSTRING) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ops::held::{self, facts};
     use std::fs;
 
     #[test]
@@ -677,7 +680,13 @@ mod tests {
                 let in_use = Err(Trouble::Other(
                     "The item is in use by another program.".into(),
                 ));
-                assert_eq!((rename_over(&a, &b), delete(&b)), (in_use.clone(), in_use));
+                let (from, to) = (facts(&a, false).unwrap(), facts(&b, false).unwrap());
+                let replaced = held::relocate(&a, &from.id, &b, Some(&to));
+                assert_eq!(
+                    (replaced, held::delete(&b, &to.id)),
+                    (in_use.clone(), in_use)
+                );
+                assert!(rename_over(&a, &b).is_err());
                 drop(lock);
                 assert_eq!(
                     (fs::read(&a).unwrap(), fs::read(&b).unwrap()),
@@ -694,8 +703,12 @@ mod tests {
             Err(Trouble::Exists)
         );
         assert_eq!(rename_new(&b, &a), Err(Trouble::Exists));
+        // Must not lead to Windows' engine, which could go on without encryption.
+        let encryption = Error::from(ERROR_ENCRYPTION_FAILED.to_hresult());
+        assert!(matches!(Trouble::from(encryption), Trouble::Other(_)));
         fs::write(a.join("x"), "x").unwrap();
-        assert!(delete(&a).is_err() && a.join("x").exists());
+        let id = facts(&a, false).unwrap().id;
+        assert!(held::delete(&a, &id).is_err() && a.join("x").exists());
         stop.store(1, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(
             copy_new(&b, &dir.path().join("c"), &stop, None, null_mut()),

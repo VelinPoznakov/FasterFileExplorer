@@ -1,0 +1,861 @@
+//! Acting on exactly the item that was looked at before. A path can come to mean something else at any moment: a file is
+//! saved anew, a folder makes way for a link that leads elsewhere. So everything that destroys something opens the item
+//! first, compares it with what is known, and then works through that same handle.
+use super::disk::{self, Step, Trouble, handle, open};
+use fx_core::entry::{ATTR_DIRECTORY, ATTR_REPARSE_POINT};
+use parking_lot::Mutex;
+use std::ffi::OsString;
+use std::fs::{File, OpenOptions};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::{FromRawHandle, OwnedHandle};
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use windows::Win32::Foundation::{
+    ERROR_FILE_NOT_FOUND, ERROR_INVALID_FUNCTION, ERROR_INVALID_LEVEL, ERROR_INVALID_PARAMETER,
+    ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION,
+    FILETIME, WAIT_OBJECT_0, WIN32_ERROR,
+};
+use windows::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO,
+    FILE_INFO_BY_HANDLE_CLASS, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO,
+    FILE_STANDARD_INFO, FILE_WRITE_ATTRIBUTES, FileAttributeTagInfo, FileBasicInfo,
+    FileIdExtdDirectoryInfo, FileIdExtdDirectoryRestartInfo, FileIdInfo, FileRenameInfo,
+    FileRenameInfoEx, FileStandardInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    SetFileInformationByHandle,
+};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, WaitForSingleObject,
+};
+
+/// Set for links that stand for another item: symbolic links, junctions, mounted folders.
+const NAME_SURROGATE: u32 = 0x2000_0000;
+const CHANGED: &str =
+    "This item was changed or replaced by another program in the meantime. It was left alone.";
+
+/// Volume and number of an item. The same for all names of a file, and for all paths that lead to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Id {
+    pub volume: u64,
+    item: [u8; 16],
+}
+
+impl Id {
+    /// Some servers have no numbers for their files. Such identities say nothing at all.
+    pub fn is_known(&self) -> bool {
+        self.item != [0; 16] && self.item != [0xFF; 16]
+    }
+    /// Certainly the same item.
+    pub fn is_same(&self, other: &Self) -> bool {
+        self.is_known() && self == other
+    }
+}
+
+/// What an item was like when it was looked at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Facts {
+    pub id: Id,
+    pub attrs: u32,
+    pub size: u64,
+    pub modified: u64,
+    pub is_link: bool,
+}
+
+impl Facts {
+    pub fn is_dir(&self) -> bool {
+        self.attrs & ATTR_DIRECTORY != 0
+    }
+    /// The same item with the same contents, as far as can be told without reading them.
+    fn is_still(&self, before: &Self) -> bool {
+        self.id == before.id
+            && self.size == before.size
+            && self.modified == before.modified
+            && self.is_link == before.is_link
+            && self.is_dir() == before.is_dir()
+    }
+}
+
+fn query<T: Default>(file: &File, class: FILE_INFO_BY_HANDLE_CLASS) -> windows::core::Result<T> {
+    let mut info = T::default();
+    // SAFETY: callers pair each class with its structure; the size is passed along.
+    unsafe {
+        GetFileInformationByHandleEx(
+            handle(file),
+            class,
+            (&raw mut info).cast(),
+            size_of::<T>() as u32,
+        )
+    }?;
+    Ok(info)
+}
+
+fn id_of(file: &File) -> windows::core::Result<Id> {
+    if let Ok(info) = query::<FILE_ID_INFO>(file, FileIdInfo) {
+        return Ok(Id {
+            volume: info.VolumeSerialNumber,
+            item: info.FileId.Identifier,
+        });
+    }
+    // FAT and older servers.
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: pointer to a live local.
+    unsafe { GetFileInformationByHandle(handle(file), &mut info) }?;
+    let index = (u128::from(info.nFileIndexHigh) << 32) | u128::from(info.nFileIndexLow);
+    Ok(Id {
+        volume: u64::from(info.dwVolumeSerialNumber),
+        item: index.to_ne_bytes(),
+    })
+}
+
+fn facts_of(file: &File) -> Result<Facts, Trouble> {
+    let basic: FILE_BASIC_INFO = query(file, FileBasicInfo)?;
+    let standard: FILE_STANDARD_INFO = query(file, FileStandardInfo)?;
+    let mut is_link = false;
+    if basic.FileAttributes & ATTR_REPARSE_POINT != 0 {
+        let tag: FILE_ATTRIBUTE_TAG_INFO = query(file, FileAttributeTagInfo)?;
+        is_link = tag.ReparseTag & NAME_SURROGATE != 0;
+    }
+    let is_dir = basic.FileAttributes & ATTR_DIRECTORY != 0;
+    Ok(Facts {
+        id: id_of(file)?,
+        attrs: basic.FileAttributes,
+        size: if is_dir { 0 } else { standard.EndOfFile as u64 },
+        modified: basic.LastWriteTime as u64,
+        is_link,
+    })
+}
+
+/// `follow`: of what a link leads to.
+pub fn facts(path: &Path, follow: bool) -> Result<Facts, Trouble> {
+    let flags = if follow {
+        0
+    } else {
+        FILE_FLAG_OPEN_REPARSE_POINT.0
+    };
+    facts_of(&open(path, FILE_READ_ATTRIBUTES.0, flags)?)
+}
+
+#[cfg(test)]
+pub static ALIAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn same_item(a: &Facts, b: &Facts) -> bool {
+    // Some servers give the same file another identity under another name; tests play that.
+    #[cfg(test)]
+    if ALIAS.load(Ordering::Relaxed) {
+        return false;
+    }
+    a.id.is_same(&b.id)
+}
+
+/// One folder under two names, however different their identities look: what is created in one appears in the other.
+/// When in doubt yes.
+pub fn is_alias(a: &Path, b: &Path) -> bool {
+    let name = temporary_name();
+    let path = a.join(&name);
+    let mut options = OpenOptions::new();
+    options
+        .write(true)
+        .create_new(true)
+        .access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0);
+    let Ok(file) = options.open(&path) else {
+        return true;
+    };
+    let appeared = std::fs::symlink_metadata(b.join(&name));
+    let _ = disk::dispose(&path, &file);
+    !appeared.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// A folder that cannot be renamed, moved or deleted while this exists, and neither can those it is in. So paths into it
+/// keep their meaning.
+pub struct Pinned {
+    file: File,
+    pub facts: Facts,
+}
+
+/// `expected`: identity from an earlier look; any other folder is refused, and so is a link (unless `follow`).
+pub fn pin(path: &Path, expected: Option<&Id>, follow: bool) -> Result<Pinned, Trouble> {
+    let flags = FILE_FLAG_BACKUP_SEMANTICS.0
+        | if follow {
+            0
+        } else {
+            FILE_FLAG_OPEN_REPARSE_POINT.0
+        };
+    let attempt = |access: u32, share: u32| {
+        OpenOptions::new()
+            .access_mode(access)
+            .share_mode(share)
+            .custom_flags(flags)
+            .open(path)
+    };
+    // Reading the list is what makes the missing permission to delete (4) count.
+    let list = FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0;
+    let file = match attempt(list, 3) {
+        // Somebody has already opened it for deleting or renaming. The identity is checked all the same.
+        Err(e) if is(&e, ERROR_SHARING_VIOLATION) => attempt(list, 7)?,
+        other => other?,
+    };
+    let facts = facts_of(&file)?;
+    if !facts.is_dir() || (facts.is_link && !follow) || expected.is_some_and(|id| *id != facts.id) {
+        return Err(Trouble::Other(CHANGED.into()));
+    }
+    Ok(Pinned { file, facts })
+}
+
+/// Same for a folder that only receives something, and may not be readable for us.
+pub fn pin_target(path: &Path, expected: &Id) -> Result<Pinned, Trouble> {
+    match pin(path, Some(expected), false) {
+        Err(Trouble::Denied) => {
+            let file = open(path, FILE_READ_ATTRIBUTES.0, FILE_FLAG_OPEN_REPARSE_POINT.0)?;
+            let facts = facts_of(&file)?;
+            if facts.id == *expected {
+                Ok(Pinned { file, facts })
+            } else {
+                Err(Trouble::Other(CHANGED.into()))
+            }
+        }
+        other => other,
+    }
+}
+
+fn is(e: &std::io::Error, code: WIN32_ERROR) -> bool {
+    e.raw_os_error() == Some(code.0 as i32)
+}
+
+pub struct Entry {
+    pub name: OsString,
+    pub facts: Facts,
+}
+
+impl Pinned {
+    /// What is in the folder, asked of the folder itself and not of its path.
+    pub fn entries(&self, path: &Path) -> Result<Vec<Entry>, Trouble> {
+        let mut out = Vec::new();
+        let mut buf = vec![0u64; 8192];
+        let mut class = FileIdExtdDirectoryRestartInfo;
+        loop {
+            let size = (buf.len() * 8) as u32;
+            // SAFETY: the buffer is 8-byte aligned and passed with its size.
+            let result = unsafe {
+                GetFileInformationByHandleEx(
+                    handle(&self.file),
+                    class,
+                    buf.as_mut_ptr().cast(),
+                    size,
+                )
+            };
+            if let Err(e) = result {
+                return match WIN32_ERROR::from_error(&e) {
+                    Some(ERROR_NO_MORE_FILES | ERROR_FILE_NOT_FOUND) => Ok(out),
+                    Some(
+                        ERROR_INVALID_PARAMETER
+                        | ERROR_INVALID_FUNCTION
+                        | ERROR_NOT_SUPPORTED
+                        | ERROR_INVALID_LEVEL,
+                    ) if out.is_empty() => entries_one_by_one(path),
+                    _ => Err(e.into()),
+                };
+            }
+            class = FileIdExtdDirectoryInfo;
+            let first = out.is_empty();
+            let mut at = 0usize;
+            loop {
+                // SAFETY: the system has filled the buffer with a chain of entries; each states where the next one
+                // begins and how long its name is.
+                let (next, entry) = unsafe {
+                    let info = buf
+                        .as_ptr()
+                        .cast::<u8>()
+                        .add(at)
+                        .cast::<FILE_ID_EXTD_DIR_INFO>();
+                    let name = std::slice::from_raw_parts(
+                        (&raw const (*info).FileName).cast::<u16>(),
+                        (*info).FileNameLength as usize / 2,
+                    );
+                    (
+                        (*info).NextEntryOffset as usize,
+                        self.entry(&*info, OsString::from_wide(name)),
+                    )
+                };
+                if entry.name != "." && entry.name != ".." {
+                    out.push(entry);
+                }
+                if next == 0 {
+                    break;
+                }
+                at += next;
+            }
+            // Not every file system gives an item the same number here as when it is opened.
+            if first
+                && let Some(entry) = out.first()
+                && facts(&path.join(&entry.name), false).is_ok_and(|f| f.id != entry.facts.id)
+            {
+                return entries_one_by_one(path);
+            }
+        }
+    }
+
+    fn entry(&self, info: &FILE_ID_EXTD_DIR_INFO, name: OsString) -> Entry {
+        let attrs = info.FileAttributes;
+        let facts = Facts {
+            id: Id {
+                volume: self.facts.id.volume,
+                item: info.FileId.Identifier,
+            },
+            attrs,
+            size: if attrs & ATTR_DIRECTORY != 0 {
+                0
+            } else {
+                info.EndOfFile as u64
+            },
+            modified: info.LastWriteTime as u64,
+            is_link: attrs & ATTR_REPARSE_POINT != 0 && info.ReparsePointTag & NAME_SURROGATE != 0,
+        };
+        Entry { name, facts }
+    }
+}
+
+/// For file systems that do not list identities. The folder is pinned, so its path is still good.
+fn entries_one_by_one(path: &Path) -> Result<Vec<Entry>, Trouble> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(path)? {
+        let name = entry?.file_name();
+        out.push(Entry {
+            facts: facts(&path.join(&name), false)?,
+            name,
+        });
+    }
+    Ok(out)
+}
+
+/// Deletes a file, an empty folder, or a link (never what it points to), if it is still the item known as `id`.
+pub fn delete(path: &Path, id: &Id) -> Step {
+    let file = open(
+        path,
+        DELETE.0 | FILE_READ_ATTRIBUTES.0,
+        FILE_FLAG_OPEN_REPARSE_POINT.0,
+    )?;
+    if id_of(&file)? != *id {
+        return Err(Trouble::Other(CHANGED.into()));
+    }
+    disk::dispose(path, &file)
+}
+
+/// Deletes the original of a copy, but only as it was when it was copied, and not while anybody is writing to it.
+pub fn delete_unchanged(path: &Path, before: &Facts) -> Step {
+    let file = OpenOptions::new()
+        .access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0)
+        .share_mode(1)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)?;
+    if !facts_of(&file)?.is_still(before) {
+        return Err(Trouble::Other(CHANGED.into()));
+    }
+    disk::dispose(path, &file)
+}
+
+/// Gives an open item (with the right to delete it) a new place on the same volume.
+fn rename(file: &File, to: &Path, replace: bool) -> windows::core::Result<()> {
+    const REPLACE: u32 = 0x1;
+    const POSIX: u32 = 0x2;
+    const IGNORE_READ_ONLY: u32 = 0x40;
+    let name: Vec<u16> = to.as_os_str().encode_wide().collect();
+    let size = std::mem::offset_of!(FILE_RENAME_INFO, FileName) + (name.len() + 1) * 2;
+    let mut buf = vec![
+        0u64;
+        size.div_ceil(8)
+            .max(size_of::<FILE_RENAME_INFO>().div_ceil(8))
+    ];
+    // SAFETY: the zeroed, aligned buffer is large enough for the structure with the whole name and its terminator.
+    unsafe {
+        let info = buf.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+        (*info).FileNameLength = (name.len() * 2) as u32;
+        std::ptr::copy_nonoverlapping(
+            name.as_ptr(),
+            (&raw mut (*info).FileName).cast(),
+            name.len(),
+        );
+        let class = if replace {
+            (*info).Anonymous.Flags = REPLACE | POSIX | IGNORE_READ_ONLY;
+            FileRenameInfoEx
+        } else {
+            FileRenameInfo
+        };
+        SetFileInformationByHandle(handle(file), class, info.cast(), size as u32)
+    }
+}
+
+fn rename_new(file: &File, to: &Path) -> Step {
+    rename(file, to, false).map_err(|e| match e.into() {
+        // An existing folder of that name is reported as denied access.
+        Trouble::Denied if std::fs::symlink_metadata(to).is_ok() => Trouble::Exists,
+        other => other,
+    })
+}
+
+/// Opens the file that is to be replaced and makes sure that it is the one the user was asked about, unchanged. Nobody can
+/// write to it as long as it is held. `None` = it is gone.
+fn hold_target(to: &Path, shown: &Facts) -> Result<Option<File>, Trouble> {
+    let opened = OpenOptions::new()
+        .access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0)
+        .share_mode(1 | 4)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(to);
+    let file = match opened {
+        Err(e) if is(&e, ERROR_FILE_NOT_FOUND) || is(&e, ERROR_PATH_NOT_FOUND) => return Ok(None),
+        other => other?,
+    };
+    let now = facts_of(&file)?;
+    if now.is_dir() || !now.is_still(shown) {
+        Err(Trouble::Exists)
+    } else {
+        Ok(Some(file))
+    }
+}
+
+/// Atomically puts `file` in the place of the file at `to`, provided that this is still the one that was shown.
+fn put_over(file: &File, from: &Path, to: &Path, shown: &Facts) -> Step {
+    // Two of our own threads must not both find the target unchanged and then replace it one after the other.
+    static PLACING: [Mutex<()>; 16] = [const { Mutex::new(()) }; 16];
+    let _alone = PLACING[usize::from(shown.id.item.iter().fold(0, |a, b| a ^ b) % 16)].lock();
+    let Some(target) = hold_target(to, shown)? else {
+        return rename_new(file, to);
+    };
+    let own: Option<FILE_BASIC_INFO> = query(file, FileBasicInfo).ok();
+    let Err(error) = rename(file, to, true) else {
+        // The system hands the creation time of a file on to the next one of that name.
+        if let Some(own) = own
+            && query::<FILE_BASIC_INFO>(file, FileBasicInfo)
+                .is_ok_and(|now| now.CreationTime != own.CreationTime)
+        {
+            // Zero stands for "leave as it is".
+            let info = FILE_BASIC_INFO {
+                CreationTime: own.CreationTime,
+                ..Default::default()
+            };
+            // SAFETY: structure and size match the information class. Failing is no reason to give up.
+            let _ = unsafe {
+                let size = size_of_val(&info) as u32;
+                SetFileInformationByHandle(
+                    handle(file),
+                    FileBasicInfo,
+                    (&raw const info).cast(),
+                    size,
+                )
+            };
+        }
+        return Ok(());
+    };
+    match WIN32_ERROR::from_error(&error) {
+        Some(
+            ERROR_INVALID_PARAMETER
+            | ERROR_INVALID_FUNCTION
+            | ERROR_NOT_SUPPORTED
+            | ERROR_INVALID_LEVEL,
+        ) => {
+            // FAT, exFAT, many servers. There the target must not be open, which leaves a tiny gap after the check.
+            drop(target);
+            disk::rename_over(from, to)
+        }
+        _ => Err(error.into()),
+    }
+}
+
+/// Is there anything to be said against replacing `to` by `from`? Asked before the work, and again at the end of it.
+pub fn may_replace(from: &Path, to: &Path, shown: &Facts) -> Step {
+    if let Some(target) = hold_target(to, shown)?
+        && same_item(&facts(from, false)?, &facts_of(&target)?)
+    {
+        return Err(same_file());
+    }
+    Ok(())
+}
+
+pub fn same_file() -> Trouble {
+    Trouble::Other("The source and the destination are the same file.".into())
+}
+
+/// Opens an item that is to get another place. Changing its times is a bonus.
+fn open_to_place(path: &Path) -> std::io::Result<File> {
+    let needed = DELETE.0 | FILE_READ_ATTRIBUTES.0;
+    let flags = FILE_FLAG_OPEN_REPARSE_POINT.0;
+    match open(path, needed | FILE_WRITE_ATTRIBUTES.0, flags) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => open(path, needed, flags),
+        other => other,
+    }
+}
+
+/// Moves one item within a volume. `shown`: replace this file.
+pub fn relocate(from: &Path, id: &Id, to: &Path, shown: Option<&Facts>) -> Step {
+    let file = open_to_place(from)?;
+    if id_of(&file)? != *id {
+        return Err(Trouble::Other(CHANGED.into()));
+    }
+    match shown {
+        None => rename_new(&file, to),
+        Some(shown) => {
+            if !id.is_known() {
+                let text =
+                    "This drive cannot tell its files apart reliably, so nothing was replaced.";
+                return Err(Trouble::Other(text.into()));
+            }
+            may_replace(from, to, shown)?;
+            put_over(&file, from, to, shown)
+        }
+    }
+}
+
+/// A file under a temporary name next to its final place. Whatever goes wrong, it does not stay behind: the permission to
+/// delete it comes with the handle, before it gets any permissions of its own.
+pub struct Temporary {
+    path: PathBuf,
+    file: File,
+    placed: bool,
+}
+
+impl Temporary {
+    /// Takes charge of a file just copied to `path`.
+    pub fn adopt(path: PathBuf) -> Result<Self, Trouble> {
+        match open_to_place(&path) {
+            Ok(file) => Ok(Self {
+                path,
+                file,
+                placed: false,
+            }),
+            Err(e) => {
+                let _ = std::fs::remove_file(&path);
+                Err(e.into())
+            }
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Under its final name, if that is free.
+    pub fn place_new(mut self, to: &Path) -> Step {
+        rename_new(&self.file, to)?;
+        self.placed = true;
+        Ok(())
+    }
+
+    /// In the place of the file that was shown. `keep_identity`: with its creation time and permissions.
+    pub fn place_over(mut self, to: &Path, shown: &Facts, keep_identity: bool) -> Step {
+        if keep_identity && !shown.is_link && std::fs::symlink_metadata(to).is_ok() {
+            disk::inherit_identity(&self.path, to)?;
+        }
+        put_over(&self.file, &self.path, to, shown)?;
+        self.placed = true;
+        Ok(())
+    }
+}
+
+impl Drop for Temporary {
+    fn drop(&mut self) {
+        if !self.placed {
+            let _ = disk::dispose(&self.path, &self.file);
+        }
+    }
+}
+
+/// Something held per folder from the first of its items to the last, for threads working through them.
+pub struct Holds<T> {
+    slots: Vec<Hold<T>>,
+}
+
+struct Hold<T> {
+    left: AtomicUsize,
+    /// `None` inside: could not be held, which has been reported.
+    held: Mutex<Option<Option<T>>>,
+}
+
+impl<T> Holds<T> {
+    /// `items`: the folder of each item.
+    pub fn new(folders: usize, items: impl Iterator<Item = usize>) -> Self {
+        let mut slots: Vec<_> = (0..folders)
+            .map(|_| Hold {
+                left: AtomicUsize::new(0),
+                held: Mutex::new(None),
+            })
+            .collect();
+        for folder in items {
+            *slots[folder].left.get_mut() += 1;
+        }
+        Self { slots }
+    }
+
+    /// Only the first failure is returned as such, however many items there are.
+    pub fn hold(
+        &self,
+        folder: usize,
+        get: impl FnOnce() -> Result<T, Trouble>,
+    ) -> Result<(), Trouble> {
+        let mut held = self.slots[folder].held.lock();
+        match &*held {
+            Some(Some(_)) => return Ok(()),
+            Some(None) => return Err(Trouble::Reported),
+            None => {}
+        }
+        match get() {
+            Ok(value) => {
+                *held = Some(Some(value));
+                Ok(())
+            }
+            Err(e) => {
+                *held = Some(None);
+                // Not a matter of rights for the item at hand.
+                Err(Trouble::Other(e.text()))
+            }
+        }
+    }
+
+    /// To be called once for each item.
+    pub fn release(&self, folder: usize) {
+        let slot = &self.slots[folder];
+        if slot.left.fetch_sub(1, Ordering::AcqRel) == 1 {
+            slot.held.lock().take();
+        }
+    }
+}
+
+/// When this process was started: together with its number that is unique on this computer.
+static STARTED: LazyLock<u64> = LazyLock::new(|| {
+    // SAFETY: pseudo handle of the current process.
+    started(unsafe { GetCurrentProcess() }).unwrap_or(0)
+});
+
+fn started(process: windows::Win32::Foundation::HANDLE) -> Option<u64> {
+    let (mut created, mut other) = (FILETIME::default(), [FILETIME::default(); 3]);
+    let [exit, kernel, user] = &mut other;
+    // SAFETY: valid handle; pointers to live locals.
+    unsafe { GetProcessTimes(process, &mut created, exit, kernel, user) }.ok()?;
+    Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+}
+
+/// Tells this computer from others that use the same shared folder. Not its name, but a number made of it.
+static COMPUTER: LazyLock<u32> = LazyLock::new(|| {
+    let name = std::env::var_os("COMPUTERNAME").unwrap_or_default();
+    name.as_encoded_bytes()
+        .iter()
+        .fold(0x811c_9dc5, |hash, byte| {
+            (hash ^ u32::from(*byte)).wrapping_mul(0x0100_0193)
+        })
+});
+
+const PREFIX: &str = "~copy-";
+const SUFFIX: &str = ".tmp";
+
+fn name_of(computer: u32, process: u32, start: u64, number: u64) -> String {
+    format!("{PREFIX}{computer:08x}-{process:x}-{start:016x}-{number:x}{SUFFIX}")
+}
+
+pub fn temporary_name() -> String {
+    static NUMBER: AtomicU64 = AtomicU64::new(0);
+    name_of(
+        *COMPUTER,
+        std::process::id(),
+        *STARTED,
+        NUMBER.fetch_add(1, Ordering::Relaxed),
+    )
+}
+
+/// Left behind by a process of ours that no longer exists.
+fn is_stale(name: &str) -> bool {
+    let parts: Option<Vec<&str>> = name
+        .strip_prefix(PREFIX)
+        .and_then(|n| n.strip_suffix(SUFFIX))
+        .map(|n| n.split('-').collect());
+    let Some([_, process, start, number]) = parts.as_deref() else {
+        return false;
+    };
+    let hex = |s: &str| u64::from_str_radix(s, 16).ok();
+    let (Some(process), Some(start), Some(number)) = (hex(process), hex(start), hex(number)) else {
+        return false;
+    };
+    let Ok(process) = u32::try_from(process) else {
+        return false;
+    };
+    // Exactly as this computer would write it, and with everything needed to judge it.
+    if start == 0
+        || *STARTED == 0
+        || std::env::var_os("COMPUTERNAME").is_none()
+        || name != name_of(*COMPUTER, process, start, number)
+    {
+        return false;
+    }
+    // SAFETY: plain call; the handle is closed below.
+    match unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            false,
+            process,
+        )
+    } {
+        Ok(handle) => {
+            // SAFETY: we own the handle; `OwnedHandle` closes it.
+            let _close = unsafe { OwnedHandle::from_raw_handle(handle.0) };
+            // Another process with the number of ours, or ours after its end (somebody may still hold on to it).
+            // SAFETY: the handle is open and allows waiting.
+            started(handle).is_some_and(|now| now != start)
+                || unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0
+        }
+        // "Invalid parameter": there is no such process. Anything else leaves doubts.
+        Err(e) => WIN32_ERROR::from_error(&e) == Some(ERROR_INVALID_PARAMETER),
+    }
+}
+
+/// Removes unfinished copies that a killed or crashed process of ours has left in `folder` (of this computer).
+pub fn clean_up(folder: &Path) {
+    let Ok(entries) = disk::find(&folder.join(format!("{PREFIX}*{SUFFIX}"))) else {
+        return;
+    };
+    for name in entries {
+        if name.to_str().is_some_and(is_stale) {
+            let path = folder.join(name);
+            if let Ok(facts) = facts(&path, false)
+                && !facts.is_dir()
+                && !facts.is_link
+            {
+                let _ = delete(&path, &facts.id);
+            }
+        }
+    }
+}
+
+/// Whether files we create in `folder` can be renamed and deleted by us. Otherwise a temporary file could not be got rid of.
+pub fn can_undo_creation(folder: &Path) -> bool {
+    let path = folder.join(temporary_name());
+    let mut options = OpenOptions::new();
+    options
+        .write(true)
+        .create_new(true)
+        .access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0);
+    let Ok(file) = options.open(&path) else {
+        return false;
+    };
+    // Whoever creates a file may do anything through that first handle. Its permissions only count for the next one.
+    let allowed = open(&path, DELETE.0 | FILE_READ_ATTRIBUTES.0, 0).is_ok();
+    disk::dispose(&path, &file).is_ok() && allowed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ops::tests::{names, temp, write};
+    use std::fs;
+
+    #[test]
+    fn entries_have_the_facts_of_the_items() {
+        let (_t, d) = temp();
+        for i in 0..300 {
+            write(
+                &d.join(format!("a file with a longer name {i}")),
+                &"x".repeat(i),
+            );
+        }
+        write(&d.join("dir/x"), "x");
+        assert!(crate::ops::fidelity::tool(
+            "cmd",
+            &[
+                "/c",
+                "mklink",
+                "/J",
+                d.join("link").to_str().unwrap(),
+                d.join("dir").to_str().unwrap()
+            ]
+        ));
+        let pinned = pin(&d, None, false).unwrap();
+        let entries = pinned.entries(&d).unwrap();
+        assert_eq!(entries.len(), 302);
+        for entry in entries.iter().chain(&entries_one_by_one(&d).unwrap()) {
+            let real = facts(&d.join(&entry.name), false).unwrap();
+            assert_eq!(
+                (entry.facts.id, entry.facts.size, entry.facts.is_link),
+                (real.id, real.size, real.is_link)
+            );
+            assert_eq!(entry.facts.is_link, entry.name == "link");
+        }
+        assert!(pin(&d.join("link"), None, false).is_err());
+        assert_eq!(
+            pin(&d.join("link"), None, true).unwrap().facts.id,
+            facts(&d.join("dir"), false).unwrap().id
+        );
+        // Neither the folder nor the one above it can be exchanged now.
+        let inner = pin(&d.join("dir"), None, false).unwrap();
+        assert!(fs::rename(d.join("dir"), d.join("other")).is_err());
+        assert!(fs::rename(&d, d.with_extension("other")).is_err());
+        write(&d.join("dir/y"), "y");
+        fs::rename(d.join("dir/y"), d.join("dir/z")).unwrap();
+        drop(inner);
+        drop(pinned);
+        fs::rename(d.join("dir"), d.join("other")).unwrap();
+        fs::remove_dir(d.join("link")).unwrap();
+    }
+
+    #[test]
+    fn only_the_known_item_is_touched() {
+        let (_t, d) = temp();
+        let (a, b) = (write(&d.join("a"), "a"), write(&d.join("b"), "b"));
+        let (fa, fb) = (facts(&a, false).unwrap(), facts(&b, false).unwrap());
+        assert!(delete(&a, &fb.id).is_err() && a.exists());
+        assert!(relocate(&a, &fb.id, &d.join("c"), None).is_err());
+        assert_eq!(relocate(&a, &fa.id, &b, None), Err(Trouble::Exists));
+        fs::write(&b, "changed").unwrap();
+        assert_eq!(relocate(&a, &fa.id, &b, Some(&fb)), Err(Trouble::Exists));
+        assert!(delete_unchanged(&b, &fb).is_err() && b.exists());
+        let fb = facts(&b, false).unwrap();
+        disk::set_attributes(&b, 0x21).unwrap();
+        // While somebody writes to it, it is left alone.
+        let writer = OpenOptions::new().append(true).open(&a).unwrap();
+        assert!(delete_unchanged(&a, &fa).is_err());
+        drop(writer);
+        relocate(&a, &fa.id, &b, Some(&fb)).unwrap();
+        assert_eq!(
+            (names(&d), fs::read(&b).unwrap()),
+            (vec!["b".to_owned()], b"a".to_vec())
+        );
+        assert!(
+            relocate(&b, &fa.id, &b, Some(&fa)).is_err(),
+            "replaced itself"
+        );
+        delete_unchanged(&b, &fa).unwrap();
+        assert!(names(&d).is_empty());
+    }
+
+    #[test]
+    fn temporary_files() {
+        let (_t, d) = temp();
+        let name = temporary_name();
+        assert!(!is_stale(&name), "{name}");
+        // The same process number, but another start.
+        let gone = name_of(*COMPUTER, std::process::id(), *STARTED - 1, 1);
+        assert!(is_stale(&gone) && is_stale(&name_of(*COMPUTER, 0xffff_fff0, *STARTED, 1)));
+        let elsewhere = name_of(!*COMPUTER, 0xffff_fff0, *STARTED, 1);
+        let odd = gone.replace(".tmp", ".TMP");
+        for other in [
+            &*elsewhere,
+            &odd,
+            "~copy-1.tmp",
+            "~copy-1-2-3-4.tmp",
+            "~copy-.tmp",
+            "~copy----.tmp",
+            "x.tmp",
+        ] {
+            assert!(!is_stale(other), "{other}");
+        }
+        for n in [&*name, &gone, "~copy-1-2-3.tmp", "~copy-mine.tmp", "x"] {
+            write(&d.join(n), n);
+        }
+        clean_up(&d);
+        let mut left = [&*name, "~copy-1-2-3.tmp", "~copy-mine.tmp", "x"].map(str::to_owned);
+        left.sort();
+        assert_eq!(names(&d), left);
+        drop(Temporary::adopt(d.join(&name)).unwrap());
+        assert!(!d.join(&name).exists());
+        assert!(can_undo_creation(&d));
+        assert_eq!(names(&d).len(), 3);
+    }
+}
