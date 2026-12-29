@@ -37,6 +37,7 @@ fn enter(ctx: &egui::Context, app: &mut App, id: u64) {
     if let Some(pane) = find_in(&mut app.tabs, id) {
         pane.folder_view = initial_view(&app.settings, pane.history.current());
         pane.filter.clear();
+        pane.inner.kept = None;
         sync::start_load(ctx, &app.settings, pane);
     }
 }

@@ -353,7 +353,10 @@ fn zip_round_trip() {
     t.click("docs", NONE);
     t.act(Action::CompressToZip);
     t.idle();
-    t.wait("zip", |a| names(a.pane()).contains(&"docs.zip".into()));
+    // Including the disappearance of the temporary file.
+    t.wait("zip", |a| {
+        names(a.pane()) == ["docs", "docs.zip", "readme.txt"]
+    });
     t.key(Key::Escape, NONE);
     t.click("docs.zip", NONE);
     t.act(Action::OpenSelection);
@@ -500,7 +503,9 @@ fn folder_sizes() {
     assert_eq!(t.names(), ["a"]);
 }
 
+/// The only test with the real shell engine and the real Recycle Bin.
 #[test]
+#[ignore = "puts a file into the user's Recycle Bin (and takes it out again, unless it fails half-way)"]
 fn recycle_bin_lists_and_restores() {
     // A name that nothing else in the user's Recycle Bin can have; only this item is ever touched.
     let name = format!(
@@ -510,6 +515,7 @@ fn recycle_bin_lists_and_restores() {
     );
     let dir = folder(&[&name, "z.txt"]);
     let mut t = T::open(dir.path());
+    fx_app::panes::set_engine(t.app(), Default::default());
     t.click(&name, NONE);
     t.act(Action::Delete);
     t.idle();
@@ -587,4 +593,30 @@ fn a_drive_can_be_released_for_ejecting() {
     assert_eq!(t.names(), ["a.txt"], "no longer watched");
     // It was not ejected after all.
     t.wait("watched again", |a| a.pane().view.order.len() == 2);
+}
+
+#[test]
+fn files_open_in_their_program() {
+    let dir = folder(&["a.txt", "docs/", "docs/x.txt"]);
+    let mut t = T::open(dir.path());
+    let opened = t.h.state().opened.clone();
+    t.double_click("a.txt");
+    t.wait("opened", |_| {
+        *opened.lock().unwrap() == [dir.path().join("a.txt")]
+    });
+    assert_eq!(t.app().tabs.len(), 1);
+    // From an archive: a temporary copy.
+    t.click("docs", NONE);
+    t.act(Action::CompressToZip);
+    t.idle();
+    t.act(Action::Navigate(Location::Archive {
+        zip: dir.path().join("docs.zip"),
+        inner: "docs".into(),
+    }));
+    t.ready();
+    t.double_click("x.txt");
+    t.wait("copy opened", |_| opened.lock().unwrap().len() == 2);
+    let copy = opened.lock().unwrap()[1].clone();
+    assert_eq!(fs::read_to_string(&copy).unwrap(), "docs/x.txt");
+    fs::remove_dir_all(copy.parent().unwrap()).unwrap();
 }

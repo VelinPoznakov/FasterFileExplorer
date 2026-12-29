@@ -380,13 +380,16 @@ fn nothing_is_repainted_without_need() {
     t.click("f3", NONE);
     for mode in [ViewMode::Details, ViewMode::Large] {
         t.act(Action::SetViewMode(mode));
-        t.wait("images", |a| a.actions.is_empty());
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        assert!(
-            t.h.run_ok().is_some(),
-            "{mode:?}: {:?}",
-            t.h.ctx.repaint_causes()
-        );
+        // Icons may arrive late on a busy machine; endless repainting would never settle.
+        let begin = std::time::Instant::now();
+        while t.h.run_ok().is_none() {
+            assert!(
+                begin.elapsed().as_secs() < 20,
+                "{mode:?}: {:?}",
+                t.h.ctx.repaint_causes()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 }
 

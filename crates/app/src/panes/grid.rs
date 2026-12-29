@@ -1,11 +1,11 @@
 //! Where icon, name and check box are inside an item's cell, and painting of all views except Details.
 use super::body::{Frame, ItemState};
-use super::paint::{self, Text, galley};
+use super::paint::{self, Text};
 use super::rows::Row;
 use super::{View, layout};
 use eframe::egui::{Align, Color32, Painter, Rect, pos2, vec2};
+use fx_core::Entry;
 use fx_core::view::{Column, ViewMode};
-use fx_core::{Entry, format};
 
 pub struct Parts {
     pub icon: Rect,
@@ -128,8 +128,9 @@ pub fn paint(
     let mut cut_off = false;
     if !st.renaming {
         let grid = layout::is_icon_grid(f.mode);
-        let g = galley(
+        let g = row.text(
             p,
+            0,
             Text {
                 text: name,
                 font: f.font.clone(),
@@ -156,9 +157,9 @@ pub fn paint(
             } else {
                 row.cell(Column::Type, e)
             };
-            detail(v, p, f, below(1.0), second, Align::Min, st);
+            detail(v, p, f, row, 1, below(1.0), second, Align::Min, st);
             if !e.is_dir() {
-                detail(v, p, f, below(2.0), &format::size(e.size), Align::Min, st);
+                detail(v, p, f, row, 2, below(2.0), row.size(e), Align::Min, st);
             }
         }
         ViewMode::Content => {
@@ -168,7 +169,7 @@ pub fn paint(
             } else {
                 row.cell(Column::Type, e)
             };
-            detail(v, p, f, below, second, Align::Min, st);
+            detail(v, p, f, row, 1, below, second, Align::Min, st);
             let right = Rect::from_min_max(
                 pos2(parts.text.right() + 12.0, parts.text.top()),
                 pos2(cell.right() - 14.0, parts.text.bottom()),
@@ -177,6 +178,8 @@ pub fn paint(
                 v,
                 p,
                 f,
+                row,
+                2,
                 right,
                 row.cell(Column::Modified, e),
                 Align::Max,
@@ -187,8 +190,10 @@ pub fn paint(
                     v,
                     p,
                     f,
+                    row,
+                    3,
                     right.translate(vec2(0.0, f.text_height)),
-                    &format::size(e.size),
+                    row.size(e),
                     Align::Max,
                     st,
                 );
@@ -202,13 +207,25 @@ pub fn paint(
     cut_off
 }
 
-fn detail(v: &View, p: &Painter, f: &Frame, rect: Rect, text: &str, align: Align, st: &ItemState) {
+#[expect(clippy::too_many_arguments)]
+fn detail(
+    v: &View,
+    p: &Painter,
+    f: &Frame,
+    row: &Row,
+    slot: usize,
+    rect: Rect,
+    text: &str,
+    align: Align,
+    st: &ItemState,
+) {
     if rect.width() < 12.0 || text.is_empty() {
         return;
     }
     let color: Color32 = v.theme.text_dim.gamma_multiply(st.opacity());
-    let g = galley(
+    let g = row.text(
         p,
+        slot,
         Text {
             text,
             font: f.font.clone(),

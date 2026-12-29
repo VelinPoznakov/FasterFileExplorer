@@ -1,16 +1,18 @@
 //! Running file operations and everything that has to happen when one is finished.
 use super::loader::Pending;
-use super::{Then, merge, rename, sync};
+use super::util::paced_wake;
+use super::{Then, merge, pool, rename, sync};
 use crate::Action;
 use crate::state::{App, RunningOp};
 use crossbeam_channel::TryRecvError;
 use eframe::egui;
 use fx_core::Location;
-use fx_core::ops::{OpError, OpOutcome, OpRecord, OpRequest};
+use fx_core::ops::{OpError, OpHandle, OpOutcome, OpRecord, OpRequest, Wake};
 use fx_core::undo::UndoEntry;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -21,6 +23,27 @@ pub enum Kind {
     Redo,
     /// A by-product (e.g. extracting a file in order to open it): no undo step, no message on success.
     Quiet,
+}
+
+type Run = dyn Fn(OpRequest, isize, Wake) -> OpHandle + Send + Sync;
+type Open = dyn Fn(&Path) -> Result<(), String> + Send + Sync;
+
+/// The outside world, replaceable so that tests neither touch the Recycle Bin nor start programs.
+#[derive(Clone)]
+pub struct Engine {
+    /// Carries out file operations (except on zip files).
+    pub run: Arc<Run>,
+    /// Opens a file with its program.
+    pub open: Arc<Open>,
+}
+
+impl Default for Engine {
+    fn default() -> Self {
+        Self {
+            run: Arc::new(fx_shell::ops::start),
+            open: Arc::new(fx_shell::launch::open),
+        }
+    }
 }
 
 /// Bookkeeping of a running operation.
@@ -51,7 +74,7 @@ impl OpInner {
 
 pub fn start(app: &mut App, label: String, request: OpRequest, inner: OpInner) {
     expect_renames(app, &request);
-    let wake = app.wake();
+    let wake = paced_wake(&app.ctx);
     let handle = match request {
         OpRequest::Compress { sources, zip } => fx_fs::archive::start_compress(sources, zip, wake),
         OpRequest::Extract {
@@ -59,7 +82,7 @@ pub fn start(app: &mut App, label: String, request: OpRequest, inner: OpInner) {
             dest_dir,
             entries,
         } => fx_fs::archive::start_extract(zip, dest_dir, entries, wake),
-        request => fx_shell::ops::start(request, app.hwnd, wake),
+        request => (app.panes.engine.run)(request, app.hwnd, wake),
     };
     app.ops.push(RunningOp {
         label,
@@ -180,6 +203,9 @@ fn finish(app: &mut App, op: RunningOp, outcome: OpOutcome) {
         app.panes.cut = None;
     }
     touch(app, &outcome);
+    for pane in app.tabs.iter_mut().flat_map(|t| &mut t.panes) {
+        rename::settle(pane);
+    }
     let failed = !outcome.errors.is_empty() || outcome.aborted;
     if let Some(pane) = inner
         .pane
@@ -381,20 +407,12 @@ fn apply(app: &mut App, changes: &[(&Path, &Path)], bin: bool) {
 /// Run something slow on a worker thread; its result is applied on the UI thread.
 pub fn background(app: &App, work: impl FnOnce() -> Option<Then> + Send + 'static) {
     let (tx, wake) = (app.panes.tx.clone(), app.wake());
-    let spawned = std::thread::Builder::new()
-        .name("shell call".into())
-        .spawn(move || {
-            if let Some(then) = work() {
-                let _ = tx.send(then);
-                wake();
-            }
-        });
-    if spawned.is_err() {
-        let _ = app.panes.tx.send(Box::new(|_, app| {
-            app.push(toast("The system is out of resources."))
-        }));
-        app.ctx.request_repaint();
-    }
+    pool::run(move || {
+        if let Some(then) = work() {
+            let _ = tx.send(then);
+            wake();
+        }
+    });
 }
 
 pub fn toast(text: impl Into<String>) -> Action {

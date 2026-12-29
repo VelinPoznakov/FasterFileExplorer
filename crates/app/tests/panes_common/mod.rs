@@ -1,13 +1,16 @@
 //! The complete app in a headless window, driven by simulated input.
 #![allow(dead_code)]
+pub mod fake;
 use eframe::egui::{self, Key, Modifiers, PointerButton, Pos2, Rect, accesskit::Role, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
+use fx_app::panes::Engine;
 use fx_app::state::{LoadState, Pane};
 use fx_app::{Action, App};
 use fx_core::Location;
 use fx_core::settings::Settings;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub struct Holder {
@@ -16,6 +19,8 @@ pub struct Holder {
     pub app: Option<App>,
     /// Debug text of the actions that were waiting at the start of a frame or are run by it.
     pub seen: Vec<String>,
+    /// Files that would have been opened with their program.
+    pub opened: Arc<Mutex<Vec<PathBuf>>>,
 }
 
 pub struct T {
@@ -35,6 +40,7 @@ impl T {
             start,
             app: None,
             seen: Vec::new(),
+            opened: Arc::default(),
         };
         let h = Harness::builder()
             .with_size(vec2(1000.0, 700.0))
@@ -44,6 +50,13 @@ impl T {
                 |ui, s: &mut Holder| {
                     if let Some(settings) = s.settings.take() {
                         let mut app = App::new(ui.ctx(), settings, None, 0, Vec::new());
+                        let opened = s.opened.clone();
+                        let open = Arc::new(move |p: &Path| {
+                            opened.lock().unwrap().push(p.to_path_buf());
+                            Ok(())
+                        });
+                        let run = fake::runner();
+                        fx_app::panes::set_engine(&mut app, Engine { run, open });
                         let tab = app.make_tab(s.start.clone());
                         app.tabs = vec![tab];
                         app.active_tab = 0;

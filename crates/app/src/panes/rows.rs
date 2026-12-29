@@ -1,15 +1,17 @@
 //! Formatted texts and image keys of the rows on screen, computed once per item.
-use super::paint;
+use super::paint::{self, Text};
 use crate::state::ImageCache;
-use eframe::egui::{Color32, Painter, Rect, pos2, vec2};
+use eframe::egui::{Align, Color32, FontId, Galley, Painter, Rect, pos2, vec2};
 use fx_core::view::Column;
 use fx_core::{Entry, FileKind, format};
 use fx_shell::images::{ImageKey, has_own_icon};
 use fx_shell::system;
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Where the entries of a list live; decides what can be shown for them.
 #[derive(Clone, Copy)]
@@ -31,28 +33,50 @@ pub struct Row {
     thumb: Option<ImageKey>,
     own: Option<ImageKey>,
     generic: ImageKey,
+    laid_out: RefCell<[Option<LaidOut>; 8]>,
+}
+
+/// A text together with everything (except the text itself) that decides how it looks.
+struct LaidOut {
+    style: (FontId, Color32, f32, usize, Align),
+    mark: Option<(Range<usize>, Color32)>,
+    galley: Arc<Galley>,
 }
 
 #[derive(Default)]
 pub struct RowCache {
     rows: HashMap<u32, Rc<Row>>,
     stamp: (bool, u32, bool),
+    /// Galley of a constant text. egui hands out the same one until its glyph atlas is rebuilt; then ours are void as well.
+    probe: Option<Arc<Galley>>,
 }
 
 impl RowCache {
     pub fn clear(&mut self) {
         self.rows.clear();
     }
-    pub fn get(&mut self, idx: u32, e: &Entry, src: Source) -> Rc<Row> {
+    /// Call once per frame before drawing. `visible` = number of items on screen.
+    pub fn begin_frame(&mut self, p: &Painter, visible: usize, src: Source) {
+        let probe = p.layout_no_wrap(
+            "-".to_owned(),
+            FontId::proportional(12.0),
+            Color32::PLACEHOLDER,
+        );
+        let valid = self
+            .probe
+            .as_ref()
+            .is_some_and(|old| Arc::ptr_eq(old, &probe));
         let stamp = (src.show_ext, src.px, src.thumbs);
-        if self.stamp != stamp || self.rows.len() > 4096 {
+        // Rows that were scrolled past are kept for a while, but not forever.
+        if !valid || self.stamp != stamp || self.rows.len() > 2 * visible + 300 {
             self.rows.clear();
             self.stamp = stamp;
+            self.probe = Some(probe);
         }
-        self.rows
-            .entry(idx)
-            .or_insert_with(|| Rc::new(Row::new(e, src)))
-            .clone()
+    }
+    pub fn get(&mut self, idx: u32, e: &Entry, src: Source) -> Rc<Row> {
+        let new = || Rc::new(Row::new(e, src));
+        self.rows.entry(idx).or_insert_with(new).clone()
     }
 }
 
@@ -116,7 +140,35 @@ impl Row {
             thumb,
             own,
             generic,
+            laid_out: RefCell::default(),
         }
+    }
+
+    /// Lay out a text of this row, or take it from the last frame. `slot` tells the texts of a row apart.
+    pub fn text(&self, p: &Painter, slot: usize, t: Text) -> Arc<Galley> {
+        let style = (t.font.clone(), t.color, t.width, t.rows, t.align);
+        let mut slots = self.laid_out.borrow_mut();
+        let slot = &mut slots[slot];
+        if let Some(old) = slot
+            && old.style == style
+            && old.mark == t.mark
+            && old.galley.job.text == t.text
+        {
+            return old.galley.clone();
+        }
+        let mark = t.mark.clone();
+        let galley = paint::galley(p, t);
+        *slot = Some(LaidOut {
+            style,
+            mark,
+            galley: galley.clone(),
+        });
+        galley
+    }
+
+    /// Size of a file as shown in Tiles and Content.
+    pub fn size(&self, e: &Entry) -> &str {
+        self.cells[0].get_or_init(|| format::size(e.size))
     }
 
     /// Text of a Details cell, formatted on first use.

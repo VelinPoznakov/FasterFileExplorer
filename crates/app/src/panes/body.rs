@@ -242,6 +242,9 @@ fn list(v: &mut View, ui: &mut Ui, rect: Rect) {
     if layout.horizontal {
         child.style_mut().always_scroll_the_only_direction = true;
     }
+    // Bouncing at the ends would pull back a position that lies beyond the end of the *previous* content, e.g. when going
+    // back from a small folder into a long one that had been scrolled down.
+    child.spacing_mut().scroll.kinetic.rubber_band = false;
     let out = area.show_viewport(&mut child, |ui, viewport| {
         ui.expand_to_include_rect(Rect::from_min_size(
             ui.max_rect().min,
@@ -390,6 +393,8 @@ fn items(v: &mut View, ui: &mut Ui, f: &Frame) {
     let window_active = ui.input(|i| i.focused);
     let entries = v.pane.entries.clone();
     let wanted_click = accessible_click(ui);
+    let count = visible.iter().map(|r| r.len()).sum();
+    v.pane.inner.rows.begin_frame(&p, count, src);
     for pos in visible.into_iter().flatten() {
         let Some(&idx) = v.pane.view.order.get(pos as usize) else {
             break;

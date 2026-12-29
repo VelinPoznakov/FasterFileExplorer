@@ -1,18 +1,36 @@
+use super::{merge, pool};
 use crate::state::Pane;
+use eframe::egui;
 use fx_core::Entry;
-use fx_core::text::fold_search;
+use fx_core::ops::Wake;
+use fx_core::text::{fold_search, same_name};
 use fx_core::view::ViewModel;
 use fx_fs::watch::DirWatcher;
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 /// Freeing a list with 100k names takes milliseconds: not on the UI thread.
 fn drop_later<T: Send + 'static>(value: T) {
-    worker("free", move || drop(value));
+    pool::run(move || drop(value));
 }
 
-/// Run blocking work on a thread of its own. The rayon pool is reserved for sorting: there, one dead network drive would
-/// hold up everything. When no thread can be started, `work` is dropped, which its receiver notices.
-pub fn worker(name: &str, work: impl FnOnce() + Send + 'static) {
-    let _ = std::thread::Builder::new().name(name.into()).spawn(work);
+/// Repaints at most some 30 times per second, however often it is called.
+pub fn paced_wake(ctx: &egui::Context) -> Wake {
+    let ctx = ctx.clone();
+    Arc::new(move || ctx.request_repaint_after(Duration::from_millis(33)))
+}
+
+/// Does nothing while the pane is not on screen.
+pub fn pane_wake(ctx: &egui::Context, hidden: &Arc<AtomicBool>) -> Wake {
+    let (ctx, hidden) = (ctx.clone(), hidden.clone());
+    Arc::new(move || {
+        if !hidden.load(Ordering::Relaxed) {
+            ctx.request_repaint();
+        }
+    })
 }
 
 /// Dropping a watcher can wait for a dead network drive: also not on the UI thread.
@@ -27,7 +45,7 @@ impl Drop for Watched {
     }
 }
 
-pub fn drop_entries(entries: std::sync::Arc<Vec<Entry>>) {
+pub fn drop_entries(entries: Arc<Vec<Entry>>) {
     if entries.len() > 2000 {
         drop_later(entries);
     }
@@ -36,6 +54,25 @@ pub fn drop_entries(entries: std::sync::Arc<Vec<Entry>>) {
 /// View position of an entry.
 pub fn pos_of(view: &ViewModel, idx: u32) -> Option<u32> {
     view.order.iter().position(|&i| i == idx).map(|p| p as u32)
+}
+
+/// Indices of the entries with these names (`merge::key`s).
+pub fn find_names(entries: &[Entry], keys: &HashSet<OsString>) -> Vec<u32> {
+    // For a few names, comparing beats building the key of every entry in a big folder.
+    let few: Option<Vec<&str>> = if keys.len() <= 8 {
+        keys.iter().map(|k| k.to_str()).collect()
+    } else {
+        None
+    };
+    let wanted = |e: &Entry| match &few {
+        Some(few) => few.iter().any(|k| same_name(&e.name, k)),
+        None => keys.contains(&merge::key(e.os_name())),
+    };
+    (0u32..)
+        .zip(entries)
+        .filter(|(_, e)| wanted(e))
+        .map(|(i, _)| i)
+        .collect()
 }
 
 /// Must be called after every change of `pane.selection` or `pane.entries`.

@@ -18,7 +18,11 @@ use std::path::PathBuf;
 
 /// %APPDATA%\NewFileExplorer\settings.json
 pub fn settings_file() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("NewFileExplorer").join("settings.json"))
+    std::env::var_os("APPDATA").map(|d| {
+        PathBuf::from(d)
+            .join("NewFileExplorer")
+            .join("settings.json")
+    })
 }
 
 pub fn run(args: Vec<std::ffi::OsString>) {
@@ -26,7 +30,10 @@ pub fn run(args: Vec<std::ffi::OsString>) {
         eprintln!("OLE initialisation failed: {e}");
     }
     let file = settings_file();
-    let settings = file.as_deref().map(fx_core::settings::Settings::load).unwrap_or_default();
+    let settings = file
+        .as_deref()
+        .map(fx_core::settings::Settings::load)
+        .unwrap_or_default();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("New File Explorer")
         .with_min_inner_size([560.0, 360.0])
@@ -85,7 +92,11 @@ impl App {
         chrome::sidebar(ui, self);
         chrome::side_pane(ui, self);
         egui::CentralPanel::no_frame().show(ui, |ui| {
-            if chrome::is_start_page(self) { chrome::start_page(ui, self) } else { panes::show(ui, self) }
+            if chrome::is_start_page(self) {
+                chrome::start_page(ui, self)
+            } else {
+                panes::show(ui, self)
+            }
         });
         panes::drag_overlay(ui, self);
         chrome::overlays(ui, self);

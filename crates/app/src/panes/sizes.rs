@@ -1,4 +1,5 @@
 //! Folder sizes computed in the background, newest request first.
+use super::pool;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use fx_core::CancelToken;
 use fx_core::ops::Wake;
@@ -45,25 +46,19 @@ impl Sizes {
         if !q.running {
             q.running = true;
             let (queue, tx, wake) = (self.queue.clone(), self.tx.clone(), wake());
-            let started = std::thread::Builder::new()
-                .name("folder sizes".into())
-                .spawn(move || work(&queue, &tx, &wake));
-            q.running = started.is_ok();
+            pool::run(move || work(&queue, &tx, &wake));
         }
         None
     }
 
-    pub fn poll(&mut self) -> bool {
-        let mut any = false;
+    pub fn poll(&mut self) {
         for (path, size) in self.rx.try_iter() {
-            any = true;
             match size {
                 Some(s) => self.known.insert(path, Some(s)),
                 // Cancelled: may be asked for again.
                 None => self.known.remove(&path),
             };
         }
-        any
     }
 
     /// Stop computing sizes for folders that are no longer on screen; finished results stay.
