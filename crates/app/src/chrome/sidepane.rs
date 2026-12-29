@@ -1,6 +1,7 @@
 //! Preview and details pane on the right.
 use super::fonts::medium;
 use super::icons::Icon;
+use super::text_view::{self, Marked};
 use super::theme::Theme;
 use super::widgets::{self, IconButton};
 use super::worker::{Job, Poll};
@@ -9,6 +10,7 @@ use crate::kinds;
 use crate::panes;
 use crate::pictures::Pic;
 use crate::state::App;
+use eframe::egui::text_selection::LabelSelectionState;
 use eframe::egui::{self, Rect, Sense, Ui, pos2, vec2};
 use fx_core::entry::{
     ATTR_ARCHIVE, ATTR_COMPRESSED, ATTR_ENCRYPTED, ATTR_HIDDEN, ATTR_READONLY, ATTR_REPARSE_POINT,
@@ -24,8 +26,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const MAX_TEXT: usize = 256 * 1024;
-/// Very long lines are cut: laying them out would stall the UI and nobody reads them here.
-const MAX_LINE: usize = 1000;
 const MAX_ZIP_ITEMS: usize = 500;
 /// The selection must rest this long before anything is read, so holding an arrow key stays smooth.
 const SETTLE: Duration = Duration::from_millis(120);
@@ -64,6 +64,8 @@ pub struct SideState {
     started: bool,
     content: Option<Loaded>,
     content_job: Option<Job<Loaded>>,
+    /// In the text of `content`.
+    marked: Marked,
     folder: Option<Result<FolderInfo, String>>,
     folder_job: Option<Job<Result<FolderInfo, String>>>,
     size: Option<DirSize>,
@@ -82,9 +84,32 @@ fn poll<T: Send + 'static>(slot: &mut Option<Job<T>>, into: &mut Option<T>) {
 }
 
 impl SideState {
+    fn lines(&self) -> &[String] {
+        match &self.content {
+            Some(Loaded::Text { lines, .. }) => lines,
+            _ => &[],
+        }
+    }
+
+    /// The previewed text has the keyboard.
+    pub fn is_read(&self, ctx: &egui::Context) -> bool {
+        !self.lines().is_empty() && ctx.memory(|m| m.has_focus(text_view::id()))
+    }
+
+    /// `None` if nothing is marked.
+    pub fn marked_text(&self) -> Option<String> {
+        (!self.marked.is_empty()).then(|| self.marked.text(self.lines()))
+    }
+
+    pub fn mark_all(&mut self) {
+        self.marked = Marked::all(self.lines());
+    }
+
     /// Forget everything about the previous item; its jobs are cancelled by being dropped.
-    fn set_subject(&mut self, subject: Option<Subject>) {
+    fn set_subject(&mut self, ctx: &egui::Context, subject: Option<Subject>) {
         if self.subject != subject {
+            // Text marked in the details is gone as well: Ctrl+C means the new item.
+            ctx.with_plugin(|labels: &mut LabelSelectionState| labels.clear_selection());
             *self = Self {
                 subject,
                 since: Some(Instant::now()),
@@ -153,17 +178,12 @@ impl SideState {
 /// WORKER.
 fn read_text(path: &Path) -> Loaded {
     match fx_fs::preview::load_text(path, MAX_TEXT) {
-        Ok(Some(p)) => {
-            let cut = |l: &str| match l.char_indices().nth(MAX_LINE) {
-                Some((i, _)) => format!("{}…", &l[..i]),
-                None => l.replace('\t', "    "),
-            };
-            Loaded::Text {
-                lines: p.text.lines().map(cut).collect(),
-                truncated: p.truncated,
-                encoding: p.encoding,
-            }
-        }
+        Ok(Some(p)) => Loaded::Text {
+            // As in the file, because it can be copied.
+            lines: p.text.lines().map(String::from).collect(),
+            truncated: p.truncated,
+            encoding: p.encoding,
+        },
         Ok(None) => Loaded::Plain,
         Err(e) => Loaded::Failed(e.to_string()),
     }
@@ -197,7 +217,7 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     let window = ui.available_width();
     // Leave a usable file list in narrow windows.
     if which == SidePane::None || window < 520.0 || super::is_start_page(app) {
-        app.chrome.side.set_subject(None);
+        app.chrome.side.set_subject(ui.ctx(), None);
         return;
     }
     let t = app.chrome.theme;
@@ -240,7 +260,7 @@ fn contents(ui: &mut Ui, app: &mut App, t: &Theme, which: SidePane) {
     let pane = app.pane();
     let count = pane.selection.len();
     if count > 1 {
-        app.chrome.side.set_subject(None);
+        app.chrome.side.set_subject(ui.ctx(), None);
         return several(ui, app, t);
     }
     // Items inside an archive have no path on disk.
@@ -249,11 +269,11 @@ fn contents(ui: &mut Ui, app: &mut App, t: &Theme, which: SidePane) {
         .single_selected()
         .and_then(|(i, e)| Some((e.clone(), pane.path_of(i)?)));
     let Some((entry, path)) = single else {
-        app.chrome.side.set_subject(None);
+        app.chrome.side.set_subject(ui.ctx(), None);
         return nothing(ui, app, t);
     };
     if in_archive {
-        app.chrome.side.set_subject(None);
+        app.chrome.side.set_subject(ui.ctx(), None);
         return header(ui, app, t, &entry, None);
     }
     let subject = Subject {
@@ -261,7 +281,7 @@ fn contents(ui: &mut Ui, app: &mut App, t: &Theme, which: SidePane) {
         modified: entry.modified,
         size: entry.size,
     };
-    app.chrome.side.set_subject(Some(subject));
+    app.chrome.side.set_subject(ui.ctx(), Some(subject));
     app.chrome.side.pump();
     let ctx = ui.ctx().clone();
     app.chrome
@@ -362,13 +382,16 @@ fn name_block(ui: &mut Ui, t: &Theme, entry: &Entry) {
 }
 
 fn preview(ui: &mut Ui, app: &mut App, t: &Theme, entry: &Entry, path: &Path) {
-    let state = std::mem::take(&mut app.chrome.side);
+    let mut state = std::mem::take(&mut app.chrome.side);
     match &state.content {
         Some(Loaded::Text {
             lines,
             truncated,
             encoding,
-        }) => text(ui, t, entry, lines, *truncated, encoding),
+        }) => {
+            let marked = &mut state.marked;
+            text(ui, t, entry, lines, *truncated, encoding, marked)
+        }
         Some(Loaded::Zip { items, more }) => zip(ui, app, t, entry, items, *more),
         Some(Loaded::Failed(e)) => {
             header(ui, app, t, entry, Some(path));
@@ -427,7 +450,15 @@ fn picture(ui: &mut Ui, app: &mut App, t: &Theme, entry: &Entry, path: &Path) ->
     }
 }
 
-fn text(ui: &mut Ui, t: &Theme, entry: &Entry, lines: &[String], truncated: bool, encoding: &str) {
+fn text(
+    ui: &mut Ui,
+    t: &Theme,
+    entry: &Entry,
+    lines: &[String],
+    truncated: bool,
+    encoding: &str,
+    marked: &mut Marked,
+) {
     ui.add(egui::Label::new(egui::RichText::new(&*entry.name).font(medium(13.0))).truncate());
     let count = lines.len() as u64;
     let args: [(&str, &dyn std::fmt::Display); 1] = [("encoding", &encoding)];
@@ -447,41 +478,11 @@ fn text(ui: &mut Ui, t: &Theme, entry: &Entry, lines: &[String], truncated: bool
         )
     };
     widgets::dim(ui, t, info);
-    let font = egui::TextStyle::Monospace.resolve(ui.style());
-    let row = ui.text_style_height(&egui::TextStyle::Monospace) + 2.0;
-    let digits = lines.len().max(1).ilog10() as usize + 1;
-    let gutter = widgets::text_width(ui, &"0".repeat(digits), font.clone()) + 12.0;
     egui::Frame::new()
         .fill(t.field)
         .corner_radius(t.radius())
         .inner_margin(6)
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            egui::ScrollArea::both()
-                .id_salt("text-preview")
-                .auto_shrink([false, false])
-                .show_rows(ui, row, lines.len(), |ui, range| {
-                    for n in range {
-                        let galley =
-                            ui.painter()
-                                .layout_no_wrap(lines[n].clone(), font.clone(), t.text);
-                        let (rect, _) = ui.allocate_exact_size(
-                            vec2(gutter + galley.size().x, row),
-                            Sense::hover(),
-                        );
-                        let number = pos2(rect.left() + gutter - 10.0, rect.center().y);
-                        ui.painter().text(
-                            number,
-                            egui::Align2::RIGHT_CENTER,
-                            n + 1,
-                            font.clone(),
-                            t.text_dim,
-                        );
-                        ui.painter()
-                            .galley(pos2(rect.left() + gutter, rect.top()), galley, t.text);
-                    }
-                });
-        });
+        .show(ui, |ui| text_view::show(ui, t, &entry.name, lines, marked));
 }
 
 fn zip(
@@ -703,14 +704,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn text_is_cut_and_split() {
+    fn text_is_split_into_lines() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("a.txt");
-        std::fs::write(
-            &file,
-            format!("one\n\ttwo\n{}\n", "ю".repeat(MAX_LINE + 50)),
-        )
-        .unwrap();
+        std::fs::write(&file, format!("one\n\ttwo\n{}\n", "ю".repeat(1050))).unwrap();
         let Loaded::Text {
             lines, truncated, ..
         } = read_text(&file)
@@ -718,8 +715,9 @@ mod tests {
             panic!()
         };
         assert_eq!(lines.len(), 3);
-        assert_eq!(lines[1], "    two");
-        assert_eq!(lines[2].chars().count(), MAX_LINE + 1);
+        assert_eq!(lines[1], "\ttwo");
+        // Cut only on the screen.
+        assert_eq!(lines[2].chars().count(), 1050);
         assert!(!truncated);
         assert!(matches!(
             read_text(&dir.path().join("missing")),
@@ -738,11 +736,12 @@ mod tests {
             })
         };
         let mut s = SideState::default();
-        s.set_subject(subject("a"));
+        let ctx = egui::Context::default();
+        s.set_subject(&ctx, subject("a"));
         s.content = Some(Loaded::Plain);
-        s.set_subject(subject("a"));
+        s.set_subject(&ctx, subject("a"));
         assert!(s.content.is_some());
-        s.set_subject(subject("b"));
+        s.set_subject(&ctx, subject("b"));
         assert!(s.content.is_none() && !s.started);
     }
 }

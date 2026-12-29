@@ -1655,27 +1655,6 @@ fn the_side_pane_is_left_alone_where_there_is_none() {
 }
 
 #[test]
-fn the_address_bar_has_the_names_of_the_drives() {
-    let dir = temp();
-    // Wide enough for the whole path.
-    let mut ui = open_with(settings(), &[dir.path()], vec2(1900.0, 700.0));
-    let letter = dir.path().to_str().unwrap()[..2].to_owned();
-    // "Windows (C:)" as in the sidebar; only "C:" while another test asks the same drive for its name.
-    let named = |ui: &Ui, role: Role| {
-        let fits = |l: String| l.contains(&letter) && !l.contains('\\');
-        ui.query_all_by(|n| n.role() == role && n.label().is_some_and(fits))
-            .count()
-    };
-    wait_ui(&mut ui, "name of the drive", |ui| {
-        named(ui, Role::TreeItem) == 1 && named(ui, Role::Link) == 1
-    });
-    // To be typed, it is still the path.
-    push(&mut ui, Action::FocusAddress);
-    let field = ui.get_by_role(Role::TextInput).value().unwrap_or_default();
-    assert!(field.starts_with(&format!("{letter}\\")), "{field}");
-}
-
-#[test]
 fn a_session_with_two_panes_comes_back_with_both() {
     let dir = temp();
     let file = dir.path().join("profile").join("settings.json");
@@ -1701,4 +1680,105 @@ fn a_session_with_two_panes_comes_back_with_both() {
     let shown: Vec<_> = tab.panes.iter().map(|p| p.location().clone()).collect();
     assert_eq!((shown.as_slice(), tab.active), (&both[..], 1));
     assert_eq!(app(&ui).tabs[1].panes.len(), 1);
+}
+
+#[test]
+fn text_in_the_preview_can_be_selected_and_copied() {
+    let dir = temp();
+    let long = format!("\tthird {}", "x".repeat(1500));
+    std::fs::write(
+        dir.path().join("one.txt"),
+        format!("first line\n\tsecond line\n{long}\nlast"),
+    )
+    .unwrap();
+    let mut ui = open_with(
+        Settings {
+            side_pane: SidePane::Preview,
+            ..settings()
+        },
+        &[dir.path()],
+        vec2(1100.0, 700.0),
+    );
+    push(&mut ui, Action::Reveal(dir.path().join("one.txt")));
+    wait_ui(&mut ui, "text preview", |ui| {
+        ui.query_by_label_contains("4 lines").is_some()
+    });
+    let text = ui
+        .query_by_role_and_label(Role::Document, "one.txt")
+        .expect("the text can be used")
+        .rect();
+    let font = egui::TextStyle::Monospace.resolve(&ui.ctx.global_style());
+    let row = ui.ctx.fonts_mut(|f| f.row_height(&font)) + 2.0;
+    let line = |n: usize| text.left_top() + vec2(0.0, row * (n as f32 + 0.5));
+    // From the start of the second line to the start of the last one.
+    ui.hover_at(line(1) + vec2(4.0, 0.0));
+    ui.drag_at(line(1) + vec2(4.0, 0.0));
+    ui.run_steps(2);
+    ui.hover_at(line(3) + vec2(4.0, 0.0));
+    ui.run_steps(2);
+    ui.drop_at(line(3) + vec2(4.0, 0.0));
+    ui.run_steps(2);
+    let want = format!("\tsecond line\r\n{long}\r\n");
+    // Its menu can only copy text. The shortcut would put the file on the user's clipboard if nothing were marked, so it
+    // comes after that.
+    let by_menu = |ui: &mut Ui| {
+        ui.get_by_role_and_label(Role::Document, "one.txt")
+            .click_secondary();
+        ui.run_steps(3);
+        ui.get_by_role_and_label(Role::MenuItem, "Copy").click();
+        let text = copied(ui);
+        ui.run_steps(3);
+        text
+    };
+    assert_eq!(by_menu(&mut ui), Some(want.clone()), "as in the file");
+    assert!(ui.ctx.memory(|m| m.focused()).is_some());
+    ui.event(Event::Copy);
+    assert_eq!(copied(&mut ui), Some(want));
+    // All of it.
+    press(&mut ui, CTRL, Key::A);
+    assert_eq!(app(&ui).pane().selection.len(), 1, "not all files");
+    let all = format!("first line\r\n\tsecond line\r\n{long}\r\nlast");
+    assert_eq!(by_menu(&mut ui), Some(all));
+    // Marked text is not a file to be deleted.
+    press(&mut ui, Modifiers::NONE, Key::Delete);
+    ui.run_steps(4);
+    assert!(dir.path().join("one.txt").exists());
+    assert_eq!(fx_app::panes::working(app(&ui)), 0);
+}
+
+/// What the queued events put on the clipboard; in tests it does not get there.
+fn copied(ui: &mut Ui) -> Option<String> {
+    for _ in 0..3 {
+        ui.step();
+        let commands = &ui.output().platform_output.commands;
+        let text = commands.iter().find_map(|c| match c {
+            egui::OutputCommand::CopyText(text) => Some(text.clone()),
+            _ => None,
+        });
+        if text.is_some() {
+            return text;
+        }
+    }
+    None
+}
+
+#[test]
+fn the_address_bar_has_the_names_of_the_drives() {
+    let dir = temp();
+    // Wide enough for the whole path.
+    let mut ui = open_with(settings(), &[dir.path()], vec2(1900.0, 700.0));
+    let letter = dir.path().to_str().unwrap()[..2].to_owned();
+    // "Windows (C:)" as in the sidebar; only "C:" while another test asks the same drive for its name.
+    let named = |ui: &Ui, role: Role| {
+        let fits = |l: String| l.contains(&letter) && !l.contains('\\');
+        ui.query_all_by(|n| n.role() == role && n.label().is_some_and(fits))
+            .count()
+    };
+    wait_ui(&mut ui, "name of the drive", |ui| {
+        named(ui, Role::TreeItem) == 1 && named(ui, Role::Link) == 1
+    });
+    // To be typed, it is still the path.
+    push(&mut ui, Action::FocusAddress);
+    let field = ui.get_by_role(Role::TextInput).value().unwrap_or_default();
+    assert!(field.starts_with(&format!("{letter}\\")), "{field}");
 }

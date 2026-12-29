@@ -30,6 +30,7 @@ mod start;
 mod startup;
 mod statusbar;
 mod tabs;
+mod text_view;
 mod theme;
 mod toasts;
 mod toolbar;

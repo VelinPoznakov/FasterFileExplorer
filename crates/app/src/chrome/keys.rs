@@ -8,6 +8,7 @@
 //!   and then nothing is guessed.
 use crate::Action;
 use crate::state::App;
+use eframe::egui::text_selection::LabelSelectionState;
 use eframe::egui::{self, Event, InputState, Key, Modifiers, PointerButton, Ui, ViewportCommand};
 use fx_core::view::ViewMode;
 
@@ -251,7 +252,27 @@ pub fn handle(ui: &Ui, app: &mut App) {
     if menu && !text {
         return;
     }
+    // Marked text goes before files. It can be copied; all that would take something away is not meant for the files.
+    let reading = !text && app.chrome.side.is_read(&ctx);
+    let marked = reading.then(|| app.chrome.side.marked_text()).flatten();
+    let label = |l: &mut LabelSelectionState| l.has_selection();
+    let label = !text && !reading && ctx.with_plugin(label).unwrap_or(false);
+    if marked.is_some() || label {
+        ctx.input_mut(|i| press(i, NONE, Key::Delete));
+    }
     for clip in clips {
+        match (clip, &marked) {
+            (Clip::Copy, Some(text)) => {
+                ctx.copy_text(text.clone());
+                continue;
+            }
+            (Clip::Copy, None) if label => {
+                ctx.input_mut(|i| i.events.push(Event::Copy));
+                continue;
+            }
+            (Clip::Cut | Clip::Erase, _) if marked.is_some() || label => continue,
+            _ => {}
+        }
         app.push(match clip {
             Clip::Copy => Action::Copy,
             Clip::Cut => Action::Cut,
@@ -281,6 +302,9 @@ pub fn handle(ui: &Ui, app: &mut App) {
                     hits.push(Action::ActivateTab(if n == 8 { last } else { n }));
                 }
             }
+        }
+        if reading && press(i, CTRL, Key::A) {
+            app.chrome.side.mark_all();
         }
         if !text {
             hits.extend(
