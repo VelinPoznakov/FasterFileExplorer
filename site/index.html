@@ -124,8 +124,9 @@
 
 <section id="privacy">
   <h2>Your files are nobody else's business</h2>
-  <p class="lead">No account, no ads, no tracking. The app contains no code that sends data to us or anyone else.</p>
-  <p>Settings and recent folders are stored in one file on your own PC. The source code is public, so anyone can check. Read the <a href="privacy.html">privacy policy</a> and the <a href="terms.html">terms of use</a>.</p>
+  <p class="lead">No account, no ads, no tracking. The app sends nothing about you or your files to us or anyone else.</p>
+  <p>The only thing it does on the internet by itself, from version 0.2 on: once a day it asks GitHub whether there is a new version. GitHub sees your IP address, as with every website, and nothing else about you. You can switch this off in the settings.</p>
+  <p>Settings and recent folders are stored on your own PC. The source code is public, so anyone can check. Read the <a href="privacy.html">privacy policy</a> and the <a href="terms.html">terms of use</a>.</p>
 </section>
 
 <section id="download">
@@ -135,11 +136,13 @@
   <ol>
     <li><strong>Download the .exe</strong> from this page or from the project's GitHub releases, and nowhere else.</li>
     <li><strong>Run it.</strong> There is nothing to install and no administrator rights are needed. It isn't code-signed, so Windows may show a warning first.</li>
-    <li><strong>To remove it,</strong> delete the .exe and the folder <code>%APPDATA%\FasterFileExplorer</code>.</li>
+    <li><strong>To remove it,</strong> delete the .exe and the folders <code>%APPDATA%\FasterFileExplorer</code> and <code>%LOCALAPPDATA%\FasterFileExplorer</code>.</li>
   </ol>
   <h3>This is a beta</h3>
   <p>Keep backups of important files. Copying, moving and deleting are tested thousands of times over, also on an exFAT USB stick, but not yet on network drives and in many different PCs. Please <a href="https://github.com/VelinPoznakov/FasterFileExplorer/issues">report anything odd</a>.</p>
-  <p><strong>No automatic updates yet.</strong> This version does not tell you when a new one is out. Please look here now and then, and replace the old .exe with the new one. Automatic updates are planned for the next version.</p>
+  <h3>Updates</h3>
+  <p>From version 0.2 on, the app downloads new versions by itself, checks their digital signature and installs them at the next start. If a new version does not start, the previous one comes back. You can switch this off in the settings.</p>
+  <p><strong>Still using version 0.1?</strong> It cannot update itself. Please download the new version here once and replace the old .exe with it.</p>
   <h3>Prefer to build it yourself?</h3>
   <p>You need stable Rust, the Visual Studio C++ build tools and the Windows SDK.</p>
   <pre><code>git clone -b dev https://github.com/VelinPoznakov/FasterFileExplorer

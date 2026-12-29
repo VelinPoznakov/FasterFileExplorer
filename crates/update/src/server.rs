@@ -1,0 +1,86 @@
+//! A web server for tests.
+use crate::http::WinHttp;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
+
+struct Page {
+    path: String,
+    status: u16,
+    /// Header lines; the length is added unless they mention it. "no length" leaves it out.
+    head: String,
+    body: Vec<u8>,
+}
+
+/// A web server on this PC for one test. Every answer closes its connection.
+pub struct Server {
+    pub port: u16,
+    pages: Arc<Mutex<Vec<Page>>>,
+    requests: Arc<Mutex<Vec<String>>>,
+}
+
+impl Server {
+    pub fn start(pages: Vec<(&str, u16, String, Vec<u8>)>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = Self {
+            port: listener.local_addr().unwrap().port(),
+            pages: Arc::default(),
+            requests: Arc::default(),
+        };
+        for (path, status, head, body) in pages {
+            server.add(path, status, head, body);
+        }
+        let (pages, requests) = (server.pages.clone(), server.requests.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                while !request.ends_with("\r\n\r\n") {
+                    if reader.read_line(&mut request).unwrap_or(0) == 0 {
+                        break;
+                    }
+                }
+                let path = request.split(' ').nth(1).unwrap_or_default().to_owned();
+                requests.lock().unwrap().push(request);
+                let pages = pages.lock().unwrap();
+                let answer = match pages.iter().rev().find(|p| p.path == path) {
+                    None => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec(),
+                    Some(page) => {
+                        let length = if page.head.contains("Content-Length") {
+                            page.head.clone()
+                        } else if page.head == "no length" {
+                            "Connection: close\r\n".into()
+                        } else {
+                            format!("{}Content-Length: {}\r\n", page.head, page.body.len())
+                        };
+                        let head = format!("HTTP/1.1 {} X\r\n{length}\r\n", page.status);
+                        [head.as_bytes(), &page.body].concat()
+                    }
+                };
+                // The client may have hung up already.
+                let _ = stream.write_all(&answer);
+            }
+        });
+        server
+    }
+    pub fn add(&self, path: &str, status: u16, head: String, body: Vec<u8>) {
+        self.pages.lock().unwrap().push(Page {
+            path: path.into(),
+            status,
+            head,
+            body,
+        });
+    }
+    pub fn url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{path}", self.port)
+    }
+    pub fn client(&self) -> WinHttp {
+        WinHttp {
+            local: Some(self.port),
+        }
+    }
+    pub fn requests(&self) -> Vec<String> {
+        self.requests.lock().unwrap().clone()
+    }
+}

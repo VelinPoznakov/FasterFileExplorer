@@ -612,7 +612,7 @@ fn about(ui: &mut Ui, app: &mut App, t: &Theme, fresh: bool) -> After {
     );
     ui.add_space(6.0);
     ui.label(tr("Open source under the MIT license."));
-    // The browser is opened by a click only; the program itself never uses the network.
+    // The browser is opened by a click only. The only thing the program itself does on the network is looking for updates.
     if ui.link(HOME_PAGE).clicked() {
         app.push(Action::OpenInExplorer(HOME_PAGE.into()));
     }

@@ -9,6 +9,8 @@ const SAME_EVERYWHERE: &[&str] = &[
     "Faster File Explorer",
     "FasterFileExplorer",
     "https://github.com/VelinPoznakov/FasterFileExplorer",
+    "https://github.com/VelinPoznakov/FasterFileExplorer/releases",
+    "https://velinpoznakov.github.io/FasterFileExplorer/#download",
     "APPDATA",
     "USERPROFILE",
     "WINDIR",
@@ -65,7 +67,7 @@ const NO_TEXT: &[&str] = &[
 ];
 
 /// Not translated yet.
-const PENDING: &[&str] = &["panes/", "chrome/updates.rs", "chrome/explorer_entry.rs"];
+const PENDING: &[&str] = &["panes/", "chrome/explorer_entry.rs"];
 
 #[derive(Debug, Clone)]
 struct Literal {

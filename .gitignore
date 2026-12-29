@@ -1,4 +1,5 @@
 /target
 *.pdb
 /tools/render-icons/target
+/tools/sign-update/target
 /test.log
