@@ -24,6 +24,7 @@ features = [
     "Data_Pdf",
     "Foundation",
     "Storage_Streams",
+    "Wdk_Storage_FileSystem",
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Dwm",

@@ -7,6 +7,7 @@
 use super::crew::Crew;
 use super::disk::{self, Trouble, Volume};
 use super::held::{self, Entry, Facts, Holds, Id, Pinned, Temporary};
+use super::large;
 use super::names::{NameSet, copy_name, free_name, taken_in};
 use super::sink::Shared;
 use super::{Engine, How, Leftover, NOT_FOUND, Shown, real};
@@ -1118,6 +1119,9 @@ impl<'a> Copying<'a> {
     }
 
     fn copy_data(&self, file: &File, from: &Path, to: &Path, crew: &Crew) -> Result<(), Trouble> {
+        if file.size >= large::WORTH && large::copy(from, to, crew)? {
+            return Ok(());
+        }
         let mut current = Current { crew, counted: 0 };
         let result = disk::copy_new(
             from,
