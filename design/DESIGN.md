@@ -17,11 +17,11 @@ All colours live in one `Theme`; views never contain colour values.
 | `line` | `#12344b` | `#dbe7f0` | Hairlines |
 | `text` | `#eaf4fa` | `#0b2537` | Names, titles |
 | `text_dim` | `#9dbccd` | `#4b6a7f` | Other columns, inactive tabs |
-| `text_faint` | `#7fa6bf` | `#5f7f95` | Section titles, status bar, hints |
-| `accent` | `#1c7ed6` | `#1c7ed6` | Primary button, selection |
+| `text_faint` | `#7fa6bf` | `#527087` | Section titles, status bar, hints |
+| `accent` | `#1a76ca` | `#1a76ca` | Primary button, selection |
 | `accent_text` | `#62cdff` | `#1769bd` | Icons on buttons, links, focus ring, progress |
 | `on_accent` | `#ffffff` | `#ffffff` | Text on `accent` |
-| `selected` | `#1769bd` | `#1c7ed6` | Selected rows and sidebar item |
+| `selected` | `#1769bd` | `#1a76ca` | Selected rows and sidebar item |
 | `selected_inactive` | `#17405c` | `#d5e6f3` | Selection in the inactive pane or window |
 | `danger` | `#ff7d7d` | `#c9303f` | Destructive actions, errors |
 | `warning` | `#ffcb57` | `#9a6200` | Conflicts, nearly full drives |
