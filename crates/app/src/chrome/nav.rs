@@ -54,8 +54,8 @@ pub fn show(ui: &mut Ui, app: &mut App) {
                     .enabled(back)
                     .size(round)
                     .show(ui, &t);
-                history_menu(ui, app, &t, &resp, true);
-                if resp.clicked() {
+                let menu = history_menu(ui, app, &t, &resp, true);
+                if resp.clicked() && !menu {
                     app.push(Action::Back);
                 }
                 let resp = IconButton::new(Icon::ChevronRight, tr("Forward"))
@@ -63,8 +63,8 @@ pub fn show(ui: &mut Ui, app: &mut App) {
                     .enabled(forward)
                     .size(round)
                     .show(ui, &t);
-                history_menu(ui, app, &t, &resp, false);
-                if resp.clicked() {
+                let menu = history_menu(ui, app, &t, &resp, false);
+                if resp.clicked() && !menu {
                     app.push(Action::Forward);
                 }
                 if IconButton::new(Icon::Up, tr("Up"))
@@ -107,8 +107,9 @@ pub fn paint_field(ui: &Ui, t: &Theme, rect: Rect, focused: bool) {
     }
 }
 
-/// Right click or a long press on back/forward lists where it would lead.
-fn history_menu(ui: &Ui, app: &mut App, t: &Theme, resp: &Response, back: bool) {
+/// Right click or a long press on back/forward lists where it would lead. Returns whether the list is open: letting go of the
+/// button after a long press must not go there as well.
+fn history_menu(ui: &Ui, app: &mut App, t: &Theme, resp: &Response, back: bool) -> bool {
     let held = resp.is_pointer_button_down_on()
         && ui.input(|i| {
             i.pointer
@@ -121,7 +122,7 @@ fn history_menu(ui: &Ui, app: &mut App, t: &Theme, resp: &Response, back: bool) 
             .request_repaint_after(std::time::Duration::from_millis(100));
     }
     let open = (resp.secondary_clicked() || held).then_some(SetOpenCommand::Bool(true));
-    Popup::menu(resp).open_memory(open).show(|ui| {
+    let shown = Popup::menu(resp).open_memory(open).show(|ui| {
         let h = &app.pane().history;
         // Nearest first.
         let items: Vec<Location> = if back {
@@ -129,17 +130,20 @@ fn history_menu(ui: &Ui, app: &mut App, t: &Theme, resp: &Response, back: bool) 
         } else {
             h.forward_items().iter().take(15).cloned().collect()
         };
-        for (n, loc) in items.iter().enumerate() {
-            let steps = n as isize + 1;
-            if MenuItem::new(super::tabs::location_glyph(loc), &loc.title())
-                .show(ui, t)
-                .on_hover_text(loc.address())
-                .clicked()
-            {
-                app.push(Action::HistoryJump(if back { -steps } else { steps }));
+        widgets::menu_body(ui, |ui| {
+            for (n, loc) in items.iter().enumerate() {
+                let steps = n as isize + 1;
+                if MenuItem::new(super::tabs::location_glyph(loc), &loc.title())
+                    .show(ui, t)
+                    .on_hover_text(loc.address())
+                    .clicked()
+                {
+                    app.push(Action::HistoryJump(if back { -steps } else { steps }));
+                }
             }
-        }
+        })
     });
+    shown.is_some()
 }
 
 /// How many leading crumbs must be hidden so that the rest fits; the last one always stays.
@@ -218,7 +222,7 @@ fn crumbs(ui: &mut Ui, app: &mut App, t: &Theme, rect: Rect) {
         widgets::paint_state(ui, t, r, &resp, false);
         icons::paint(ui.painter(), r.center(), Icon::More, 12.0, t.text_dim);
         widgets::describe(&resp, Role::Button, tr("Hidden folders"));
-        Popup::menu(&resp).show(|ui| {
+        widgets::drop_down(&resp, |ui| {
             for c in crumbs[..hidden].iter().rev() {
                 if MenuItem::new(super::tabs::location_glyph(&c.location), &c.label)
                     .show(ui, t)
@@ -292,7 +296,7 @@ fn has_children(loc: &Location) -> bool {
 }
 
 fn address_menu(app: &mut App, t: &Theme, resp: &Response, loc: &Location) {
-    Popup::context_menu(resp).show(|ui| {
+    widgets::context_menu(resp, |ui| {
         if MenuItem::new(Icon::Copy, tr("Copy address"))
             .show(ui, t)
             .clicked()
@@ -423,7 +427,7 @@ fn children_menu(ui: &mut Ui, app: &mut App, t: &Theme, loc: &Location) {
             widgets::dim(ui, t, tr("No folders"));
         }
         Some(Ok(items)) => {
-            let row = t.row_height.max(24.0) + 2.0;
+            let row = widgets::MENU_ROW;
             let room = (ui.ctx().content_rect().height() * 0.7).min(420.0);
             let widest = items
                 .iter()

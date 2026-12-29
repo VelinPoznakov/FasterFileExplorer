@@ -244,7 +244,7 @@ fn row(
     rect: Rect,
 ) -> Option<Resolution> {
     let left = rect.left() + 8.0;
-    let choices_w = 210.0_f32.min(rect.width() * 0.5);
+    let choices_w = 246.0_f32.min(rect.width() * 0.5);
     let room = rect.width() - choices_w - 20.0;
     let shown = c.target.path.strip_prefix(folder).unwrap_or(&c.target.path);
     let name = shown.to_string_lossy();

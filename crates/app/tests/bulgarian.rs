@@ -118,6 +118,42 @@ fn push(ui: &mut Ui, action: Action) {
     ui.run_steps(4);
 }
 
+/// Background work needs real time, on a busy machine a lot of it.
+fn wait(ui: &mut Ui, what: &str, done: impl Fn(&Ui) -> bool) {
+    let start = Instant::now();
+    while !done(ui) {
+        assert!(start.elapsed() < Duration::from_secs(20), "timeout: {what}");
+        ui.run_steps(1);
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    ui.run_steps(2);
+}
+
+fn reveal(ui: &mut Ui, path: &Path) {
+    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+    push(ui, Action::Reveal(path.to_path_buf()));
+    wait(ui, "revealed item", |ui| {
+        app(ui)
+            .pane()
+            .single_selected()
+            .is_some_and(|(_, e)| *e.name == *name)
+    });
+}
+
+fn press(ui: &mut Ui, at: Pos2, button: PointerButton) {
+    ui.event(Event::PointerMoved(at));
+    for pressed in [true, false] {
+        ui.event(Event::PointerButton {
+            pos: at,
+            button,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        ui.run_steps(3);
+    }
+}
+
+/// Lets pictures and numbers that arrive later be part of the check; nothing depends on it.
 fn settle(ui: &mut Ui) {
     for _ in 0..12 {
         ui.run_steps(1);
@@ -131,9 +167,6 @@ fn is_kind(text: &str) -> bool {
         .iter()
         .any(|e| fx_app::kinds::name(e, false) == text)
 }
-
-/// Not translated yet.
-const PENDING: [&str; 5] = ["Name", "Date modified", "Kind", "Size", "Folder"];
 
 /// Also the name of a key.
 const KEY: &str = "Delete";
@@ -169,15 +202,17 @@ fn check(ui: &Ui, what: &str) {
             if !clip.intersects(r) || text.trim().is_empty() {
                 return;
             }
-            if english.contains(text) && !PENDING.contains(&text) && text != KEY {
+            if english.contains(text) && text != KEY {
                 bad.push(format!("still English: {text:?}"));
             }
             let known = ours.contains(text);
             if known && t.galley.elided && !is_kind(text) {
                 bad.push(format!("cut off: {text:?}"));
             }
-            // Lists scroll up and down; nothing of ours may be cut at the sides.
-            if known && (r.left() < clip.left() - 1.0 || r.right() > clip.right() + 1.0) {
+            // Lists scroll up and down; nothing of ours may be cut at the sides, except the columns of a list that is too narrow for them and scrolls sideways.
+            let column = ["Дата на промяна", "Вид", "Размер"].contains(&text);
+            if known && !column && (r.left() < clip.left() - 1.0 || r.right() > clip.right() + 1.0)
+            {
                 bad.push(format!("sticks out: {text:?} {r:?} of {clip:?}"));
             }
         });
@@ -228,6 +263,11 @@ fn sizes() -> [(Vec2, &'static str); 2] {
     [(SMALL, "small"), (USUAL, "usual")]
 }
 
+fn labels(ui: &Ui) -> Vec<String> {
+    let groups = &app(ui).pane().view.groups;
+    groups.iter().map(|g| g.label.clone()).collect()
+}
+
 #[test]
 fn pages_and_views() {
     let dir = temp();
@@ -263,12 +303,16 @@ fn pages_and_views() {
             GroupBy::Size,
             GroupBy::Name,
         ] {
+            let before = labels(&ui);
             push(&mut ui, Action::SetGroup(group));
-            settle(&mut ui);
+            wait(&mut ui, "groups", |ui| {
+                !labels(ui).is_empty() && labels(ui) != before
+            });
             check(&ui, &format!("group {group:?} {name}"));
         }
         push(&mut ui, Action::SetFilter("няма такова".into()));
-        settle(&mut ui);
+        wait(&mut ui, "filter", |ui| app(ui).pane().view.order.is_empty());
+        assert!(ui.query_by_label("Показване на всички елементи").is_some());
         check(&ui, &format!("filter {name}"));
         push(&mut ui, Action::ToggleDualPane);
         check(&ui, &format!("dual {name}"));
@@ -291,7 +335,7 @@ fn side_panes_and_search() {
             check(&ui, &format!("side {side_pane:?} empty {name}"));
             push(&mut ui, Action::SelectAll);
             check(&ui, &format!("side {side_pane:?} many {name}"));
-            push(&mut ui, Action::Reveal(dir.path().join("main.rs")));
+            reveal(&mut ui, &dir.path().join("main.rs"));
             settle(&mut ui);
             check(&ui, &format!("side {side_pane:?} one {name}"));
         }
@@ -309,7 +353,7 @@ fn menus() {
     for (size, name) in sizes() {
         for background in [true, false] {
             let mut ui = open(settings(), Some(dir.path()), size);
-            push(&mut ui, Action::Reveal(dir.path().join("main.rs")));
+            reveal(&mut ui, &dir.path().join("main.rs"));
             settle(&mut ui);
             let pos = Pos2::new(size.x * 0.4, 150.0);
             push(&mut ui, Action::ContextMenu { pos, background });
@@ -321,18 +365,67 @@ fn menus() {
                 .get_by_role_and_label(Role::Button, button)
                 .rect()
                 .center();
-            for pressed in [true, false] {
-                ui.event(Event::PointerMoved(at));
-                ui.event(Event::PointerButton {
-                    pos: at,
-                    button: PointerButton::Primary,
-                    pressed,
-                    modifiers: Modifiers::NONE,
-                });
-                ui.run_steps(3);
-            }
+            press(&mut ui, at, PointerButton::Primary);
             check(&ui, &format!("menu {button} {name}"));
+            // Entries that open another menu.
+            for (sub, inside) in [("Изглед", "Големи икони"), ("Групиране по", "(Без)")]
+            {
+                if ui.query_all_by_label(sub).next().is_none() {
+                    continue;
+                }
+                // It may have to be scrolled into view first.
+                ui.query_all_by_label(sub).next().unwrap().scroll_to_me();
+                ui.run_steps(4);
+                let at = ui.query_all_by_label(sub).next().unwrap().rect().center();
+                // Pointing at it is enough; the new menu may then cover the pointer.
+                ui.event(Event::PointerMoved(at));
+                wait(&mut ui, sub, |ui| ui.query_by_label(inside).is_some());
+                check(&ui, &format!("submenu {sub} {name}"));
+            }
         }
+    }
+}
+
+#[test]
+fn menus_of_tabs_and_places() {
+    let dir = temp();
+    for (size, name) in sizes() {
+        let mut ui = open(settings(), Some(dir.path()), size);
+        let at = ui
+            .query_all_by_role(Role::Tab)
+            .next()
+            .unwrap()
+            .rect()
+            .center();
+        press(&mut ui, at, PointerButton::Secondary);
+        assert!(ui.query_by_label("Дублиране на раздела").is_some());
+        check(&ui, &format!("tab {name}"));
+    }
+    for place in ["Кошче", "Този компютър", "Начало"] {
+        let mut ui = open(settings(), Some(dir.path()), USUAL);
+        let item = |ui: &Ui| {
+            ui.query_by_role_and_label(Role::TreeItem, place)
+                .map(|n| n.rect().center())
+        };
+        wait(&mut ui, "places", |ui| item(ui).is_some());
+        let at = item(&ui).unwrap();
+        press(&mut ui, at, PointerButton::Secondary);
+        assert!(ui.query_by_label("Отваряне в нов раздел").is_some());
+        check(&ui, &format!("place {place}"));
+    }
+}
+
+#[test]
+fn about() {
+    let dir = temp();
+    for (size, name) in sizes() {
+        let mut ui = open(settings(), Some(dir.path()), size);
+        push(&mut ui, Action::ShowSettings);
+        ui.get_by_label("За програмата").click();
+        wait(&mut ui, "about", |ui| {
+            ui.query_by_label("Отворен код с лиценз MIT.").is_some()
+        });
+        check(&ui, &format!("about {name}"));
     }
 }
 
@@ -521,8 +614,9 @@ fn operations_conflicts_and_messages() {
             let wake: Wake = Arc::new(|| {});
             asking.ask(list, &wake)
         });
-        settle(&mut ui);
-        ui.get_by_label("Пропусни всички");
+        wait(&mut ui, "conflicts", |ui| {
+            ui.query_by_label("Пропусни всички").is_some()
+        });
         check(&ui, &format!("conflicts {name}"));
         control.cancel();
         thread.join().unwrap();

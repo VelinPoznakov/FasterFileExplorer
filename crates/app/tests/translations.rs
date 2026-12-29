@@ -67,7 +67,7 @@ const NO_TEXT: &[&str] = &[
 ];
 
 /// Not translated yet.
-const PENDING: &[&str] = &["panes/", "chrome/explorer_entry.rs"];
+const PENDING: &[&str] = &[];
 
 #[derive(Debug, Clone)]
 struct Literal {
@@ -282,7 +282,8 @@ fn keys(literals: &[Literal]) -> Keys {
         match l.call.as_ref().map(|(name, arg)| (name.as_str(), *arg)) {
             Some(("tr" | "trf" | "msg" | "in_english", 0)) => add("", None),
             Some(("trc", 0)) => add(&literals[n + 1].text, None),
-            Some(("trn", 2)) => add("", Some(literals[n - 1].text.clone())),
+            Some(("label_for", 1)) => add("", None),
+            Some(("trn", 2) | ("label_for", 3)) => add("", Some(literals[n - 1].text.clone())),
             _ => {}
         }
     }
@@ -336,6 +337,7 @@ fn every_text_goes_through_the_translation() {
         "trn",
         "msg",
         "in_english",
+        "label_for",
         "unique",
         "id_salt",
         "with",

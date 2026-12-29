@@ -649,6 +649,9 @@ pub fn settings_changed(app: &mut App, before: &fx_core::settings::Settings) {
     app.chrome.save_soon();
 }
 
+/// The only one that is not the name of keys.
+const WHEEL: &str = msg("Ctrl + mouse wheel");
+
 pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
     (
         msg("Tabs and windows"),
@@ -666,7 +669,8 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
         msg("Navigation"),
         &[
             ("Alt+Left / Alt+Right", msg("Back / forward")),
-            ("Alt+Up / Backspace", msg("Parent folder")),
+            ("Backspace", msg("Back")),
+            ("Alt+Up", msg("Parent folder")),
             ("Ctrl+L, Alt+D, F4", msg("Edit the address")),
             ("Ctrl+F, Ctrl+E, F3", msg("Search")),
             ("Ctrl+P", msg("Go to folder")),
@@ -679,6 +683,7 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
         msg("Files"),
         &[
             ("Enter", msg("Open")),
+            ("Ctrl+Enter", msg("Open in new tab")),
             ("F2", msg("Rename")),
             ("Ctrl+X / Ctrl+C / Ctrl+V", msg("Cut / copy / paste")),
             ("Ctrl+Shift+C", msg("Copy as path")),
@@ -696,6 +701,11 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             (
                 "Ctrl+Shift+1 ... Ctrl+Shift+8",
                 msg("Icons, list, details, tiles, content"),
+            ),
+            (WHEEL, msg("Size of the icons, view")),
+            (
+                "Ctrl++ / Ctrl+- / Ctrl+0",
+                msg("Size of the whole interface"),
             ),
             ("Alt+P", msg("Side pane")),
             ("Ctrl+H", msg("Hidden items")),
@@ -726,7 +736,8 @@ fn shortcuts(ui: &mut Ui, t: &Theme, fresh: bool) -> After {
                     widgets::section(ui, t, tr(name));
                     for (key, what) in *keys {
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(egui::RichText::new(*key).color(t.accent_text));
+                            let key = if *key == WHEEL { tr(WHEEL) } else { key };
+                            ui.label(egui::RichText::new(key).color(t.accent_text));
                             widgets::dim(ui, t, tr(what));
                         });
                     }

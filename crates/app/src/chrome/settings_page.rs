@@ -94,7 +94,12 @@ pub(super) fn show(ui: &mut Ui, app: &mut App, t: &Theme, fresh: bool) -> After 
                     s.folder_view_order.clear();
                 }
             });
-            if plain_button(ui, tr("Use the current view for all folders"), true).clicked() {
+            // Switched off when it would change nothing, which also shows that a click has worked.
+            let view = &app.pane().folder_view;
+            let differs =
+                app.settings.default_view != *view || !app.settings.folder_views.is_empty();
+            let all = differs && super::toolbar::can(app).list;
+            if plain_button(ui, tr("Use the current view for all folders"), all).clicked() {
                 app.settings.default_view = app.pane().folder_view.clone();
                 app.settings.folder_views.clear();
                 app.settings.folder_view_order.clear();

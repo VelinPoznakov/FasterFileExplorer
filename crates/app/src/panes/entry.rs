@@ -2,10 +2,11 @@
 use super::ops::{background, toast};
 use super::pool;
 use crate::state::App;
+use fx_core::i18n::{msg, tr, tr_msg, trf};
 use fx_shell::register::{self, Entry};
 use std::time::{Duration, Instant};
 
-const TEXT: &str = "Open in Faster File Explorer";
+const TEXT: &str = msg("Open in Faster File Explorer");
 /// Asked for again if nobody has looked for this long; something else may have changed it.
 const STALE: Duration = Duration::from_secs(1);
 
@@ -61,7 +62,7 @@ fn run(app: &mut App, change: Option<bool>) {
             .map_err(String::clone)
             .and_then(|exe| match change {
                 None => Ok(()),
-                Some(true) => register::add(exe, TEXT),
+                Some(true) => register::add(exe, tr(TEXT)),
                 Some(false) => register::remove(),
             });
         let now = exe.map_or(Entry::Off, |exe| register::entry(&exe));
@@ -70,8 +71,9 @@ fn run(app: &mut App, change: Option<bool>) {
             state.busy = false;
             state.now = Some(now);
             if let Err(e) = result {
-                app.push(toast(format!(
-                    "The menu of Windows Explorer could not be changed. {e}"
+                app.push(toast(trf(
+                    "The menu of Windows Explorer could not be changed. {error}",
+                    &[("error", &tr_msg(&e))],
                 )));
             }
         }))
