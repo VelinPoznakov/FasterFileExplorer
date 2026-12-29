@@ -401,6 +401,11 @@ fn is(error: &io::Error, codes: &[WIN32_ERROR]) -> bool {
         .is_some_and(|code| codes.iter().any(|c| c.0 == code as u32))
 }
 
+/// Somebody else has the file open at this moment.
+pub fn is_busy(error: &io::Error) -> bool {
+    is(error, &[ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION])
+}
+
 /// Repeat what fails only because somebody else has the file open at this moment.
 pub fn patiently<T>(mut attempt: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     let start = Instant::now();

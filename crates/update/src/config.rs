@@ -86,8 +86,15 @@ pub struct Config {
     pub inactive: Option<Inactive>,
     /// How long a new version may take to show its window.
     pub trial: Duration,
-    /// Between the start and the first look for a new version.
+    /// How long a new version has to run before it counts as good. Closing its window normally is enough, too.
+    pub probation: Duration,
+    /// After this long the program is replaced again when that was not possible because of a full disk or a locked file.
+    pub pause: Duration,
+    /// Between the start and the first look for a new version: usually, when the last one was days ago, and when the last run
+    /// did not end properly, because then a repaired version may be the only help.
     pub first_check: Duration,
+    pub first_check_overdue: Duration,
+    pub first_check_after_crash: Duration,
     /// Use a second name of the program instead of moving it away. Off only in tests, to behave as on FAT.
     pub links: bool,
     pub reached: fn(Step),
@@ -131,8 +138,12 @@ impl Config {
             settings,
             scope: source::SCOPE.to_owned(),
             inactive,
-            trial: Duration::from_secs(30),
+            trial: Duration::from_secs(60),
+            probation: Duration::from_secs(25),
+            pause: Duration::from_secs(3600),
             first_check: Duration::from_secs(30),
+            first_check_overdue: Duration::from_secs(3),
+            first_check_after_crash: Duration::from_secs(2),
             links: true,
             reached: |_| (),
         }

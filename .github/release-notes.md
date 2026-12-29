@@ -5,9 +5,9 @@ Faster File Explorer is a native desktop file manager for Windows 11, written in
 **Coming from version 0.1?** It cannot update itself, so please replace the old .exe with this one by hand. Your settings stay.
 
 ## New: automatic updates
-- Once a day the app looks for a new version on GitHub, downloads it and installs it at the next start, when no other window is open
+- About once a day the app looks for a new version on GitHub, downloads it and installs it at the next start, when no other window is open
 - Only versions with our digital signature are accepted
-- If a new version does not start, the previous one comes back by itself
+- If a new version does not start or crashes right away, the previous one comes back by itself
 - Nothing is downloaded over a metered connection without asking
 - GitHub sees your IP address, as with every website. Nothing else about you, your PC or your files is sent
 - To switch it off: Settings (Ctrl+comma), "Download new versions and install them at the next start"
