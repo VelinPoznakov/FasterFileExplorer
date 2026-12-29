@@ -481,9 +481,8 @@ pub fn row(
             if !st.renaming {
                 let color = st.ink(&v.theme, v.theme.text);
                 let mark = f.mark(name, &v.theme);
-                let g = row.text(
+                let (g, some_missing) = row.name(
                     p,
-                    0,
                     Text {
                         text: name,
                         font: f.name_font(st.strong()),
@@ -494,7 +493,7 @@ pub fn row(
                         mark,
                     },
                 );
-                cut_off = g.elided;
+                cut_off = some_missing;
                 paint::text_in(p, parts.text, g, color);
             }
             continue;

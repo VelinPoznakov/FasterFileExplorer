@@ -425,3 +425,17 @@ fn scrolls_with_the_wheel_and_keeps_its_place() {
     t.steps(3);
     assert!((t.rect(&top).top() - before).abs() < 1.5);
 }
+
+#[test]
+fn the_entry_in_the_menu_of_windows_explorer_is_off_until_wanted() {
+    use fx_shell::register::Entry;
+    let mut t = T::with(Location::ThisPc, Settings::default());
+    t.act(Action::ShowSettings);
+    t.steps(5);
+    let text = "Offer “Open in Faster File Explorer” in the menu of folders and drives";
+    for expected in [Entry::Off, Entry::On, Entry::Off] {
+        assert_eq!(fx_app::panes::menu_entry(t.app()), Some(expected));
+        t.h.get_by_label(text).click_accesskit();
+        t.steps(3);
+    }
+}

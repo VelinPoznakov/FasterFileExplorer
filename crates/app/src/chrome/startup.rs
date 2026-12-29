@@ -120,7 +120,6 @@ pub fn before_exit(app: &mut App) {
         .collect();
     // `App::shutdown` writes the file next; an older version still being written must not overtake it.
     app.chrome.finish_saving();
-    super::remember_at_exit(app);
     super::updates::before_exit(app);
 }
 

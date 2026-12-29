@@ -3,15 +3,16 @@ use super::body::Frame;
 use super::ops::{self, OpInner};
 use super::util::{find_names, pos_of, recount};
 use super::{Then, View, grid, layout, merge};
+use crate::kinds;
 use crate::state::{LoadState, Pane};
 use eframe::egui::text::{CCursor, CCursorRange, CharIndex};
 use eframe::egui::{
-    self, Align2, Id, Key, Modifiers, Rect, Stroke, StrokeKind, TextEdit, Ui, pos2, vec2,
+    self, Align2, Color32, Id, Key, Modifiers, Rect, Stroke, StrokeKind, TextEdit, Ui, pos2, vec2,
 };
-use fx_core::Location;
 use fx_core::ops::OpRequest;
 use fx_core::rename::{stem_range, validate_name};
 use fx_core::text::same_name;
+use fx_core::{Entry, Location};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 
@@ -19,6 +20,10 @@ pub struct RenameBox {
     pub idx: u32,
     text: String,
     error: Option<String>,
+    /// The name is allowed, but the file would become one of another type. Shown once; whoever goes on after that means it.
+    warning: Option<String>,
+    /// Just created by us: no program depends on its extension yet.
+    created: bool,
     /// Not shown yet: takes the focus and selects the stem in its first frame.
     fresh: bool,
 }
@@ -43,11 +48,57 @@ pub fn begin(pane: &mut Pane, idx: u32) {
             idx,
             text: e.name.to_string(),
             error: None,
+            warning: None,
+            created: false,
             fresh: true,
         });
         pane.inner.reveal = Some(idx);
         pane.inner.rename_wait = None;
     }
+}
+
+/// Let the user name something that has just been created.
+pub fn begin_new(pane: &mut Pane, idx: u32) {
+    begin(pane, idx);
+    if let Some(rb) = &mut pane.inner.rename {
+        rb.created = true;
+    }
+}
+
+/// What to say when a file gets another extension than the known one it has.
+fn type_change(e: &Entry, name: &str) -> Option<String> {
+    let old = e.ext();
+    if !kinds::is_known(old) {
+        return None;
+    }
+    let new = match name.rfind('.') {
+        Some(i) if i > 0 => &name[i + 1..],
+        _ => "",
+    };
+    if new.to_lowercase() == old.to_lowercase() {
+        return None;
+    }
+    Some(if new.is_empty() {
+        format!(
+            "Without “.{old}” at the end, programs may not be able to open this file any more. Press Enter again to \
+             rename it anyway, or Esc to keep the old name."
+        )
+    } else {
+        format!(
+            "With “.{new}” instead of “.{old}” at the end, programs may not be able to open this file any more. Press \
+             Enter again to rename it anyway, or Esc to keep the old name."
+        )
+    })
+}
+
+/// True if the user has to be asked first. The question is on screen from then on.
+fn must_ask(v: &View, rb: &mut RenameBox) -> bool {
+    if rb.created || rb.warning.is_some() || rb.error.is_some() {
+        return false;
+    }
+    let e = v.pane.entries.get(rb.idx as usize);
+    rb.warning = e.and_then(|e| type_change(e, clean(&rb.text)));
+    rb.warning.is_some()
 }
 
 /// Explorer drops surrounding spaces and trailing dots silently.
@@ -90,6 +141,10 @@ pub fn show(v: &mut View, ui: &mut Ui, f: &Frame) {
     if !rect.intersects(f.view) {
         if rb.fresh {
             v.pane.inner.rename = Some(rb);
+        } else if must_ask(v, &mut rb) {
+            v.pane.inner.reveal = Some(rb.idx);
+            v.pane.inner.rename = Some(rb);
+            ui.ctx().request_repaint();
         } else {
             commit(v, &rb);
         }
@@ -166,6 +221,7 @@ pub fn show(v: &mut View, ui: &mut Ui, f: &Frame) {
     ui.spacing_mut().interact_size.y = usual;
     if resp.changed() {
         rb.error = check(v.pane, rb.idx, &rb.text);
+        rb.warning = None;
     }
     let color = if rb.error.is_some() {
         v.theme.danger
@@ -174,8 +230,8 @@ pub fn show(v: &mut View, ui: &mut Ui, f: &Frame) {
     };
     ui.painter()
         .rect_stroke(edit, 6, Stroke::new(1.5, color), StrokeKind::Outside);
-    if let Some(error) = &rb.error {
-        problem(v, ui, edit, error);
+    if let Some(text) = rb.error.as_ref().or(rb.warning.as_ref()) {
+        problem(v, ui, edit, text, color);
     }
     let (enter, escape) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
     let end = match tab {
@@ -196,6 +252,27 @@ pub fn show(v: &mut View, ui: &mut Ui, f: &Frame) {
         // Stay here until the name is acceptable or the user gives up.
         ui.memory_mut(|m| m.request_focus(id));
         v.pane.inner.rename = Some(rb);
+        return;
+    }
+    // A key held down is not a second answer.
+    let held = rb.warning.is_some()
+        && ui.input(|i| {
+            let again = |e: &egui::Event| {
+                matches!(
+                    e,
+                    egui::Event::Key {
+                        key: Key::Enter | Key::Tab,
+                        repeat: true,
+                        ..
+                    }
+                )
+            };
+            i.events.iter().any(again)
+        });
+    if held || must_ask(v, &mut rb) {
+        ui.memory_mut(|m| m.request_focus(id));
+        v.pane.inner.rename = Some(rb);
+        ui.ctx().request_repaint();
         return;
     }
     ui.memory_mut(|m| m.surrender_focus(id));
@@ -219,8 +296,8 @@ pub fn show(v: &mut View, ui: &mut Ui, f: &Frame) {
     }
 }
 
-/// Bubble with the reason why a name can't be used.
-fn problem(v: &View, ui: &Ui, edit: Rect, text: &str) {
+/// Bubble with the reason why a name can't be used, or should not.
+fn problem(v: &View, ui: &Ui, edit: Rect, text: &str, color: Color32) {
     let p = ui.ctx().layer_painter(egui::LayerId::new(
         egui::Order::Tooltip,
         Id::unique("rename problem"),
@@ -235,11 +312,14 @@ fn problem(v: &View, ui: &Ui, edit: Rect, text: &str) {
         below
     };
     let r = Rect::from_min_size(pos2(edit.left(), top), size);
+    // For screen readers.
+    let label = ui.interact(r, Id::unique("rename problem text"), egui::Sense::hover());
+    label.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Label, true, text));
     p.rect(
         r,
         8,
         v.theme.raised,
-        Stroke::new(1.0, v.theme.danger),
+        Stroke::new(1.0, color),
         StrokeKind::Inside,
     );
     p.galley(
@@ -376,5 +456,42 @@ pub fn adopt(pane: &mut Pane) {
             pane.selection.focus = Some(i);
             pane.selection.anchor = Some(i);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fx_core::entry::ATTR_DIRECTORY;
+
+    #[test]
+    fn only_a_lost_or_changed_known_extension_is_worth_a_question() {
+        let asks = |old: &str, attrs: u32, new: &str| {
+            type_change(&Entry::new(old.as_ref(), attrs, 0, 0, 0), new).is_some()
+        };
+        for (old, new) in [
+            ("photo.jpg", "photo.png"),
+            ("photo.jpg", "photo"),
+            ("photo.JPG", "photo.jp"),
+            ("notes.txt", "notes.txt.bak"),
+            ("notes.txt", "notes v1.2"),
+            ("a.b.docx", "a.b"),
+            ("run.exe", ".exe"),
+        ] {
+            assert!(asks(old, 0, new), "{old} -> {new}");
+        }
+        for (old, new) in [
+            ("photo.jpg", "holiday.jpg"),
+            ("photo.JPG", "photo.jpg"),
+            ("release v1.2", "release v1.3"),
+            ("release v1.2", "release"),
+            ("README", "README.md"),
+            (".gitignore", ".gitattributes"),
+            (".txt", "txt"),
+            ("x.unheardof", "x.txt"),
+        ] {
+            assert!(!asks(old, 0, new), "{old} -> {new}");
+        }
+        assert!(!asks("folder.jpg", ATTR_DIRECTORY, "folder"));
     }
 }

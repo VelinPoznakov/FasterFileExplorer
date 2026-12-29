@@ -321,7 +321,7 @@ fn remember_places(ctx: &egui::Context, app: &mut App) {
 }
 
 /// At exit: the last numbers.
-fn remember_at_exit(app: &mut App) {
+pub(crate) fn remember_at_exit(app: &mut App) {
     if let Some(job) = app.chrome.remember_job.take() {
         job.wait();
     }

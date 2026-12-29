@@ -8,6 +8,7 @@ use eframe::egui::{
     pos2, vec2,
 };
 use eframe::epaint::RectShape;
+use eframe::epaint::text::Glyph;
 use fx_core::Entry;
 use std::ops::Range;
 use std::sync::Arc;
@@ -65,6 +66,99 @@ pub fn galley(p: &Painter, t: Text) -> Arc<Galley> {
         halign: t.align,
         ..Default::default()
     })
+}
+
+/// A name on one line, shortened in the middle if necessary: its end tells apart what a camera or a scanner has numbered,
+/// and shows the type. `true` = not all of it can be seen.
+pub fn name(p: &Painter, t: Text) -> (Arc<Galley>, bool) {
+    if t.rows != 1 || t.mark.is_some() {
+        let g = galley(p, t);
+        let elided = g.elided;
+        return (g, elided);
+    }
+    let (text, width, font) = (t.text, t.width, t.font.clone());
+    let line = |text: &str, width: f32| {
+        let (font, color, align) = (t.font.clone(), t.color, t.align);
+        let (rows, mark) = (1, None);
+        galley(
+            p,
+            Text {
+                text,
+                font,
+                color,
+                width,
+                rows,
+                align,
+                mark,
+            },
+        )
+    };
+    let whole = line(text, f32::INFINITY);
+    if whole.size().x <= width {
+        return (whole, false);
+    }
+    let dots = p.layout_no_wrap("…".to_owned(), font, t.color).size().x;
+    let glyphs = whole
+        .rows
+        .first()
+        .map(|r| r.glyphs.as_slice())
+        .unwrap_or_default();
+    let mut room = width - dots;
+    // Next to each other the two parts may be a little wider than in the whole.
+    for _ in 0..3 {
+        let Some(short) = shorten(text, glyphs, room) else {
+            break;
+        };
+        let g = line(&short, f32::INFINITY);
+        if g.size().x <= width {
+            return (g, true);
+        }
+        room -= g.size().x - width + 0.5;
+    }
+    (line(text, width), true)
+}
+
+/// Keep the start and the end of `text` within `room`. `None` if that would not leave enough to be recognised.
+fn shorten(text: &str, glyphs: &[Glyph], room: f32) -> Option<String> {
+    /// Of the room, for the end of the name.
+    const END: f32 = 0.4;
+    /// Characters of the name in front of the extension.
+    const LEAST: usize = 3;
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    if glyphs.len() != chars.len() {
+        return None;
+    }
+    let right = glyphs.last().map(|g| g.pos.x + g.advance_width)?;
+    // Where a name may be cut: not in front of something that belongs to the character before.
+    let cut = |i: usize| {
+        let joined = |c: char| matches!(c, '\u{200d}' | '\u{fe00}'..='\u{fe0f}' | '\u{300}'..='\u{36f}' | '\u{1f3fb}'..='\u{1f3ff}');
+        !joined(chars[i].1) && chars[i - 1].1 != '\u{200d}'
+    };
+    let dot = chars
+        .iter()
+        .rposition(|(_, c)| *c == '.')
+        .filter(|&i| i > 0)
+        .unwrap_or(chars.len());
+    let wanted = dot.saturating_sub(LEAST);
+    let from = |i: usize| right - glyphs[i].pos.x;
+    let mut end = (1..chars.len()).find(|&i| from(i) <= room * END && cut(i))?;
+    if end > wanted {
+        // A long extension may have more, but not most of the room.
+        end = (wanted.max(1)..=dot.min(chars.len() - 1))
+            .find(|&i| from(i) <= room * 0.6 && cut(i))?;
+    }
+    let left = room - from(end);
+    let head = (1..end)
+        .rev()
+        .find(|&i| glyphs[i].pos.x <= left && cut(i))?;
+    if head < LEAST {
+        return None;
+    }
+    let (head, end) = (
+        text[..chars[head].0].trim_end(),
+        text[chars[end].0..].trim_start(),
+    );
+    Some(format!("{head}…{end}"))
 }
 
 /// Paint one or more lines inside `rect`: vertically centred, horizontally as laid out. Returns the painted area.
@@ -176,4 +270,92 @@ pub fn chevron(p: &Painter, c: Pos2, open: bool, color: Color32) {
         ]
     };
     p.add(Shape::line(points, Stroke::new(1.5, color)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui;
+
+    fn shown(ctx: &egui::Context, text: &str, width: f32) -> (String, bool) {
+        let mut out = Default::default();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let t = Text {
+                text,
+                font: FontId::proportional(14.0),
+                color: Color32::BLACK,
+                width,
+                rows: 1,
+                align: Align::Min,
+                mark: None,
+            };
+            let (g, cut_off) = name(ui.painter(), t);
+            assert!(
+                g.size().x <= width.max(20.0) + 0.6,
+                "{text}: {}",
+                g.size().x
+            );
+            let chars = g.rows.iter().flat_map(|r| r.glyphs.iter().map(|g| g.chr));
+            out = (chars.collect(), cut_off);
+        });
+        output.textures_delta.clear();
+        out
+    }
+
+    #[test]
+    fn long_names_keep_their_end() {
+        let ctx = egui::Context::default();
+        let short = "IMG_0001.jpg";
+        assert_eq!(shown(&ctx, short, 300.0), (short.to_owned(), false));
+        for (text, end) in [
+            (
+                "Minutes of the yearly meeting of the committee, part 12.docx",
+                "12.docx",
+            ),
+            (
+                "Протокол от годишното събрание на комисията, част 12.docx",
+                "12.docx",
+            ),
+            (
+                "a very long name without any extension at all but with number 77",
+                " 77",
+            ),
+            (
+                "Something with a rather unusual ending.configuration",
+                "ing.configuration",
+            ),
+        ] {
+            let (now, cut_off) = shown(&ctx, text, 200.0);
+            let (head, tail) = now.split_once('…').unwrap();
+            assert!(
+                cut_off && text.starts_with(head) && text.ends_with(tail),
+                "{now}"
+            );
+            assert!(tail.ends_with(end), "{now}");
+            assert!(head.chars().count() >= 3, "{now}");
+        }
+    }
+
+    #[test]
+    fn hopeless_cases_lose_their_end() {
+        let ctx = egui::Context::default();
+        for (text, width) in [
+            ("notes.averyveryveryverylongextensionthatneverends", 120.0),
+            ("Minutes of the yearly meeting.docx", 30.0),
+            ("Minutes of the yearly meeting.docx", 1.0),
+        ] {
+            let (now, cut_off) = shown(&ctx, text, width);
+            assert!(cut_off && now.ends_with('…'), "{now}");
+        }
+    }
+
+    #[test]
+    fn characters_made_of_several_parts_stay_whole() {
+        let ctx = egui::Context::default();
+        let text = "e\u{301}".repeat(60) + ".txt";
+        for width in 60..200 {
+            let (now, _) = shown(&ctx, &text, width as f32);
+            assert!(!now.contains("…\u{301}"), "{now}");
+        }
+    }
 }
