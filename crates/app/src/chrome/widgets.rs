@@ -1,7 +1,7 @@
 //! Small building blocks shared by all parts of the chrome.
 use super::icons::{self, Icon};
 use super::theme::Theme;
-use crate::state::ImageCache;
+use crate::state::{App, ImageCache};
 use eframe::egui::{
     self, Align2, Color32, FontId, Galley, Id, Rect, Response, Sense, Stroke, StrokeKind,
     TextStyle, Ui, WidgetInfo, accesskit::Role, pos2, vec2,
@@ -481,6 +481,19 @@ pub fn image(
         ),
         None => {}
     }
+}
+
+/// Like `image`, for icons that stay the same for days: they are remembered for the next start.
+pub fn lasting_image(
+    ui: &Ui,
+    app: &mut App,
+    rect: Rect,
+    key: &ImageKey,
+    fallback: Icon,
+    color: Color32,
+) {
+    app.images.mark_lasting(key);
+    image(ui, &mut app.images, rect, key, fallback, color);
 }
 
 /// Centred in `rect`, keeping the aspect ratio, never enlarged beyond its physical size, aligned to physical pixels.

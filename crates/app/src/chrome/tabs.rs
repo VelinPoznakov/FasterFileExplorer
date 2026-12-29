@@ -87,22 +87,16 @@ pub fn show(ui: &mut Ui, app: &mut App) {
         });
 }
 
-/// What represents a location in tabs, menus and the palette.
-pub fn location_image(loc: &Location, px: u32) -> Option<ImageKey> {
-    Some(match loc {
-        Location::ThisPc => ImageKey::ThisPc { px },
-        Location::RecycleBin => ImageKey::RecycleBin { px, full: false },
-        Location::Network => ImageKey::Network { px },
-        Location::Folder(p) => ImageKey::Item {
-            path: p.clone(),
+/// Icon of a folder. Only special folders, drives and pinned folders are worth a call to the shell each.
+pub fn folder_image(app: &App, path: &std::path::Path, px: u32) -> ImageKey {
+    if app.chrome.places.is_special(path) || is_pinned(app, path) {
+        ImageKey::Item {
+            path: path.to_path_buf(),
             px,
-        },
-        Location::Archive { .. } => ImageKey::Ext {
-            ext: "zip".into(),
-            px,
-        },
-        Location::Home | Location::Search { .. } => return None,
-    })
+        }
+    } else {
+        ImageKey::Folder { px }
+    }
 }
 
 pub fn location_glyph(loc: &Location) -> Icon {
@@ -120,15 +114,23 @@ pub fn location_glyph(loc: &Location) -> Icon {
 pub fn paint_location(ui: &Ui, app: &mut App, loc: &Location, rect: Rect) {
     let t = app.chrome.theme;
     let glyph = location_glyph(loc);
-    let key = match location_image(loc, widgets::px(ui, rect.height())) {
-        Some(ImageKey::RecycleBin { px, .. }) => Some(ImageKey::RecycleBin {
+    let px = widgets::px(ui, rect.height());
+    let key = match loc {
+        Location::ThisPc => Some(ImageKey::ThisPc { px }),
+        Location::RecycleBin => Some(ImageKey::RecycleBin {
             px,
             full: app.chrome.places.bin.0 > 0,
         }),
-        key => key,
+        Location::Network => Some(ImageKey::Network { px }),
+        Location::Folder(p) => Some(folder_image(app, p, px)),
+        Location::Archive { .. } => Some(ImageKey::Ext {
+            ext: "zip".into(),
+            px,
+        }),
+        Location::Home | Location::Search { .. } => None,
     };
     match key {
-        Some(key) => widgets::image(ui, &mut app.images, rect, &key, glyph, t.accent),
+        Some(key) => widgets::lasting_image(ui, app, rect, &key, glyph, t.accent),
         None => icons::paint(
             ui.painter(),
             rect.center(),
