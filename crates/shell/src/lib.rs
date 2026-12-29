@@ -11,6 +11,7 @@ mod monitor;
 pub mod ops;
 pub mod places;
 pub mod system;
+pub mod thumbnail;
 mod util;
 
 /// UI-THREAD, once, before the window is created: OleInitialize for clipboard and drag & drop.
