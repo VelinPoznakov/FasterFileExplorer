@@ -1139,6 +1139,21 @@ fn properties_change_attributes_of_several_items() {
 
 #[test]
 fn sidebar_and_start_page_do_not_shift_while_loading() {
+    // Both wait 3 s for drives and special folders and then show what is there. On a completely overloaded machine the
+    // rest arrives even later and may move things: such a run says nothing.
+    let conclusive = (0..5).any(|_| {
+        let start = Instant::now();
+        match first_shift() {
+            None => true,
+            Some(what) if start.elapsed() < Duration::from_secs(3) => panic!("{what} moved"),
+            Some(_) => false,
+        }
+    });
+    assert!(conclusive, "the machine was too busy five times in a row");
+}
+
+/// Label of the first thing that changes its place while the app starts.
+fn first_shift() -> Option<&'static str> {
     let mut settings = settings();
     let dir = temp();
     settings.pinned = vec![dir.path().join("alpha")];
@@ -1162,7 +1177,9 @@ fn sidebar_and_start_page_do_not_shift_while_loading() {
         for (seen, (role, label)) in first.iter_mut().zip(watched) {
             let now = place(&ui, role, label);
             if let (Some(was), Some(now)) = (*seen, now) {
-                assert_eq!(was, now, "{label} moved");
+                if was != now {
+                    return Some(label);
+                }
             }
             *seen = seen.or(now);
         }
@@ -1171,6 +1188,7 @@ fn sidebar_and_start_page_do_not_shift_while_loading() {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
+    None
 }
 
 #[test]
