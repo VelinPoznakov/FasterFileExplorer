@@ -18,6 +18,7 @@ pub fn manifest(serial: u64, version: &str, program: &[u8]) -> Manifest {
         size: program.len().max(1) as u64,
         sha256: digest.iter().map(|b| format!("{b:02x}")).collect(),
         notes: vec!["First".into(), "Second".into()],
+        signed: 0,
     }
 }
 
@@ -41,6 +42,12 @@ impl Signer {
         let payload = serde_json::to_string(manifest).unwrap();
         let message = manifest::message(&payload);
         self.envelope(payload, &message)
+    }
+    /// Correctly signed, whatever the text is.
+    #[allow(dead_code)]
+    pub fn seal_text(&self, payload: &str) -> Vec<u8> {
+        let message = manifest::message(payload);
+        self.envelope(payload.to_owned(), &message)
     }
     pub fn seal_without_context(&self, manifest: &Manifest) -> Vec<u8> {
         let payload = serde_json::to_string(manifest).unwrap();

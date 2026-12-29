@@ -17,6 +17,8 @@ struct Toast {
     id: u64,
     text: String,
     error: bool,
+    /// Tells something, but nothing that has been done.
+    hint: bool,
     /// Offers "Undo" as long as this operation is still the one that Ctrl+Z would undo.
     undo: Option<u64>,
     /// Another button and what it does.
@@ -33,6 +35,15 @@ pub struct Toasts {
 
 impl Toasts {
     pub fn add(&mut self, text: String, error: bool, undo: Option<u64>) {
+        self.message(text, error, undo);
+    }
+    pub fn hint(&mut self, text: String) {
+        self.message(text, false, None);
+        if let Some(toast) = self.list.last_mut() {
+            toast.hint = true;
+        }
+    }
+    fn message(&mut self, text: String, error: bool, undo: Option<u64>) {
         // Errors of the shell and the engine come in English.
         let text = tr_msg(&text).into_owned();
         // The same message again only restarts its time.
@@ -55,6 +66,7 @@ impl Toasts {
             id: self.next,
             text,
             error,
+            hint: false,
             undo,
             offer,
             until: None,
@@ -221,6 +233,8 @@ fn card(
                     ui.allocate_exact_size(egui::Vec2::splat(18.0), egui::Sense::hover());
                 let (icon, color) = if toast.error {
                     (Icon::Error, t.danger)
+                } else if toast.hint {
+                    (Icon::Info, t.accent_text)
                 } else {
                     (Icon::Check, t.accent_text)
                 };

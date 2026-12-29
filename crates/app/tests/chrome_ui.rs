@@ -1556,3 +1556,100 @@ fn animations_come_to_an_end() {
     app.push(Action::ShowSettings);
     calm(&mut app, "dialog", Vec::new());
 }
+
+#[test]
+fn a_long_press_on_back_opens_the_list_without_going_back() {
+    let dir = temp();
+    let deep = dir.path().join("alpha");
+    let mut ui = open(&[dir.path()]);
+    push(&mut ui, Action::Navigate(folder(&deep)));
+    let at = ui.get_by_label("Back").rect().center();
+    let button = |pressed| Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    ui.event(Event::PointerMoved(at));
+    ui.step();
+    ui.event(button(true));
+    ui.step();
+    // Longer than the wait for the list, shorter than what egui no longer takes for a click.
+    let begin = ui.ctx.input(|i| i.time);
+    while ui.ctx.input(|i| i.time) - begin < 0.6 {
+        ui.step();
+    }
+    ui.event(button(false));
+    ui.run_steps(3);
+    assert_eq!(*app(&ui).pane().location(), folder(&deep));
+    let name = folder(dir.path()).title();
+    let entry = ui.get_by_role_and_label(Role::MenuItem, &name);
+    entry.click();
+    ui.run_steps(3);
+    assert_eq!(*app(&ui).pane().location(), folder(dir.path()));
+}
+
+#[test]
+fn every_entry_of_a_menu_can_be_reached_in_a_small_window() {
+    let dir = temp();
+    let size = vec2(560.0, 360.0);
+    let mut ui = open_with(settings(), &[dir.path()], size);
+    push(
+        &mut ui,
+        Action::ContextMenu {
+            pos: Pos2::new(300.0, 200.0),
+            background: true,
+        },
+    );
+    // From the first entry upwards to the last one.
+    press(&mut ui, Modifiers::NONE, Key::ArrowDown);
+    press(&mut ui, Modifiers::NONE, Key::ArrowUp);
+    ui.run_steps(5);
+    let last = ui.get_by_label("Show more options");
+    assert!(last.is_focused());
+    let r = last.rect();
+    assert!(r.top() >= 0.0 && r.bottom() <= size.y, "{r:?}");
+}
+
+#[test]
+fn a_file_on_the_command_line_is_selected() {
+    let dir = temp();
+    let ui = open(&[&dir.path().join("two.txt")]);
+    let pane = app(&ui).pane();
+    assert_eq!(*pane.location(), folder(dir.path()));
+    let (_, entry) = pane.single_selected().expect("selected");
+    assert_eq!(&*entry.name, "two.txt");
+}
+
+#[test]
+fn the_session_comes_back_as_it_was_left() {
+    let dir = temp();
+    let file = dir.path().join("profile").join("settings.json");
+    let size = vec2(1000.0, 700.0);
+    let last = Settings {
+        start_with: StartWith::LastSession,
+        ..settings()
+    };
+    let mut ui = start(last, &[dir.path()], size, Some(file.clone()));
+    loaded(&mut ui, 1);
+    push(&mut ui, Action::NewTab);
+    push(&mut ui, Action::NewTab);
+    push(&mut ui, Action::ActivateTab(1));
+    push(&mut ui, Action::Zoom(1.25));
+    ui.state_mut().as_mut().unwrap().shutdown();
+    drop(ui);
+
+    let mut ui = start(Settings::load(&file), &[], size, Some(file.clone()));
+    ui.run_steps(3);
+    assert_eq!((app(&ui).tabs.len(), app(&ui).active_tab), (3, 1));
+    assert_eq!(ui.ctx.zoom_factor(), 1.25);
+    push(&mut ui, Action::Zoom(0.0));
+    assert_eq!(app(&ui).settings.zoom, 1.0);
+}
+
+#[test]
+fn the_side_pane_is_left_alone_where_there_is_none() {
+    let mut ui = open(&[]);
+    press(&mut ui, Modifiers::ALT, Key::P);
+    assert_eq!(app(&ui).settings.side_pane, SidePane::None);
+}

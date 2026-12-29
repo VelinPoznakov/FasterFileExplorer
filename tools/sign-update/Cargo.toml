@@ -13,6 +13,7 @@ argon2 = "0.6"
 base64 = "0.23"
 chacha20poly1305 = "0.11"
 ed25519-dalek = "3"
+fx_core = { path = "../../crates/core" }
 # The same code that checks the result in the program.
 fx_update = { path = "../../crates/update" }
 getrandom = "0.4"

@@ -20,11 +20,11 @@ use windows::Win32::Foundation::{
     WIN32_ERROR,
 };
 use windows::Win32::Security::Authorization::{
-    GetNamedSecurityInfoW, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+    GetNamedSecurityInfoW, GetSecurityInfo, SE_FILE_OBJECT, SetNamedSecurityInfoW, SetSecurityInfo,
 };
 use windows::Win32::Security::{
     ACE_HEADER, ACL, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, GetAce,
-    GetSecurityDescriptorControl, INHERITED_ACE, OBJECT_INHERIT_ACE,
+    GetSecurityDescriptorControl, INHERITED_ACE, OBJECT_INHERIT_ACE, OBJECT_SECURITY_INFORMATION,
     PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
     UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
@@ -161,8 +161,22 @@ pub fn flush(path: &Path) -> Step {
     Ok(result?)
 }
 
+/// Plays a drive on which a change of nothing but the case has no effect, below this folder.
+#[cfg(test)]
+pub static CASE_STAYS: parking_lot::Mutex<Option<std::path::PathBuf>> =
+    parking_lot::Mutex::new(None);
+
 /// Moves `from` to the free name `to` on the same volume. Never replaces anything.
 pub fn rename_new(from: &Path, to: &Path) -> Step {
+    #[cfg(test)]
+    if CASE_STAYS
+        .lock()
+        .as_ref()
+        .is_some_and(|dir| crate::util::plain(from).starts_with(dir))
+        && super::names::key(from) == super::names::key(to)
+    {
+        return Ok(());
+    }
     // SAFETY: valid strings.
     let result =
         unsafe { MoveFileExW(&HSTRING::from(from), &HSTRING::from(to), MOVE_FILE_FLAGS(0)) };
@@ -254,27 +268,44 @@ pub struct Rights {
 
 impl Rights {
     pub fn of(path: &Path) -> std::result::Result<Self, Trouble> {
+        let path = HSTRING::from(path);
+        let what = DACL_SECURITY_INFORMATION;
+        // SAFETY: valid string; the pointers are to live places.
+        Self::read(|acl, sd| unsafe {
+            GetNamedSecurityInfoW(&path, SE_FILE_OBJECT, what, None, None, Some(acl), None, sd)
+        })
+    }
+
+    /// Needs the right to read them (READ_CONTROL).
+    pub fn of_open(file: &File) -> std::result::Result<Self, Trouble> {
+        let what = DACL_SECURITY_INFORMATION;
+        // SAFETY: valid handle; the pointers are to live places.
+        Self::read(|acl, sd| unsafe {
+            GetSecurityInfo(
+                handle(file),
+                SE_FILE_OBJECT,
+                what,
+                None,
+                None,
+                Some(acl),
+                None,
+                Some(sd),
+            )
+        })
+    }
+
+    fn read(
+        get: impl FnOnce(*mut *mut ACL, *mut PSECURITY_DESCRIPTOR) -> WIN32_ERROR,
+    ) -> std::result::Result<Self, Trouble> {
         let mut this = Self {
             acl: null_mut(),
             descriptor: PSECURITY_DESCRIPTOR::default(),
             protected: false,
         };
         let (mut control, mut revision) = (0u16, 0u32);
+        get(&raw mut this.acl, &raw mut this.descriptor).ok()?;
         // SAFETY: `acl` points into the descriptor, which `this` frees when it goes.
         unsafe {
-            let what = DACL_SECURITY_INFORMATION;
-            let (acl, sd) = (Some(&raw mut this.acl), &mut this.descriptor);
-            GetNamedSecurityInfoW(
-                &HSTRING::from(path),
-                SE_FILE_OBJECT,
-                what,
-                None,
-                None,
-                acl,
-                None,
-                sd,
-            )
-            .ok()?;
             GetSecurityDescriptorControl(this.descriptor, &mut control, &mut revision)?;
         }
         this.protected = control & SE_DACL_PROTECTED.0 != 0;
@@ -295,13 +326,31 @@ impl Rights {
         }
     }
 
-    /// Gives `path` these explicit entries. Those it inherits are determined anew by the system, for contents as well.
-    fn put_on(&self, path: &Path) -> Step {
-        let inherit = if self.protected {
+    fn inherit(&self) -> OBJECT_SECURITY_INFORMATION {
+        if self.protected {
             PROTECTED_DACL_SECURITY_INFORMATION
         } else {
             UNPROTECTED_DACL_SECURITY_INFORMATION
-        };
+        }
+    }
+
+    /// Same as `adopt_rights` for a file that is open with the rights to read and write its permissions (READ_CONTROL,
+    /// WRITE_DAC). Twice as fast, but only for files: a folder has to hand them on to its contents.
+    pub fn adopt_open(&self, file: &File) -> Step {
+        if self.protected {
+            return Ok(());
+        }
+        let what = DACL_SECURITY_INFORMATION | self.inherit();
+        let acl = Some(self.acl.cast_const());
+        // SAFETY: valid handle and list.
+        unsafe { SetSecurityInfo(handle(file), SE_FILE_OBJECT, what, None, None, acl, None) }
+            .ok()?;
+        Ok(())
+    }
+
+    /// Gives `path` these explicit entries. Those it inherits are determined anew by the system, for contents as well.
+    fn put_on(&self, path: &Path) -> Step {
+        let inherit = self.inherit();
         // SAFETY: valid string and list.
         unsafe {
             let (what, acl) = (
@@ -479,6 +528,18 @@ pub fn find(pattern: &Path) -> windows::core::Result<Vec<OsString>> {
         let _ = FindClose(search);
     }
     Ok(found)
+}
+
+/// Name of an item as it is stored, with its true case. `path` must not end in a pattern.
+pub fn stored_name(path: &Path) -> Option<OsString> {
+    let name = path.file_name()?.as_encoded_bytes();
+    if name.contains(&b'*') || name.contains(&b'?') {
+        return None;
+    }
+    match find(path).ok()?.as_slice() {
+        [only] => Some(only.clone()),
+        _ => None,
+    }
 }
 
 /// Named streams with contents that cannot be recreated (":name"). The mark of downloaded files does not count.
@@ -660,8 +721,8 @@ mod tests {
 
     #[test]
     fn failed_steps_change_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        let (_t, dir) = crate::ops::tests::temp();
+        let (a, b) = (dir.join("a"), dir.join("b"));
         fs::write(&a, "new").unwrap();
         fs::write(&b, "old").unwrap();
         let stop = AtomicI32::new(0);
@@ -712,9 +773,9 @@ mod tests {
         assert!(held::delete(&a, &id).is_err() && a.join("x").exists());
         stop.store(1, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(
-            copy_new(&b, &dir.path().join("c"), &stop, None, null_mut()),
+            copy_new(&b, &dir.join("c"), &stop, None, null_mut()),
             Err(Trouble::Cancelled)
         );
-        assert!(!dir.path().join("c").exists());
+        assert!(!dir.join("c").exists());
     }
 }

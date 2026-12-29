@@ -5,18 +5,20 @@
 //!   name in one step. On FAT there is a moment without it; a crash right then leaves the old version as "x.previous.exe",
 //!   which puts itself back when it is started.
 //! * What is about to happen is written down before it happens (`state::Change`).
-//! * The new version counts as good only when its window has drawn something. Until then the old process waits, and takes over
-//!   again if the new one ends or hangs.
+//! * The old process waits until the window of the new version has drawn something, and takes over again if the new one ends
+//!   or hangs.
+//! * The new version counts as good only when it has run for a while or its window was closed normally. Until then the
+//!   previous version stays, and the third start brings it back.
 //! * Closing a window gives up the shared name (`window_closed`), because the process itself may linger for seconds after that.
 use crate::config::{Config, Names, Role, Step, role_of};
 use crate::manifest::Version;
 use crate::stage::{self, Staged};
-use crate::state::{Change, Kept, State};
+use crate::state::{Change, Kept, State, now};
 use crate::win::{self, Token, Waited};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -24,7 +26,7 @@ use std::time::Duration;
 
 const TRIAL: &str = "--update-trial=";
 const MAX_ATTEMPTS: u32 = 3;
-/// Starts of a new version that did not get as far as its first picture.
+/// Starts of a new version that ended before it had proved itself.
 const MAX_STARTS: u32 = 2;
 
 /// What the window should tell the user after the start.
@@ -34,7 +36,7 @@ pub enum Notice {
         version: String,
         notes: Vec<String>,
     },
-    /// The new version did not start; this one is running again.
+    /// The new version did not work; this one is running again.
     RolledBack {
         failed: String,
     },
@@ -51,8 +53,24 @@ pub enum Start {
 /// Work for the time after the first picture.
 struct After {
     config: Config,
-    confirm: bool,
-    clean: bool,
+    todo: Todo,
+}
+
+enum Todo {
+    /// The new version is on probation.
+    Confirm,
+    /// This is not the version that was announced. Known at once.
+    WrongNumber,
+    Clean,
+}
+
+/// A file that exists as long as this process has a window. One that is left over tells of a crash.
+struct Marker(PathBuf);
+
+impl Drop for Marker {
+    fn drop(&mut self) {
+        let _ = win::remove(&self.0);
+    }
 }
 
 struct Session {
@@ -61,12 +79,19 @@ struct Session {
     /// Name of the event the old version waits for.
     trial: Option<String>,
     after: Option<After>,
+    /// Has drawn its first picture and still has to prove itself.
+    on_probation: Option<After>,
+    marker: Option<Marker>,
+    crashed: bool,
 }
 
 static SESSION: Mutex<Session> = Mutex::new(Session {
     window: None,
     trial: None,
     after: None,
+    on_probation: None,
+    marker: None,
+    crashed: false,
 });
 
 fn session() -> MutexGuard<'static, Session> {
@@ -95,6 +120,12 @@ pub fn at_start(config: &Config, args: &[OsString]) -> Start {
     if config.hands_off() {
         return Start::Continue(None);
     }
+    if config.inactive.is_none() {
+        let crashed = alone && remove_markers(config);
+        let marker = set_marker(config);
+        let mut session = session();
+        (session.crashed, session.marker) = (crashed, marker);
+    }
     let Ok(state) = State::load(config) else {
         return Start::Continue(None);
     };
@@ -117,7 +148,7 @@ pub fn at_start(config: &Config, args: &[OsString]) -> Start {
             Settled::TryAgain => {}
         }
     } else if state.install(&config.exe).is_some_and(|i| i.leftovers) {
-        after(config, |a| a.clean = true);
+        after(config, Todo::Clean);
     }
     if alone && !start.child && stage::is_staged(config) && config.check_place().is_ok() {
         // It may have been changed above.
@@ -129,7 +160,36 @@ pub fn at_start(config: &Config, args: &[OsString]) -> Start {
     Start::Continue(None)
 }
 
-/// The window has drawn its first picture: the version works.
+/// The last run with this state did not end by closing its window.
+pub(crate) fn last_run_crashed() -> bool {
+    session().crashed
+}
+
+const MARKER: &str = "open-";
+
+fn set_marker(config: &Config) -> Option<Marker> {
+    std::fs::create_dir_all(&config.dir).ok()?;
+    let path = config.dir.join(format!("{MARKER}{}", std::process::id()));
+    File::create(&path).ok()?;
+    Some(Marker(path))
+}
+
+/// Only when there is no other window. Tells whether there were any.
+fn remove_markers(config: &Config) -> bool {
+    let Ok(files) = std::fs::read_dir(&config.dir) else {
+        return false;
+    };
+    let mut found = false;
+    for file in files.flatten() {
+        if file.file_name().to_string_lossy().starts_with(MARKER) {
+            found = true;
+            let _ = win::remove(&file.path());
+        }
+    }
+    found
+}
+
+/// The window has drawn its first picture. The returned thread, if any, only tidies up.
 pub fn first_frame() -> Option<JoinHandle<()>> {
     let (trial, after) = {
         let mut session = session();
@@ -139,46 +199,76 @@ pub fn first_frame() -> Option<JoinHandle<()>> {
         win::signal(&name);
     }
     let after = after?;
-    std::thread::Builder::new()
-        .name("update-after".into())
-        .spawn(move || after.run())
-        .ok()
+    let thread = std::thread::Builder::new().name("update-after".into());
+    if !matches!(after.todo, Todo::Confirm) {
+        return thread.spawn(move || after.run()).ok();
+    }
+    let probation = after.config.probation;
+    session().on_probation = Some(after);
+    // Without the thread it is confirmed when the window is closed.
+    let _ = thread.spawn(move || {
+        std::thread::sleep(probation);
+        let after = session().on_probation.take();
+        if let Some(after) = after {
+            after.run();
+        }
+    });
+    None
 }
 
-/// The window is closed. From now on another start may replace the program, however long this process still takes.
+/// The window was closed normally. From now on another start may replace the program, however long this process still takes.
 pub fn window_closed() {
-    session().window = None;
+    let after = session().on_probation.take();
+    if let Some(after) = after {
+        after.run_once();
+    }
+    leave();
 }
 
-fn after(config: &Config, set: impl FnOnce(&mut After)) {
+/// This process has no window, or none any more.
+fn leave() {
     let mut session = session();
-    set(session.after.get_or_insert_with(|| After {
+    session.window = None;
+    session.marker = None;
+}
+
+fn after(config: &Config, todo: Todo) {
+    session().after = Some(After {
         config: config.clone(),
-        confirm: false,
-        clean: false,
-    }));
+        todo,
+    });
 }
 
 impl After {
     fn run(self) {
-        if self.confirm {
-            (self.config.reached)(Step::Confirming);
-            // A full disk or a virus scanner may be in the way for a moment. If it never works, the next start tries again.
-            for _ in 0..5 {
-                if self.confirm().is_ok() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_secs(1));
+        // A full disk or a virus scanner may be in the way for a moment. If it never works, the next start tries again.
+        for _ in 0..5 {
+            if self.run_once() {
+                break;
             }
-        } else if self.clean {
-            clean(&self.config);
+            std::thread::sleep(Duration::from_secs(1));
         }
-        let done = Kept::Staged
+    }
+
+    fn run_once(&self) -> bool {
+        let done = match self.todo {
+            Todo::Confirm | Todo::WrongNumber => {
+                (self.config.reached)(Step::Confirming);
+                self.confirm().is_ok()
+            }
+            // What is still in use is removed after the next start.
+            Todo::Clean => {
+                clean(&self.config);
+                true
+            }
+        };
+        let installed = Kept::Staged
             .read(&self.config)
             .is_none_or(|m| m.version <= self.config.version);
-        if done {
+        if done && installed {
             stage::discard(&self.config);
         }
+        done
     }
 
     fn confirm(&self) -> io::Result<()> {
@@ -198,11 +288,13 @@ impl After {
 }
 
 /// Remove what is left of an update that is over.
-fn clean(config: &Config) -> bool {
+fn clean(config: &Config) {
     let names = Names::of(&config.exe);
     let gone = [&names.previous, &names.new].map(|p| win::remove(p).is_ok());
-    gone == [true; 2]
-        && State::update(config, |s| s.install_mut(&config.exe).leftovers = false).is_ok()
+    if gone == [true; 2] {
+        // Otherwise the next start tidies up once more.
+        let _ = State::update(config, |s| s.install_mut(&config.exe).leftovers = false);
+    }
 }
 
 enum Settled {
@@ -230,7 +322,7 @@ impl Starting<'_> {
         State::update(self.config, change)
     }
 
-    /// This is the new version and has not been confirmed yet.
+    /// This is the new version, and it has not proved itself yet.
     fn as_new(&self, change: &Change) -> Start {
         let config = self.config;
         if self.alone && !self.child && (change.undo || change.starts >= MAX_STARTS) {
@@ -247,7 +339,7 @@ impl Starting<'_> {
             });
             self.reached(Step::Counted);
         }
-        after(config, |a| a.confirm = true);
+        after(config, Todo::Confirm);
         let notes = Kept::Staged
             .read(config)
             .filter(|m| m.version == config.version)
@@ -262,7 +354,7 @@ impl Starting<'_> {
         let config = self.config;
         if self.child {
             // Published under a wrong number; `confirm` takes care of it.
-            after(config, |a| a.confirm = true);
+            after(config, Todo::WrongNumber);
             return Settled::Done(None);
         }
         if !self.alone {
@@ -279,7 +371,8 @@ impl Starting<'_> {
             };
         }
         let settled = self.update(|s| {
-            if interrupted || change.undo {
+            // After going back it has been decided already whether the version is refused.
+            if interrupted {
                 s.refuse(change.to);
             }
             let install = s.install_mut(&config.exe);
@@ -287,7 +380,7 @@ impl Starting<'_> {
             install.leftovers = !gone;
         });
         if change.undo && change.from == config.version && settled.is_ok() {
-            stage::discard(config);
+            stage::discard_version(config, change.to);
             return Settled::Done(Some(rolled_back(change.to)));
         }
         Settled::Done(None)
@@ -297,6 +390,12 @@ impl Starting<'_> {
     fn switch(&self, state: &State) -> Option<Start> {
         let config = self.config;
         if !win::may_replace(&config.exe) || stage::foreign_file(config, state).is_some() {
+            return None;
+        }
+        // Every attempt costs time at the start, so not again and again. A time in the future comes from a wrong clock.
+        let paused = state.install(&config.exe).map_or(0, |i| i.paused);
+        let since = now().checked_sub(paused);
+        if paused > 0 && since.is_some_and(|s| s < config.pause.as_secs()) {
             return None;
         }
         // Reads the whole program, hence last.
@@ -315,6 +414,7 @@ impl Starting<'_> {
         self.update(|s| {
             let install = s.install_mut(&config.exe);
             install.leftovers = false;
+            install.paused = 0;
             install.change = Some(Change {
                 from: config.version,
                 to,
@@ -329,8 +429,14 @@ impl Starting<'_> {
             exchange(config, &new, &self.names.exe, &self.names.previous).map(|()| new)
         });
         let Ok(new) = replaced else {
-            // `exchange` leaves this version in its place. What cannot be removed now is removed at the next start.
-            let _ = win::remove(&self.names.new);
+            // A full disk or a locked file: `exchange` leaves this version in its place, and nothing is wrong with the new one.
+            let gone = [&self.names.previous, &self.names.new].map(|p| win::remove(p).is_ok());
+            let _ = self.update(|s| {
+                let install = s.install_mut(&config.exe);
+                install.change = None;
+                install.leftovers = gone != [true; 2];
+                install.paused = now();
+            });
             return None;
         };
         self.reached(Step::Replaced);
@@ -362,25 +468,31 @@ impl Starting<'_> {
         let trial = win::nonce()
             .ok()
             .and_then(|id| Some((Token::alone(&event_name(config, &id))?, id)));
-        if let Some((event, id)) = trial
-            && let Ok(mut child) = win::patiently(|| self.start_program(Some(&id)))
-        {
+        // Not the fault of the new version: the system is short of something, or the program is still locked.
+        let mut its_fault = false;
+        if let Some((event, id)) = trial {
+            let started = win::patiently(|| self.start_program(Some(&id)));
             drop(new);
-            self.reached(Step::Started);
-            if win::wait_for(&event, &child, config.trial) == Waited::Signalled {
-                window_closed();
-                return Start::Exit;
+            match started {
+                Err(e) => its_fault = !win::is_busy(&e),
+                Ok(mut child) => {
+                    self.reached(Step::Started);
+                    let waited = win::wait_for(&event, &child, config.trial);
+                    if waited == Waited::Signalled {
+                        leave();
+                        return Start::Exit;
+                    }
+                    end(&mut child);
+                    // In the very last moment.
+                    if win::is_signalled(&event) && self.start_program(None).is_ok() {
+                        leave();
+                        return Start::Exit;
+                    }
+                    its_fault = waited == Waited::Ended;
+                }
             }
-            end(&mut child);
-            // In the very last moment.
-            if win::is_signalled(&event) && self.start_program(None).is_ok() {
-                window_closed();
-                return Start::Exit;
-            }
-        } else {
-            drop(new);
         }
-        self.go_back_from_old(to);
+        self.go_back_from_old(to, its_fault);
         Start::Continue(Some(rolled_back(to)))
     }
 
@@ -393,10 +505,15 @@ impl Starting<'_> {
         Ok(child)
     }
 
-    fn note_undo(&self, to: Version) {
+    /// `its_fault`: never try this version again. Otherwise it gets a second chance, because the PC may just have been busy.
+    fn note_undo(&self, to: Version, its_fault: bool) {
         // Without the note the files are still put back, only the version might be tried once more.
         let _ = self.update(|s| {
-            s.refuse(to);
+            if its_fault || s.slow == Some(to) {
+                s.refuse(to);
+            } else {
+                s.slow = Some(to);
+            }
             if let Some(change) = &mut s.install_mut(&self.names.exe).change {
                 change.undo = true;
             }
@@ -405,9 +522,11 @@ impl Starting<'_> {
     }
 
     /// The new version has failed and its process is gone. This process, the old version, goes on as the window.
-    fn go_back_from_old(&self, to: Version) {
-        self.note_undo(to);
-        stage::discard(self.config);
+    fn go_back_from_old(&self, to: Version, its_fault: bool) {
+        self.note_undo(to, its_fault);
+        if its_fault {
+            stage::discard(self.config);
+        }
         if self.put_back(true).is_err() {
             // The note stays, so that whichever version starts next tries again.
             return;
@@ -424,10 +543,10 @@ impl Starting<'_> {
     /// This is the new version, and it has failed before. The old one shows the message and tidies up.
     fn go_back_from_new(&self, change: &Change) -> Option<Start> {
         self.names.previous.exists().then_some(())?;
-        self.note_undo(change.to);
+        self.note_undo(change.to, true);
         self.put_back(false).ok()?;
         self.reached(Step::Restored);
-        window_closed();
+        leave();
         self.start_program(None).ok()?;
         Some(Start::Exit)
     }
@@ -470,7 +589,7 @@ fn exchange(config: &Config, source: &File, exe: &Path, aside: &Path) -> io::Res
     moved
 }
 
-/// End a process that has not shown a window and therefore cannot have begun anything.
+/// End the new version. Its first picture has not come, or has come this very moment, so nobody can have begun to work with it.
 fn end(child: &mut Child) {
     let _ = child.kill();
     for _ in 0..100 {
@@ -500,13 +619,13 @@ fn started_by_hand(config: &Config, state: &State, alone: bool, args: &[OsString
     let done = if missing {
         win::rename_path(&config.exe, &start.names.exe, false)
     } else if previous {
-        start.note_undo(change.to);
+        start.note_undo(change.to, true);
         start.put_back(true)
     } else {
         return Start::Continue(None);
     };
     if done.is_ok() {
-        window_closed();
+        leave();
         if start.start_program(None).is_ok() {
             return Start::Exit;
         }

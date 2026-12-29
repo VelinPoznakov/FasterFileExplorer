@@ -3,6 +3,7 @@
 mod body;
 mod details;
 mod dnd;
+mod entry;
 mod exec;
 mod grid;
 mod input;
@@ -37,13 +38,16 @@ mod fake {
 #[cfg(test)]
 mod races;
 
+pub use entry::{menu_entry, set_menu_entry};
 pub use ops::{Engine, OpInner};
 pub(crate) use paint::thumbnail;
+pub use sync::First;
 
 use crate::state::{App, ImageCache, Pane};
 use crate::{Action, chrome};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use eframe::egui::{self, Rect, vec2};
+use fx_core::i18n::tr;
 use fx_core::settings::{FolderView, Settings};
 use fx_core::view::{Column, ViewModel, ViewSpec};
 use fx_core::{Entry, Location};
@@ -191,6 +195,9 @@ pub struct PanesState {
     undoing: undoing::Undoing,
     temps: temps::Temps,
     sizes: sizes::Sizes,
+    menu_entry: entry::State,
+    /// The first listing, until its pane is made.
+    pub(crate) first: Option<First>,
     /// Share of the left pane in dual-pane mode.
     split: f32,
     /// Columns that only exist in search results and the Recycle Bin.
@@ -204,13 +211,12 @@ fn tidy_temporary_files(ctx: &egui::Context, tx: Sender<Then>) {
     pool::run(move || {
         for dir in temps::clean_up(&temps::base()).into_iter().take(3) {
             let text =
-                "Files you saved while looking at something from a .zip are still in a temporary \
-                        folder. Move them to a safe place."
+                tr("Files you saved while looking at something from a .zip are still in a temporary folder. Move them to a safe place.")
                     .to_owned();
             let action = Box::new(Action::ShowKept(dir));
             let offer = Action::Offer {
                 text,
-                button: "Open folder".into(),
+                button: tr("Open folder").into(),
                 action,
             };
             let _ = tx.send(Box::new(move |_, app| app.push(offer)));
@@ -237,6 +243,7 @@ impl PanesState {
         let (tx, rx) = unbounded();
         if hwnd != 0 {
             tidy_temporary_files(ctx, tx.clone());
+            entry::repair_later();
         }
         Self {
             tx,
@@ -248,6 +255,8 @@ impl PanesState {
             undoing: Default::default(),
             temps: Default::default(),
             sizes: sizes::Sizes::default(),
+            menu_entry: Default::default(),
+            first: None,
             split: 0.5,
             folder_width: 260.0,
             deleted_width: 150.0,
@@ -330,8 +339,9 @@ pub fn initial_view(settings: &Settings, loc: &Location) -> FolderView {
     }
 }
 
-pub fn start_load(ctx: &egui::Context, settings: &Settings, pane: &mut Pane) {
-    sync::start_load(ctx, settings, pane);
+/// For a new pane. The first one takes over the listing that was begun before there was a window.
+pub fn start_load(ctx: &egui::Context, settings: &Settings, st: &mut PanesState, pane: &mut Pane) {
+    sync::start_or_adopt(ctx, settings, pane, st.first.take());
 }
 
 /// Settings that influence every list changed (hidden files, extensions, folders first...): rebuild all views.
@@ -549,7 +559,8 @@ fn pane_title(ui: &egui::Ui, app: &App, index: usize, rect: Rect, loc: &Location
         align: egui::Align::Min,
         mark: None,
     };
-    let g = paint::galley(&p, text);
+    // The end of a long path tells the panes apart.
+    let (g, _) = paint::name(&p, text);
     paint::text_in(&p, rect.shrink2(vec2(8.0, 0.0)), g, theme.text);
 }
 

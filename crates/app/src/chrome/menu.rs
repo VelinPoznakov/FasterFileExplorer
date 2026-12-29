@@ -2,7 +2,7 @@
 use super::icons::Icon;
 use super::theme::Theme;
 use super::toolbar::{self, Can};
-use super::widgets::{IconButton, MenuItem, menu_separator};
+use super::widgets::{IconButton, MenuItem, menu_body, menu_separator};
 use crate::Action;
 use crate::state::App;
 use crossbeam_channel::{Receiver, TryRecvError};
@@ -61,13 +61,14 @@ pub fn show(ui: &Ui, app: &mut App) {
         .style(egui::containers::menu::menu_style)
         .open_bool(&mut open)
         .show(|ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
             let c = toolbar::can(app);
-            if menu.background || c.items == 0 {
-                background(ui, app, &t, c, menu.pos)
-            } else {
-                items(ui, app, &t, c, menu.pos)
-            }
+            menu_body(ui, |ui| {
+                if menu.background || c.items == 0 {
+                    background(ui, app, &t, c, menu.pos)
+                } else {
+                    items(ui, app, &t, c, menu.pos)
+                }
+            });
         });
     // An action may have opened another menu meanwhile.
     if open && app.chrome.menus.open.is_none() {

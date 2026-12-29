@@ -8,9 +8,7 @@
 //!   and then nothing is guessed.
 use crate::Action;
 use crate::state::App;
-use eframe::egui::{
-    self, Event, InputState, Key, Modifiers, PointerButton, Pos2, Ui, ViewportCommand,
-};
+use eframe::egui::{self, Event, InputState, Key, Modifiers, PointerButton, Ui, ViewportCommand};
 use fx_core::view::ViewMode;
 
 #[derive(Default)]
@@ -181,7 +179,7 @@ const VIEWS: [ViewMode; 8] = [
 
 /// Work everywhere, even while typing in a text field.
 fn always(app: &App) -> Vec<(Modifiers, Key, Action)> {
-    vec![
+    let mut keys = vec![
         (ctrl_shift(), Key::T, Action::ReopenClosedTab),
         (ctrl_shift(), Key::P, Action::ShowPalette),
         (ctrl_shift(), Key::Tab, Action::PrevTab),
@@ -204,16 +202,17 @@ fn always(app: &App) -> Vec<(Modifiers, Key, Action)> {
         (CTRL, Key::Comma, Action::ShowSettings),
         (NONE, Key::F1, Action::ShowShortcuts),
         (NONE, Key::F6, Action::SwitchPane),
-        (
-            ALT,
-            Key::P,
-            Action::SetSidePane(super::toolbar::next_side_pane(app.settings.side_pane)),
-        ),
         (NONE, Key::BrowserBack, Action::Back),
         (NONE, Key::BrowserForward, Action::Forward),
         (NONE, Key::BrowserRefresh, Action::Refresh),
         (NONE, Key::BrowserSearch, Action::FocusSearch),
-    ]
+    ];
+    // Start pages have no side pane: nothing would be seen of the change.
+    if !super::is_start_page(app) {
+        let side = super::toolbar::next_side_pane(app.settings.side_pane);
+        keys.push((ALT, Key::P, Action::SetSidePane(side)));
+    }
+    keys
 }
 
 /// Mean something else in a text field.
@@ -292,18 +291,6 @@ pub fn handle(ui: &Ui, app: &mut App) {
             );
             if press(i, ctrl_shift(), Key::C) {
                 hits.push(Action::CopyPath);
-            }
-            if press(i, Modifiers::SHIFT, Key::F10) {
-                let pos = i
-                    .pointer
-                    .latest_pos()
-                    .filter(|p| i.content_rect().contains(*p))
-                    .unwrap_or(Pos2::new(240.0, 200.0));
-                hits.push(Action::NativeMenu {
-                    pos,
-                    background: false,
-                    extended: false,
-                });
             }
         }
         if i.pointer.button_pressed(PointerButton::Extra1) {

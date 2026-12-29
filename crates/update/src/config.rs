@@ -8,7 +8,10 @@ use std::time::Duration;
 
 /// Public keys whose signatures are accepted: the one in use and a spare one, as printed by `sign-update keygen`.
 /// Without any key updates are switched off.
-pub const KEYS: &[(&str, &str)] = &[];
+pub const KEYS: &[(&str, &str)] = &[
+    ("2026a", "8Cut6MPUS4x6BqgRg+sgyJKrRP9h/MKMvRXolniYMg8="),
+    ("2026b", "fafD7sEgw41ttouY6ZhTo1A8YqvEGQ7T0xcfRdDfAlg="),
+];
 
 #[cfg(not(feature = "rehearsal"))]
 mod source {
@@ -86,8 +89,15 @@ pub struct Config {
     pub inactive: Option<Inactive>,
     /// How long a new version may take to show its window.
     pub trial: Duration,
-    /// Between the start and the first look for a new version.
+    /// How long a new version has to run before it counts as good. Closing its window normally is enough, too.
+    pub probation: Duration,
+    /// After this long the program is replaced again when that was not possible because of a full disk or a locked file.
+    pub pause: Duration,
+    /// Between the start and the first look for a new version: usually, when the last one was days ago, and when the last run
+    /// did not end properly, because then a repaired version may be the only help.
     pub first_check: Duration,
+    pub first_check_overdue: Duration,
+    pub first_check_after_crash: Duration,
     /// Use a second name of the program instead of moving it away. Off only in tests, to behave as on FAT.
     pub links: bool,
     pub reached: fn(Step),
@@ -95,7 +105,7 @@ pub struct Config {
 
 impl Config {
     pub fn of_this_program() -> Self {
-        let exe = std::env::current_exe().unwrap_or_default();
+        let exe = Self::running_program();
         let folder = |name| {
             std::env::var_os(name)
                 .map(PathBuf::from)
@@ -131,11 +141,22 @@ impl Config {
             settings,
             scope: source::SCOPE.to_owned(),
             inactive,
-            trial: Duration::from_secs(30),
+            trial: Duration::from_secs(60),
+            probation: Duration::from_secs(25),
+            pause: Duration::from_secs(3600),
             first_check: Duration::from_secs(30),
+            first_check_overdue: Duration::from_secs(3),
+            first_check_after_crash: Duration::from_secs(2),
             links: true,
             reached: |_| (),
         }
+    }
+
+    /// Path under which the state is kept.
+    pub fn running_program() -> PathBuf {
+        std::env::current_exe()
+            .map(|exe| win::long_path(&exe))
+            .unwrap_or_default()
     }
 
     #[cfg(not(feature = "rehearsal"))]

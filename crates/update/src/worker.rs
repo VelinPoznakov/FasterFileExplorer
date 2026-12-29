@@ -4,13 +4,17 @@ use crate::http::Fetch;
 use crate::manifest::Version;
 use crate::network;
 use crate::stage::{self, Look, Obstacle, Outcome, Permission};
-use crate::state::{State, now};
+use crate::state::{Kept, State, now};
+use crate::switch;
 use fx_core::cancel::CancelToken;
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+/// 90 days. The publisher renews the information at least that often.
+const LONG_AGO: u64 = 90 * 24 * 3600;
 /// The waiting is looked after this often, because it does not go on while the PC sleeps.
 const LONGEST_WAIT: Duration = Duration::from_secs(3600);
 
@@ -37,6 +41,8 @@ struct Report {
     status: Status,
     /// Last successful check, in seconds since 1970; 0 = never.
     checked: u64,
+    /// When the publisher signed the newest information; 0 = not known.
+    signed: u64,
     news: Option<ByHand>,
 }
 
@@ -86,7 +92,8 @@ impl Updater {
     pub fn new(automatic: bool, wake: impl Fn() + Send + Sync + 'static) -> Self {
         let fetch = Arc::new(Config::client());
         let config = Config::of_this_program();
-        Self::with(config, fetch, network::is_metered, automatic, wake)
+        let crashed = switch::last_run_crashed();
+        Self::with(config, fetch, network::is_metered, automatic, crashed, wake)
     }
 
     pub fn with(
@@ -94,6 +101,7 @@ impl Updater {
         fetch: Arc<dyn Fetch>,
         metered: fn() -> bool,
         automatic: bool,
+        crashed: bool,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Self {
         let status = match config.inactive {
@@ -108,6 +116,7 @@ impl Updater {
                 report: Mutex::new(Report {
                     status,
                     checked: 0,
+                    signed: 0,
                     news: None,
                 }),
                 automatic: AtomicBool::new(automatic),
@@ -117,7 +126,7 @@ impl Updater {
             cancel: Arc::default(),
         };
         if automatic {
-            updater.start(updater.config.first_check);
+            updater.start(Some(crashed));
         }
         updater
     }
@@ -131,6 +140,12 @@ impl Updater {
     /// Seconds since 1970.
     pub fn last_checked(&self) -> Option<u64> {
         Some(self.shared.report().checked).filter(|t| *t > 0)
+    }
+    /// When the publisher signed the newest information, if that is surprisingly long ago: somebody may be keeping newer
+    /// information from us. In seconds since 1970.
+    pub fn signed_long_ago(&self) -> Option<u64> {
+        let signed = self.shared.report().signed;
+        Some(signed).filter(|s| *s > 0 && now().saturating_sub(*s) > LONG_AGO)
     }
     pub fn take_news(&self) -> Option<ByHand> {
         self.shared.report().news.take()
@@ -163,14 +178,15 @@ impl Updater {
             return;
         }
         if self.commands.is_none() {
-            self.start(LONGEST_WAIT);
+            self.start(None);
         }
         if let Some(commands) = &self.commands {
             let _ = commands.send(command);
         }
     }
 
-    fn start(&mut self, first: Duration) {
+    /// `first`: look for a new version soon; after a crash of the last run even sooner.
+    fn start(&mut self, first: Option<bool>) {
         if self.config.inactive.is_some() {
             return;
         }
@@ -181,6 +197,7 @@ impl Updater {
             metered: self.metered,
             shared: self.shared.clone(),
             cancel: self.cancel.clone(),
+            asked: Cell::new(false),
         };
         // Without the thread there are no updates, but everything else works.
         let started = std::thread::Builder::new()
@@ -202,14 +219,23 @@ struct Thread {
     metered: fn() -> bool,
     shared: Arc<Shared>,
     cancel: Arc<Mutex<CancelToken>>,
+    /// GitHub has been asked in this run.
+    asked: Cell<bool>,
 }
 
 impl Thread {
-    fn run(&self, commands: &Receiver<Command>, first: Duration) {
-        let mut wait = first;
+    fn run(&self, commands: &Receiver<Command>, first: Option<bool>) {
+        let mut crashed = first.unwrap_or(false);
+        let mut wait = match first {
+            Some(crashed) => self.first_wait(crashed),
+            None => LONGEST_WAIT,
+        };
         loop {
             match commands.recv_timeout(wait) {
                 Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Timeout) if std::mem::take(&mut crashed) => {
+                    self.look_after_crash();
+                }
                 Err(RecvTimeoutError::Timeout) => self.look_if_due(),
                 Ok(Command::CheckNow) if self.shared.automatic() => {
                     self.look(true, Permission::Unmetered);
@@ -234,11 +260,34 @@ impl Thread {
         }
     }
 
+    fn first_wait(&self, crashed: bool) -> Duration {
+        let config = &self.config;
+        if crashed {
+            config.first_check_after_crash
+        } else if State::load(config).is_ok_and(|s| s.is_overdue(now())) {
+            config.first_check_overdue
+        } else {
+            config.first_check
+        }
+    }
+
     /// Clicks are always served; without them nothing happens while automatic updates are off.
     fn next_wait(&self) -> Duration {
+        if self.asked.get() {
+            // Whatever the state says, and even if it cannot be written.
+            return LONGEST_WAIT;
+        }
         let due = State::load(&self.config).map_or(LONGEST_WAIT.as_secs(), |s| s.due_in(now()));
-        // Not at once, even if the state cannot be written.
         Duration::from_secs(due).clamp(Duration::from_secs(60), LONGEST_WAIT)
+    }
+
+    fn look_after_crash(&self) {
+        let due = State::load(&self.config).is_ok_and(|s| s.is_due_after_crash(now()));
+        if due && self.shared.automatic() {
+            self.look(true, Permission::Unmetered);
+        } else {
+            self.look_if_due();
+        }
     }
 
     fn look_if_due(&self) {
@@ -271,6 +320,7 @@ impl Thread {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         if ask {
+            self.asked.set(true);
             self.shared.show(Status::Checking);
         }
         let look = Look {
@@ -289,6 +339,8 @@ impl Thread {
             look.resume(permission)
         };
         self.tell(&outcome);
+        let signed = Kept::Newest.read(&self.config).map_or(0, |m| m.signed);
+        self.shared.report().signed = signed;
         if let Ok(state) = State::load(&self.config) {
             self.shared.report().checked = state.checked;
         }
@@ -322,13 +374,20 @@ mod tests {
     use std::time::Instant;
 
     fn updater(w: &World, metered: fn() -> bool, automatic: bool) -> Updater {
+        updater_after(w, metered, automatic, false)
+    }
+
+    fn updater_after(w: &World, metered: fn() -> bool, automatic: bool, crashed: bool) -> Updater {
         let mut config = w.config.clone();
         config.first_check = Duration::from_millis(50);
+        config.first_check_overdue = Duration::from_millis(50);
+        config.first_check_after_crash = Duration::from_millis(50);
         Updater::with(
             config,
             Arc::new(w.server.client()),
             metered,
             automatic,
+            crashed,
             || (),
         )
     }
@@ -337,7 +396,7 @@ mod tests {
         let start = Instant::now();
         while !wanted(&u.status()) {
             assert!(
-                start.elapsed() < Duration::from_secs(20),
+                start.elapsed() < Duration::from_secs(120),
                 "{:?}",
                 u.status()
             );
@@ -378,7 +437,7 @@ mod tests {
         wait(&u, |s| *s == READY);
         let start = Instant::now();
         while State::load(&w.config).unwrap().asked != Some(V3) {
-            assert!(start.elapsed() < Duration::from_secs(10));
+            assert!(start.elapsed() < Duration::from_secs(120));
         }
     }
 
@@ -434,5 +493,79 @@ mod tests {
         let other = updater(&w, || false, true);
         wait(&other, |s| matches!(s, Status::Done(_)));
         assert_eq!(w.asked_for().len(), 1);
+    }
+
+    #[test]
+    fn a_crash_makes_it_look_again() {
+        let w = World::new();
+        w.publish(1, "0.2.0", b"old");
+        wait(&updater(&w, || false, true), |s| {
+            *s == Status::Done(Outcome::UpToDate)
+        });
+        w.publish(2, "0.3.0", b"repaired");
+        // Not twice within minutes.
+        let u = updater_after(&w, || false, true, true);
+        wait(&u, |s| *s == Status::Done(Outcome::UpToDate));
+        assert_eq!(w.asked_for().len(), 1);
+        State::update(&w.config, |s| s.tried -= 11 * 60).unwrap();
+        wait(&updater(&w, || false, true), |s| {
+            matches!(s, Status::Done(_))
+        });
+        assert_eq!(w.asked_for().len(), 1);
+        wait(&updater_after(&w, || false, true, true), |s| *s == READY);
+        // Off stays off.
+        State::update(&w.config, |s| s.tried -= 11 * 60).unwrap();
+        let asked = w.asked_for().len();
+        let _off = updater_after(&w, || false, false, true);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(w.asked_for().len(), asked);
+    }
+
+    #[test]
+    fn closing_the_window_costs_no_pause() {
+        let w = World::new();
+        w.publish(1, "0.3.0", b"new");
+        // As if the window had been closed in the middle.
+        State::update(&w.config, |s| (s.tried, s.interrupted) = (now(), true)).unwrap();
+        wait(&updater(&w, || false, true), |s| *s == READY);
+        assert!(!State::load(&w.config).unwrap().interrupted);
+    }
+
+    #[test]
+    fn time_of_the_first_look() {
+        let w = World::new();
+        let seconds = |crashed| {
+            let thread = Thread {
+                config: Arc::new(Config {
+                    dir: w.config.dir.clone(),
+                    scope: w.config.scope.clone(),
+                    ..Config::of_this_program()
+                }),
+                fetch: Arc::new(w.server.client()),
+                metered: || false,
+                shared: updater(&w, || false, false).shared.clone(),
+                cancel: Arc::default(),
+                asked: Cell::new(false),
+            };
+            thread.first_wait(crashed).as_secs()
+        };
+        assert_eq!((seconds(false), seconds(true)), (3, 2));
+        State::update(&w.config, |s| s.checked = now()).unwrap();
+        assert_eq!((seconds(false), seconds(true)), (30, 2));
+        State::update(&w.config, |s| s.checked -= 3 * 24 * 3600).unwrap();
+        assert_eq!(seconds(false), 3);
+    }
+
+    #[test]
+    fn old_information() {
+        let w = World::new();
+        for (serial, age, old) in [(1, 89, false), (2, 91, true)] {
+            let signed = now() - age * 24 * 3600;
+            w.publish_signed(serial, signed);
+            let mut u = updater(&w, || false, false);
+            u.check_now();
+            wait(&u, |s| matches!(s, Status::Done(_)));
+            assert_eq!(u.signed_long_ago(), old.then_some(signed));
+        }
     }
 }

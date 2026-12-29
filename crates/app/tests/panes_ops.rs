@@ -89,6 +89,58 @@ fn rename_is_checked_and_can_be_cancelled() {
 }
 
 #[test]
+fn losing_the_known_extension_takes_a_second_yes() {
+    let dir = folder(&["a.jpg", "b.txt", "v1.2"]);
+    let mut t = T::open(dir.path());
+    let rename = |t: &mut T, from: &str, to: &str| {
+        t.click(from, NONE);
+        t.act(Action::Rename);
+        t.steps(2);
+        t.key(Key::A, CTRL);
+        t.type_text(to);
+    };
+    let asks = |t: &T| t.h.query_by_label_contains("Press Enter again").is_some();
+    rename(&mut t, "a.jpg", "a.png");
+    assert!(!asks(&t), "not while typing");
+    t.key(Key::Enter, NONE);
+    t.steps(5);
+    assert!(asks(&t) && dir.path().join("a.jpg").exists());
+    // Another name is another question.
+    t.key(Key::Backspace, NONE);
+    t.steps(2);
+    assert!(!asks(&t));
+    t.key(Key::Enter, NONE);
+    t.steps(5);
+    assert!(asks(&t) && dir.path().join("a.jpg").exists());
+    t.key(Key::Escape, NONE);
+    t.steps(5);
+    assert!(!asks(&t));
+    assert_eq!(t.names(), ["a.jpg", "b.txt", "v1.2"]);
+    // Clicking elsewhere, twice.
+    rename(&mut t, "a.jpg", "a");
+    t.click("b.txt", NONE);
+    t.steps(5);
+    assert!(asks(&t) && dir.path().join("a.jpg").exists());
+    t.click("b.txt", NONE);
+    t.idle();
+    t.wait("renamed", |a| names(a.pane()) == ["a", "b.txt", "v1.2"]);
+    // Tab goes on only after the second time.
+    rename(&mut t, "b.txt", "b.md");
+    t.key(Key::Tab, NONE);
+    t.steps(5);
+    assert!(asks(&t));
+    t.key(Key::Tab, NONE);
+    t.idle();
+    t.wait("renamed", |a| names(a.pane()) == ["a", "b.md", "v1.2"]);
+    t.key(Key::Escape, NONE);
+    // Nothing to ask about here.
+    rename(&mut t, "v1.2", "v1.3");
+    t.key(Key::Enter, NONE);
+    t.idle();
+    t.wait("renamed", |a| names(a.pane()) == ["a", "b.md", "v1.3"]);
+}
+
+#[test]
 fn slow_second_click_renames_but_double_click_does_not() {
     let dir = folder(&["name.zzz", "sub/"]);
     let mut t = T::open(dir.path());

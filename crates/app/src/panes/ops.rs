@@ -7,6 +7,7 @@ use crate::state::{App, RunningOp};
 use crossbeam_channel::TryRecvError;
 use eframe::egui;
 use fx_core::Location;
+use fx_core::i18n::{tr, trf};
 use fx_core::ops::{OpError, OpHandle, OpOutcome, OpRecord, OpRequest, Wake};
 use fx_core::undo::UndoEntry;
 use std::collections::HashSet;
@@ -182,7 +183,7 @@ pub fn pump(ctx: &egui::Context, app: &mut App) {
             Err(TryRecvError::Disconnected) => OpOutcome {
                 errors: vec![OpError {
                     path: PathBuf::new(),
-                    message: "The operation was interrupted unexpectedly.".into(),
+                    message: tr("The operation was interrupted unexpectedly.").into(),
                 }],
                 not_undoable: true,
                 ..Default::default()
@@ -298,9 +299,9 @@ fn finish(app: &mut App, op: RunningOp, outcome: OpOutcome) {
 fn try_again(app: &mut App, mut entry: UndoEntry, redo: bool, outcome: &OpOutcome) {
     let useless = outcome.records.is_empty() && !outcome.aborted;
     if useless && entry.failed {
-        let text = format!(
-            "“{}” has been given up and removed from the list.",
-            entry.label
+        let text = trf(
+            "“{action}” has been given up and removed from the list.",
+            &[("action", &entry.label)],
         );
         app.push(toast(text));
         return;

@@ -580,11 +580,14 @@ fn command_key(v: &mut View, f: &Frame, key: Key, mods: Modifiers, time: f64) {
         Key::Enter if mods.command => v.actions.push(Action::OpenSelectionNewTab),
         Key::Enter => v.actions.push(Action::OpenSelection),
         Key::Backspace if plain => v.actions.push(Action::Back),
+        Key::Escape if plain && !v.pane.filter.is_empty() => {
+            v.actions.push(Action::SetFilter(String::new()))
+        }
         Key::F2 if plain => v.actions.push(Action::Rename),
         Key::Delete if mods.shift => v.actions.push(Action::DeletePermanently),
         Key::Delete if plain || mods.command => v.actions.push(Action::Delete),
-        Key::Menu => keyboard_menu(v, f),
-        Key::F10 if mods.shift => keyboard_menu(v, f),
+        Key::Menu => keyboard_menu(v, f, false),
+        Key::F10 if mods.shift => keyboard_menu(v, f, true),
         Key::Space if !typing(&v.pane.inner.typed, time) => {
             let Some(idx) = v.pane.selection.focus else {
                 return;
@@ -601,7 +604,8 @@ fn command_key(v: &mut View, f: &Frame, key: Key, mods: Modifiers, time: f64) {
     }
 }
 
-fn keyboard_menu(v: &mut View, f: &Frame) {
+/// At the selected item. `native`: the menu of Windows itself.
+fn keyboard_menu(v: &mut View, f: &Frame, native: bool) {
     let background = v.pane.selection.is_empty();
     let focus = v
         .pane
@@ -616,7 +620,15 @@ fn keyboard_menu(v: &mut View, f: &Frame) {
         Some(r) => r.min + vec2(24.0_f32.min(r.width()), r.height() * 0.7),
         None => f.view.min + vec2(24.0, 24.0),
     };
-    v.actions.push(Action::ContextMenu { pos, background });
+    v.actions.push(if native {
+        Action::NativeMenu {
+            pos,
+            background,
+            extended: false,
+        }
+    } else {
+        Action::ContextMenu { pos, background }
+    });
 }
 
 fn typing(t: &TypeAhead, time: f64) -> bool {

@@ -10,19 +10,21 @@ permissions:
   contents: read
 
 jobs:
-  windows:
+  # Runs code of the project and its libraries, and therefore may only read.
+  build:
     runs-on: windows-latest
-    timeout-minutes: 60
-    permissions:
-      contents: write
+    timeout-minutes: 90
+    env:
+      # Raised by hand, so that the same tag is always built by the same compiler.
+      RUST: "1.101.0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - name: Install stable Rust
+      - name: Install Rust
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
+          rustup toolchain install $env:RUST --profile minimal
+          rustup default $env:RUST
       - name: Compare the tag with the version
         shell: pwsh
         env:
@@ -35,21 +37,48 @@ jobs:
             exit 1
           }
           if (Select-String -Path crates/update/src/config.rs -Pattern '^pub const KEYS: .* = &\[\];') {
-            Write-Output '::warning::No update key is embedded. This version will never update itself.'
+            Write-Output '::error::No update key is embedded. This version could never update itself.'
+            exit 1
           }
       - name: Test
         run: .github/test.ps1
       - name: Build
         run: cargo build --release --locked -p new_file_explorer
-      - name: Publish
+      - name: Collect the files of the release
         shell: pwsh
+        run: |
+          New-Item -ItemType Directory release | Out-Null
+          Copy-Item target/release/FasterFileExplorer.exe release
+          $hash = (Get-FileHash release/FasterFileExplorer.exe -Algorithm SHA256).Hash.ToLower()
+          Write-Output "SHA-256 of the program: $hash"
+          "$hash  FasterFileExplorer.exe" | Out-File -Encoding ascii release/FasterFileExplorer.exe.sha256
+          $notes = (Get-Content -Raw .github/release-notes.md) + "`nSHA-256: ``$hash```n"
+          Set-Content -Path release/notes.md -Value $notes
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release
+          path: release
+          if-no-files-found: error
+          retention-days: 7
+
+  # May write, and therefore runs nothing of the project.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release
+          path: release
+      - name: Publish
+        working-directory: release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
-          Copy-Item target/release/FasterFileExplorer.exe .
-          $hash = (Get-FileHash FasterFileExplorer.exe -Algorithm SHA256).Hash.ToLower()
-          "$hash  FasterFileExplorer.exe" | Out-File -Encoding ascii FasterFileExplorer.exe.sha256
-          $notes = (Get-Content -Raw .github/release-notes.md) + "`nSHA-256: ``$hash```n"
-          Set-Content -Path notes.md -Value $notes
-          gh release create $env:TAG FasterFileExplorer.exe FasterFileExplorer.exe.sha256 --title "Faster File Explorer $env:TAG" --notes-file notes.md --verify-tag
+          sha256sum --check <(tr -d '\r' < FasterFileExplorer.exe.sha256)
+          gh release create "$TAG" FasterFileExplorer.exe FasterFileExplorer.exe.sha256 --title "Faster File Explorer $TAG" --notes-file notes.md --verify-tag

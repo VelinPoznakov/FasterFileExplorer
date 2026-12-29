@@ -6,12 +6,62 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 /// Temp folder with a long, link-free path, as the shell reports paths.
+///
+/// `FX_TEST_DIR` = another folder for all of them, for example on a USB stick. What the drive there does not know (links,
+/// rights, ...) is not tested then; see `missing`.
 pub(super) fn temp() -> (TempDir, PathBuf) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = match std::env::var_os("FX_TEST_DIR") {
+        Some(folder) => tempfile::tempdir_in(folder),
+        None => tempfile::tempdir(),
+    };
+    let dir = dir.unwrap();
     let real = dir.path().canonicalize().unwrap();
     let path = PathBuf::from(real.to_str().unwrap().trim_start_matches(r"\\?\"));
     (dir, path)
 }
+
+/// Things only some drives can do, as the system describes them.
+pub(super) const RIGHTS: u32 = 0x8;
+pub(super) const SPARSE: u32 = 0x40;
+pub(super) const LINKS: u32 = 0x80;
+pub(super) const STREAMS: u32 = 0x4_0000;
+pub(super) const HARD_LINKS: u32 = 0x40_0000;
+
+/// Says so if the drive with the test folders cannot do something that is needed.
+pub(super) fn missing(needed: u32) -> bool {
+    static ABLE: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
+        use windows::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
+        let (_t, d) = temp();
+        let (mut root, mut flags) = ([0u16; 512], 0u32);
+        // SAFETY: valid strings; buffers are passed with their lengths.
+        unsafe {
+            GetVolumePathNameW(&HSTRING::from(d.as_path()), &mut root).unwrap();
+            let root = HSTRING::from(crate::util::from_buf(&root).as_os_str());
+            GetVolumeInformationW(&root, None, None, None, Some(&mut flags), None).unwrap();
+        }
+        flags
+    });
+    let names = [
+        (RIGHTS, "rights"),
+        (SPARSE, "sparse files"),
+        (LINKS, "links"),
+        (STREAMS, "streams"),
+        (HARD_LINKS, "hard links"),
+    ];
+    let lacking = needed & !*ABLE;
+    for (_, name) in names.iter().filter(|(flag, _)| lacking & flag != 0) {
+        println!("not tested: this drive has no {name}");
+    }
+    lacking != 0
+}
+
+/// Another drive was asked for, which may be a slow one.
+pub(super) fn elsewhere() -> bool {
+    std::env::var_os("FX_TEST_DIR").is_some()
+}
+
+/// Only against real hangs: USB sticks write a few small files per second.
+pub(super) const PATIENCE: Duration = Duration::from_secs(900);
 
 static WINDOWS_ALLOWED: AtomicBool = AtomicBool::new(false);
 
@@ -36,10 +86,7 @@ pub(super) fn quiet() -> Wake {
 
 pub(super) fn run(req: OpRequest) -> OpOutcome {
     let handle = start(req, 0, Arc::new(|| {}));
-    let outcome = handle
-        .outcome
-        .recv_timeout(Duration::from_secs(60))
-        .expect("no outcome");
+    let outcome = handle.outcome.recv_timeout(PATIENCE).expect("no outcome");
     // Exactly one message, then the engine is gone.
     let next = handle.outcome.recv_timeout(Duration::from_secs(5));
     assert_eq!(next, Err(crossbeam_channel::RecvTimeoutError::Disconnected));
@@ -473,6 +520,9 @@ fn restore_and_delete_from_the_bin() {
 
 #[test]
 fn deleting_a_link_keeps_its_target() {
+    if missing(LINKS) {
+        return;
+    }
     let (_t, d) = temp();
     let f = write(&d.join("target/f.txt"), "f");
     let link = d.join("link");
@@ -654,10 +704,7 @@ fn pause_and_cancel() {
         "pause had no effect"
     );
     handle.control.cancel();
-    let out = handle
-        .outcome
-        .recv_timeout(Duration::from_secs(10))
-        .unwrap();
+    let out = handle.outcome.recv_timeout(PATIENCE).unwrap();
     assert!(
         out.aborted && out.errors.is_empty() && out.records.is_empty(),
         "{out:?}"
@@ -681,10 +728,7 @@ fn panicking_callback_does_no_harm() {
         0,
         Arc::new(|| panic!("expected by the test")),
     );
-    let out = handle
-        .outcome
-        .recv_timeout(Duration::from_secs(10))
-        .unwrap();
+    let out = handle.outcome.recv_timeout(PATIENCE).unwrap();
     assert_eq!((out.records.len(), out.errors.len()), (50, 0));
 }
 

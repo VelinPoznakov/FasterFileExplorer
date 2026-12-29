@@ -32,6 +32,7 @@ features = [
     "Win32_NetworkManagement_NetManagement",
     "Win32_NetworkManagement_WNet",
     "Win32_Security_Authorization",
+    "Win32_Security_Isolation",
     "Win32_Storage_EnhancedStorage",
     "Win32_Storage_FileSystem",
     "Win32_System_Com_StructuredStorage",

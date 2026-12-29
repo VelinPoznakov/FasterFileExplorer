@@ -52,14 +52,6 @@ fn begin(ctx: &egui::Context, app: &mut App) {
         return;
     }
     updates.drawn = true;
-    if app.hwnd == 0 {
-        return;
-    }
-    // Also tells a waiting older version that this one works.
-    fx_update::first_frame();
-    let ctx = ctx.clone();
-    let updater = Updater::new(automatic(app), move || ctx.request_repaint());
-    app.chrome.updates.updater = Some(updater);
     if let Some(notice) = app.update_notice.take() {
         let (text, error) = notice_text(notice);
         if error {
@@ -71,6 +63,14 @@ fn begin(ctx: &egui::Context, app: &mut App) {
             app.chrome.toasts.offer(text, button, action);
         }
     }
+    if app.hwnd == 0 {
+        return;
+    }
+    // Also tells a waiting older version that this one works.
+    fx_update::first_frame();
+    let ctx = ctx.clone();
+    let updater = Updater::new(automatic(app), move || ctx.request_repaint());
+    app.chrome.updates.updater = Some(updater);
 }
 
 /// While the settings cannot be read, the user may have switched updates off.
@@ -96,7 +96,7 @@ fn notice_text(notice: Notice) -> (String, bool) {
         }
         Notice::RolledBack { failed } => {
             let text = trf(
-                "Version {version} did not start. The previous version is back.",
+                "Version {version} did not work properly. The previous version is back.",
                 &[("version", &failed)],
             );
             (text, true)
@@ -213,6 +213,11 @@ fn inactive(why: Inactive) -> &'static str {
     }
 }
 
+/// The number comes from a file; up to the year 9999.
+fn filetime(seconds: u64) -> u64 {
+    format::filetime_from_unix(seconds.min(253_402_300_799) as i64)
+}
+
 pub fn settings_section(ui: &mut Ui, app: &mut App, t: &Theme) {
     widgets::section(ui, t, tr("Updates"));
     widgets::check(
@@ -225,7 +230,7 @@ pub fn settings_section(ui: &mut Ui, app: &mut App, t: &Theme) {
         ui,
         t,
         tr(
-            "Asks GitHub once a day. GitHub sees your IP address, as with every website; nothing else about you or your files is sent.",
+            "Asks GitHub about once a day. GitHub sees your IP address, as with every website; nothing else about you or your files is sent.",
         ),
     );
     let automatic = automatic(app);
@@ -233,6 +238,7 @@ pub fn settings_section(ui: &mut Ui, app: &mut App, t: &Theme) {
         return;
     };
     let status = updater.status();
+    let signed = updater.signed_long_ago();
     let (text, offer) = describe(&status, automatic);
     if !text.is_empty() {
         ui.label(text);
@@ -253,12 +259,21 @@ pub fn settings_section(ui: &mut Ui, app: &mut App, t: &Theme) {
             Offer::Website => open = plain_button(ui, tr("Open website"), true).clicked(),
         }
         if let Some(at) = updater.last_checked() {
-            // The number comes from a file; up to the year 9999.
-            let at = format::filetime_from_unix(at.min(253_402_300_799) as i64);
-            let time = fx_shell::system::format_time(at);
+            let time = fx_shell::system::format_time(filetime(at));
             widgets::dim(ui, t, trf("Last checked: {time}", &[("time", &time)]));
         }
     });
+    if let Some(signed) = signed {
+        let time = fx_shell::system::format_time(filetime(signed));
+        widgets::dim(
+            ui,
+            t,
+            trf(
+                "The newest information about updates is from {time}. If that seems too old, look at the website.",
+                &[("time", &time)],
+            ),
+        );
+    }
     if open {
         app.push(Action::OpenInExplorer(DOWNLOAD_PAGE.into()));
     }

@@ -3,7 +3,7 @@ use super::layout::Layout;
 use super::loader::is_server;
 use super::ops::{self, Kind, OpInner, background, toast, try_in_background};
 use super::pool;
-use super::transfer::{self, Transfer, archive_selection, target_folder, what};
+use super::transfer::{self, Transfer, archive_selection, label_for, target_folder, what};
 use super::util::{pos_of, recount};
 use super::{PanesState, Then, details, input, merge, nav, rename, sync, temps, undoing};
 use crate::state::{App, LoadState, Pane};
@@ -11,9 +11,11 @@ use crate::{Action, chrome};
 use eframe::egui;
 use fx_core::Location;
 use fx_core::entry::{ATTR_HIDDEN, ATTR_READONLY};
+use fx_core::i18n::{tr, tr_msg, trf, trn};
 use fx_core::ops::{OpRecord, OpRequest};
 use fx_core::rename::unique_name;
 use fx_core::settings::Settings;
+use fx_core::view::Column;
 use fx_shell::drag::DropAction;
 use fx_shell::{clipboard, launch};
 use std::path::{Path, PathBuf};
@@ -28,7 +30,7 @@ pub fn handle(ctx: &egui::Context, app: &mut App, action: Action) -> Option<Acti
     let growing = pane.inner.all && pane.inner.load.is_some() && uses_selection(&action);
     if growing && pane.selection.is_empty() {
         app.push(Action::Toast {
-            text: "The list is still being read, and there is nothing in it yet. Try again in a moment.".into(),
+            text: tr("The list is still being read, and there is nothing in it yet. Try again in a moment.").into(),
             error: false,
         });
         return None;
@@ -90,7 +92,7 @@ pub fn handle(ctx: &egui::Context, app: &mut App, action: Action) -> Option<Acti
         Action::Delete => delete(app, false),
         Action::DeletePermanently => delete(app, true),
         Action::DeleteConfirmed { paths, permanent } => run_delete(app, paths, permanent),
-        Action::NewFolder => create(app, "New folder", true),
+        Action::NewFolder => create(app, tr("New folder"), true),
         Action::NewFile(name) => create(app, &name, false),
         Action::CreateShortcut => create_shortcut(app),
         Action::Rename => return start_rename(app),
@@ -99,10 +101,10 @@ pub fn handle(ctx: &egui::Context, app: &mut App, action: Action) -> Option<Acti
         Action::RestoreSelection => restore(app, false),
         Action::RestoreAll => restore(app, true),
         Action::EmptyRecycleBinConfirmed => {
-            let label = "Empty Recycle Bin".to_owned();
+            let label = tr("Empty Recycle Bin").to_owned();
             let then: ops::Finish = Box::new(|app, outcome| {
                 if outcome.errors.is_empty() && !outcome.aborted {
-                    app.undo.bin_emptied("Empty Recycle Bin".into());
+                    app.undo.bin_emptied(tr("Empty Recycle Bin").into());
                 }
             });
             let inner = OpInner {
@@ -125,7 +127,15 @@ pub fn handle(ctx: &egui::Context, app: &mut App, action: Action) -> Option<Acti
         Action::InvertSelection => select(app.pane_mut(), |s, order| s.invert(order)),
         Action::SetViewMode(mode) => change_view(app, |v| v.mode = mode),
         Action::SortBy(column) => change_view(app, |v| {
-            v.sort.descending = v.sort.column == column && !v.sort.descending;
+            // Of dates and sizes the newest and the largest are wanted first, as in Explorer.
+            let big_first = matches!(
+                column,
+                Column::Modified | Column::Created | Column::Deleted | Column::Size
+            );
+            v.sort.descending = match v.sort.column == column {
+                true => !v.sort.descending,
+                false => big_first,
+            };
             v.sort.column = column;
         }),
         Action::SetSortDescending(on) => change_view(app, |v| v.sort.descending = on),
@@ -181,7 +191,7 @@ fn open_selection(ctx: &egui::Context, app: &mut App) {
     if *pane.location() == Location::RecycleBin {
         if !pane.selection.is_empty() {
             app.push(Action::Toast {
-                text: "Restore the item to open it.".into(),
+                text: tr("Restore the item to open it.").into(),
                 error: false,
             });
         }
@@ -195,8 +205,9 @@ fn open_selection(ctx: &egui::Context, app: &mut App) {
         .filter(|&i| pane.selection.contains(i))
         .collect();
     if selected.len() > MAX_OPEN {
-        app.push(toast(format!(
-            "Select at most {MAX_OPEN} items to open them together."
+        app.push(toast(trf(
+            "Select at most {max} items to open them together.",
+            &[("max", &MAX_OPEN)],
         )));
         return;
     }
@@ -271,13 +282,19 @@ fn open_from_archive(app: &mut App, zip: PathBuf, item: String) {
         let temp = match temps::create(&temps::base()) {
             Ok(temp) => temp,
             Err(e) => {
-                let text = format!("Could not create a temporary folder: {e}");
+                let text = trf(
+                    "Could not create a temporary folder: {error}",
+                    &[("error", &e)],
+                );
                 return Some(Box::new(move |_, app| app.push(toast(text))));
             }
         };
         Some(Box::new(move |_, app| {
             let dir = temp.dir().to_path_buf();
-            let label = format!("Open {}", item.rsplit('/').next().unwrap_or(&item));
+            let label = trf(
+                "Open {name}",
+                &[("name", &item.rsplit('/').next().unwrap_or(&item))],
+            );
             let archive = what(&[&zip]);
             let then: ops::Finish = Box::new(move |app, outcome| match outcome.records.first() {
                 Some(OpRecord::Created { path }) => {
@@ -312,7 +329,10 @@ fn open_read_only(app: &App, mut temp: temps::Temp, path: PathBuf, archive: Stri
             .and_then(|()| temp.note(&path).map_err(|e| e.to_string()));
         if let Err(e) = ready {
             // Better not at all than a copy in which work gets lost.
-            let text = format!("Could not open a read-only copy from {archive}: {e}");
+            let text = trf(
+                "Could not open a read-only copy from {archive}: {error}",
+                &[("archive", &archive), ("error", &tr_msg(&e))],
+            );
             return Some(Box::new(move |_, app| app.push(toast(text))));
         }
         let result = open(&path);
@@ -320,8 +340,9 @@ fn open_read_only(app: &App, mut temp: temps::Temp, path: PathBuf, archive: Stri
             app.panes.temps.add(temp);
             app.push(match result {
                 Ok(()) => Action::Toast {
-                    text: format!(
-                        "Opened a read-only copy from {archive}. Extract it to make changes."
+                    text: trf(
+                        "Opened a read-only copy from {archive}. Extract it to make changes.",
+                        &[("archive", &archive)],
                     ),
                     error: false,
                 },
@@ -352,8 +373,9 @@ fn open_in_tabs(app: &mut App) {
         })
         .collect();
     if folders.len() > MAX_OPEN {
-        app.push(toast(format!(
-            "Select at most {MAX_OPEN} folders to open them together."
+        app.push(toast(trf(
+            "Select at most {max} folders to open them together.",
+            &[("max", &MAX_OPEN)],
         )));
         return;
     }
@@ -379,7 +401,7 @@ fn with_one(app: &mut App, call: fn(&Path) -> Result<(), String>) {
     match one_path(app) {
         Some(path) => try_in_background(app, move || call(&path)),
         None if app.pane().selection.is_empty() => {}
-        None => app.push(toast("Select a single item in a folder to do this.")),
+        None => app.push(toast(tr("Select a single item in a folder to do this."))),
     }
 }
 
@@ -394,7 +416,7 @@ fn open_terminal(app: &mut App) {
         .or_else(|| app.pane().location().folder().map(Path::to_path_buf));
     match dir {
         Some(dir) => try_in_background(app, move || launch::open_terminal(&dir)),
-        None => app.push(toast("Open a folder first.")),
+        None => app.push(toast(tr("Open a folder first."))),
     }
 }
 
@@ -448,7 +470,7 @@ fn send_to(app: &mut App, dest: PathBuf, kind: Transfer) {
                 transfer::extract(app, zip, dest, Some(entries));
             }
         }
-        Location::RecycleBin => app.push(toast("Restore items of the Recycle Bin first.")),
+        Location::RecycleBin => app.push(toast(tr("Restore items of the Recycle Bin first."))),
         _ => {
             let paths = app.pane().selected_paths();
             transfer::transfer(app, paths, dest, kind);
@@ -462,9 +484,9 @@ fn ordinary_selection(app: &mut App) -> Vec<PathBuf> {
         Location::Folder(d) if !is_server(d) => app.pane().selected_paths(),
         Location::Search { .. } => app.pane().selected_paths(),
         Location::Archive { .. } if !app.pane().selection.is_empty() => {
-            app.push(toast(
+            app.push(toast(tr(
                 "Items inside a .zip can't be changed. Extract them first.",
-            ));
+            )));
             Vec::new()
         }
         _ => Vec::new(),
@@ -509,7 +531,12 @@ fn duplicate(app: &mut App) {
     let paths = ordinary_selection(app);
     run_per_folder(
         app,
-        format!("Duplicate {}", what(&paths)),
+        label_for(
+            &paths,
+            "Duplicate {name}",
+            "Duplicate {n} item",
+            "Duplicate {n} items",
+        ),
         paths,
         |dest_dir, sources| OpRequest::Copy {
             sources,
@@ -523,7 +550,12 @@ fn create_shortcut(app: &mut App) {
     let paths = ordinary_selection(app);
     run_per_folder(
         app,
-        format!("Create shortcut to {}", what(&paths)),
+        label_for(
+            &paths,
+            "Create shortcut to {name}",
+            "Create shortcut to {n} item",
+            "Create shortcut to {n} items",
+        ),
         paths,
         |dest_dir, targets| OpRequest::CreateShortcuts { targets, dest_dir },
     );
@@ -602,9 +634,12 @@ fn partial(app: &mut App, action: &Action) -> bool {
             | Action::Properties
     );
     if !obvious && count > 0 {
-        let count = fx_core::format::count(count as u64);
-        let text =
-            format!("The list is still growing. Only the {count} items found so far are included.");
+        let text = trn(
+            count as u64,
+            "The list is still growing. Only the {n} item found so far is included.",
+            "The list is still growing. Only the {n} items found so far are included.",
+            &[],
+        );
         app.push(Action::Toast { text, error: false });
     }
     false
@@ -614,15 +649,21 @@ fn run_delete(app: &mut App, paths: Vec<PathBuf>, permanent: bool) {
     if paths.is_empty() {
         return;
     }
-    let label = format!(
-        "{} {}",
-        if permanent {
-            "Permanently delete"
-        } else {
-            "Delete"
-        },
-        what(&paths)
-    );
+    let label = if permanent {
+        label_for(
+            &paths,
+            "Permanently delete {name}",
+            "Permanently delete {n} item",
+            "Permanently delete {n} items",
+        )
+    } else {
+        label_for(
+            &paths,
+            "Delete {name}",
+            "Delete {n} item",
+            "Delete {n} items",
+        )
+    };
     let inner = OpInner::for_pane(app.pane().id);
     ops::start(app, label, OpRequest::Delete { paths, permanent }, inner);
 }
@@ -657,7 +698,12 @@ fn create(app: &mut App, wanted: &str, folder: bool) {
         rename: true,
         ..OpInner::for_pane(app.pane().id)
     };
-    ops::start(app, format!("Create {name}"), request, inner);
+    ops::start(
+        app,
+        trf("Create {name}", &[("name", &name)]),
+        request,
+        inner,
+    );
 }
 
 fn start_rename(app: &mut App) -> Option<Action> {
@@ -702,7 +748,12 @@ fn compress(app: &mut App) {
     leaf.push(".zip");
     let (zip, label) = (
         super::loader::join(dir, &leaf),
-        format!("Compress {}", what(&paths)),
+        label_for(
+            &paths,
+            "Compress {name}",
+            "Compress {n} item",
+            "Compress {n} items",
+        ),
     );
     let inner = OpInner {
         rename: true,
@@ -749,7 +800,7 @@ fn extract_all(app: &mut App) {
             .collect();
         Some(Box::new(move |_, app| {
             for (dest_dir, zip, entries) in jobs {
-                let label = format!("Extract {}", what(&[&zip]));
+                let label = trf("Extract {name}", &[("name", &what(&[&zip]))]);
                 ops::start(
                     app,
                     label,
@@ -802,7 +853,12 @@ fn restore(app: &mut App, all: bool) {
         return;
     }
     let names: Vec<&PathBuf> = items.iter().map(|(_, to)| to).collect();
-    let label = format!("Restore {}", what(&names));
+    let label = label_for(
+        &names,
+        "Restore {name}",
+        "Restore {n} item",
+        "Restore {n} items",
+    );
     ops::start(app, label, OpRequest::Restore { items }, OpInner::default());
 }
 
@@ -817,10 +873,10 @@ fn toggle_hidden(app: &mut App) {
         .iter()
         .filter_map(|i| pane.entries.get(i as usize))
         .all(|e| e.is_hidden());
-    let (set, clear, verb) = if all_hidden {
-        (0, ATTR_HIDDEN, "Show")
+    let (set, clear) = if all_hidden {
+        (0, ATTR_HIDDEN)
     } else {
-        (ATTR_HIDDEN, 0, "Hide")
+        (ATTR_HIDDEN, 0)
     };
     background(app, move || {
         let error = paths
@@ -831,7 +887,11 @@ fn toggle_hidden(app: &mut App) {
             ops::touch_paths(app, paths.iter());
             match error {
                 Some(e) => app.push(toast(e)),
-                None => app.undo.barrier(format!("{verb} {}", what(&paths))),
+                None => app.undo.barrier(if all_hidden {
+                    label_for(&paths, "Show {name}", "Show {n} item", "Show {n} items")
+                } else {
+                    label_for(&paths, "Hide {name}", "Hide {n} item", "Hide {n} items")
+                }),
             }
         }))
     });

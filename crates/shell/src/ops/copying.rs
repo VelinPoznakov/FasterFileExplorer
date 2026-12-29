@@ -18,6 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString, c_void};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Storage::FileSystem::{
@@ -42,10 +43,13 @@ pub enum Taken {
     Fail,
 }
 
-/// An item to copy, and the name it is to get.
+/// An item to copy or move, and the name it is to get.
 pub struct Item {
     pub source: PathBuf,
     pub name: OsString,
+    /// What it was like a moment ago, if somebody has looked already. Good enough for planning: whoever changes something
+    /// compares the identity through an open handle first.
+    pub seen: Option<Facts>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +78,8 @@ struct Folder {
     is_link: bool,
     /// The target exists and gets the contents.
     merge: bool,
+    /// What there is in the target, if it exists and there are many items to go there.
+    names: Option<Arc<NameSet>>,
     skip: bool,
     /// Created by us.
     created: bool,
@@ -193,10 +199,17 @@ impl<'a> Copying<'a> {
     fn scan(&mut self, items: Vec<Item>, dest_id: Id) -> Vec<Collision> {
         let mut collisions = Vec::new();
         let mut names = NameSet::default();
+        // Once for all the folders the items come from.
+        let there = held::Listing::names(&self.dest.real, items.len()).map(Arc::new);
         let mut parents: HashMap<PathBuf, usize> = HashMap::new();
         // The folder the items are in is held while they are looked at.
         let mut pinned: Option<(usize, Pinned)> = None;
-        for Item { source, mut name } in items {
+        for Item {
+            source,
+            mut name,
+            seen,
+        } in items
+        {
             let (Some(given), Some(leaf)) = (source.parent(), source.file_name()) else {
                 self.shared.error(
                     &source,
@@ -229,6 +242,7 @@ impl<'a> Copying<'a> {
                         modified: None,
                         is_link: false,
                         merge: true,
+                        names: there.clone(),
                         skip: false,
                         created: false,
                         denied: false,
@@ -244,7 +258,8 @@ impl<'a> Copying<'a> {
                     .ok()
                     .map(|p| (index, p));
             }
-            let facts = match held::facts(&self.folders[index].source.join(leaf), false) {
+            let look = || held::facts(&self.folders[index].source.join(leaf), false);
+            let facts = match seen.map_or_else(look, Ok) {
                 Ok(facts) => facts,
                 Err(e) => {
                     let text = if e == Trouble::Denied {
@@ -258,7 +273,11 @@ impl<'a> Copying<'a> {
             };
             if self.taken == Taken::NewName {
                 let on_disk = taken_in(&self.dest.real);
-                let taken = |n: &OsStr| names.contains(n) || on_disk(n);
+                let listed = self.folders[index].names.as_ref();
+                let taken = |n: &OsStr| {
+                    names.contains(n)
+                        || ((facts.is_dir() || listed.is_none_or(|l| l.contains(n))) && on_disk(n))
+                };
                 if taken(&name) {
                     let is_dir = facts.is_dir();
                     name = if self.moving {
@@ -320,6 +339,11 @@ impl<'a> Copying<'a> {
                 self.folders[current].modified = None;
             }
             let root = self.folders[current].root;
+            if self.folders[current].merge {
+                self.folders[current].names =
+                    held::Listing::names(&self.folders[current].target, entries.len())
+                        .map(Arc::new);
+            }
             for entry in entries {
                 if let Some((_, Some(collision))) = self.add(current, entry, None, root) {
                     collisions.push(collision);
@@ -391,18 +415,30 @@ impl<'a> Copying<'a> {
         new_name: Option<OsString>,
         root: usize,
     ) -> Option<(Node, Option<Collision>)> {
-        let Entry { name, facts } = entry;
+        let Entry { name, mut facts } = entry;
         let parent = &self.folders[folder];
         let (source, target) = (
             parent.source.join(&name),
             parent.target.join(new_name.as_ref().unwrap_or(&name)),
         );
         // Below a folder that does not exist yet nothing can collide.
-        let there = if parent.merge {
-            held::facts(&target, false).ok()
-        } else {
+        let free = !parent.merge
+            || parent
+                .names
+                .as_ref()
+                .is_some_and(|n| !n.contains(new_name.as_ref().unwrap_or(&name)));
+        let there = if free {
             None
+        } else {
+            held::occupant(&target).ok().flatten()
         };
+        // The user decides by size and time, so these have to be right.
+        if there.is_some()
+            && let Ok(now) = held::facts(&source, false)
+            && now.id == facts.id
+        {
+            facts = now;
+        }
         let (is_link, is_dir) = (facts.is_link, facts.is_dir());
         let (mut size, mut modified) = (facts.size, facts.modified);
         if is_link && !self.moving {
@@ -444,6 +480,7 @@ impl<'a> Copying<'a> {
                 modified: Some(modified),
                 is_link,
                 merge,
+                names: None,
                 skip: false,
                 created: false,
                 denied: false,
@@ -717,7 +754,14 @@ impl<'a> Copying<'a> {
                         let target = self.folders[file.folder].target.join(file.target_name());
                         match held::occupant(&target) {
                             Ok(Some(there)) => {
-                                let (size, modified) = (file.size, file.modified);
+                                let now = held::facts(
+                                    &self.folders[file.folder].source.join(&file.name),
+                                    false,
+                                );
+                                let (size, modified) = now
+                                    .ok()
+                                    .filter(|f| !f.is_link)
+                                    .map_or((file.size, file.modified), |f| (f.size, f.modified));
                                 let source = ConflictSide {
                                     path: self.shown_file(file),
                                     is_dir: false,
@@ -999,7 +1043,14 @@ impl<'a> Copying<'a> {
             folder.target.join(file.target_name()),
         );
         // Taken before the copy: whatever is written to the file from now on makes it another one.
-        let before = held::facts(&from, false)?;
+        let mut before = held::facts(&from, false)?;
+        if self.moving {
+            // The original is deleted later only if it still looks like this.
+            before = held::settled(&from, before)?;
+        }
+        if before.is_dir() {
+            return Err(Trouble::Other(held::CHANGED.into()));
+        }
         if file.is_link {
             self.copy_link(file, &from, &to)?;
             return Ok(before);
@@ -1008,7 +1059,7 @@ impl<'a> Copying<'a> {
         if let Some(shown) = shown {
             held::may_replace(&from, &to, shown)?;
         }
-        if shown.is_none() && (file.size < LARGE || !board.allows_temporary(file.folder)) {
+        if shown.is_none() && (before.size < LARGE || !board.allows_temporary(file.folder)) {
             self.copy_data(file, &from, &to, crew)?;
             if self.moving {
                 disk::flush(&to).inspect_err(|_| {

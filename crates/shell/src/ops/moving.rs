@@ -12,6 +12,7 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A folder things are moved out of, and the one they go into. Both paths are free of links.
@@ -24,6 +25,8 @@ struct Place {
     shown: PathBuf,
     /// `to` grants other rights than `from`.
     other_rights: bool,
+    /// What there is in `to`, if there are many items to go there.
+    names: Option<Arc<NameSet>>,
     /// The selected item, if `from` is that or a folder inside it, whose contents go into an existing folder.
     merged: Option<usize>,
 }
@@ -87,8 +90,15 @@ impl<'a> Moving<'a> {
             collisions: Vec::new(),
         };
         let mut names = NameSet::default();
+        // Once for all the folders the items come from.
+        let there = held::Listing::names(&dest, items.len()).map(Arc::new);
         let mut parents: HashMap<PathBuf, usize> = HashMap::new();
-        for Item { source, mut name } in items {
+        for Item {
+            source,
+            mut name,
+            seen,
+        } in items
+        {
             let (Some(given), Some(leaf)) = (source.parent(), source.file_name()) else {
                 continue;
             };
@@ -104,24 +114,28 @@ impl<'a> Moving<'a> {
                         }
                     };
                     let place = this.add_place(
-                        from,
-                        from_id,
-                        dest.clone(),
-                        dest_id,
+                        (from, from_id),
+                        (dest.clone(), dest_id),
                         given.to_owned(),
                         None,
+                        there.clone(),
                     );
                     parents.insert(given.to_owned(), place);
                     place
                 }
             };
-            let Ok(facts) = held::facts(&this.places[place].from.join(leaf), false) else {
+            let look = || held::facts(&this.places[place].from.join(leaf), false);
+            let Ok(facts) = seen.map_or_else(look, Ok) else {
                 shared.error(&source, NOT_FOUND);
                 continue;
             };
             if taken == Taken::NewName {
                 let on_disk = taken_in(&dest);
-                name = free_name(&name, facts.is_dir(), &|n| names.contains(n) || on_disk(n));
+                let listed = this.places[place].names.as_ref();
+                name = free_name(&name, facts.is_dir(), &|n| {
+                    names.contains(n)
+                        || ((facts.is_dir() || listed.is_none_or(|l| l.contains(n))) && on_disk(n))
+                });
                 names.insert(&name);
             }
             let root = this.roots.len();
@@ -150,12 +164,11 @@ impl<'a> Moving<'a> {
 
     fn add_place(
         &mut self,
-        from: PathBuf,
-        from_id: Id,
-        to: PathBuf,
-        to_id: Id,
+        (from, from_id): (PathBuf, Id),
+        (to, to_id): (PathBuf, Id),
         shown: PathBuf,
         merged: Option<usize>,
+        names: Option<Arc<NameSet>>,
     ) -> usize {
         let other_rights = match (disk::passed_on(&from), disk::passed_on(&to)) {
             (Some(old), Some(new)) => old != new,
@@ -168,6 +181,7 @@ impl<'a> Moving<'a> {
             to_id,
             shown,
             other_rights,
+            names,
             merged,
         });
         self.places.len() - 1
@@ -184,6 +198,16 @@ impl<'a> Moving<'a> {
             let (from, to) = (place.from.join(&step.old_name), place.to.join(&step.name));
             let known = place.shown.join(&step.old_name);
             (step.shown, step.replace) = (None, false);
+            // The second time the listing has proved wrong already.
+            if step.tries == 0
+                && place
+                    .names
+                    .as_ref()
+                    .is_some_and(|n| !n.contains(&step.name))
+            {
+                self.steps.push(step);
+                continue;
+            }
             let there = match held::occupant(&to) {
                 Ok(Some(there)) => there,
                 Ok(None) if step.tries == 0 || held::try_again(&mut step.tries) => {
@@ -203,6 +227,12 @@ impl<'a> Moving<'a> {
             let into = held::facts(&to, true).ok().filter(Facts::is_dir);
             let is_real_folder = step.facts.is_dir() && !step.facts.is_link;
             let Some(into) = into.filter(|_| is_real_folder) else {
+                // The user decides by size and time, so these have to be right.
+                if let Ok(now) = held::facts(&from, false)
+                    && now.id == step.facts.id
+                {
+                    step.facts = now;
+                }
                 let source = ConflictSide {
                     path: known,
                     is_dir: step.facts.is_dir(),
@@ -236,8 +266,10 @@ impl<'a> Moving<'a> {
                         self.roots[step.root].merged = true;
                     }
                     let merged = Some(step.root);
+                    let to = real(&to);
+                    let names = held::Listing::names(&to, children.len()).map(Arc::new);
                     let place =
-                        self.add_place(from, step.facts.id, real(&to), into.id, known, merged);
+                        self.add_place((from, step.facts.id), (to, into.id), known, merged, names);
                     for child in children {
                         open.push(Step {
                             place,
@@ -434,6 +466,9 @@ impl<'a> Moving<'a> {
         let place = &self.places[step.place];
         let (from, to) = (place.from.join(&step.old_name), place.to.join(&step.name));
         let shown = step.shown.as_ref().filter(|_| step.replace);
+        if place.other_rights && !step.facts.is_dir() && !step.facts.is_link {
+            return held::relocate_adopting(&from, &step.facts.id, &to, shown);
+        }
         let rights = (place.other_rights && !step.facts.is_link)
             .then(|| disk::Rights::of(&from).ok())
             .flatten();

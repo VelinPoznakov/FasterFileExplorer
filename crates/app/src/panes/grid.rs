@@ -148,9 +148,8 @@ pub fn paint(
         } else {
             st.ink(&v.theme, v.theme.text)
         };
-        let g = row.text(
+        let (g, some_missing) = row.name(
             p,
-            0,
             Text {
                 text: name,
                 font: f.name_font(st.strong() && !grid),
@@ -161,7 +160,7 @@ pub fn paint(
                 mark: f.mark(name, &v.theme),
             },
         );
-        cut_off = g.elided;
+        cut_off = some_missing;
         let area = if grid {
             parts.text.with_max_y(parts.text.top() + g.size().y)
         } else {

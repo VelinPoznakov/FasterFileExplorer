@@ -358,7 +358,7 @@ fn commands(app: &App) -> Vec<Command> {
     for (label, column) in [
         (msg("Sort by name"), Column::Name),
         (msg("Sort by date modified"), Column::Modified),
-        (msg("Sort by type"), Column::Type),
+        (msg("Sort by kind"), Column::Type),
         (msg("Sort by size"), Column::Size),
     ] {
         add(c.list, Icon::Sort, label, "", Action::SortBy(column));
@@ -367,7 +367,7 @@ fn commands(app: &App) -> Vec<Command> {
         (msg("Group by nothing"), GroupBy::None),
         (msg("Group by name"), GroupBy::Name),
         (msg("Group by date modified"), GroupBy::Modified),
-        (msg("Group by type"), GroupBy::Type),
+        (msg("Group by kind"), GroupBy::Type),
         (msg("Group by size"), GroupBy::Size),
     ] {
         add(c.list, Icon::Group, label, "", Action::SetGroup(group));
@@ -382,7 +382,7 @@ fn commands(app: &App) -> Vec<Command> {
     add(
         true,
         Icon::DualPane,
-        msg("Toggle second file pane"),
+        msg("Toggle dual pane"),
         "",
         Action::ToggleDualPane,
     );
@@ -417,7 +417,7 @@ fn commands(app: &App) -> Vec<Command> {
     add(
         true,
         Icon::SidePane,
-        msg("Toggle navigation pane"),
+        msg("Toggle sidebar"),
         "",
         Action::ToggleSidebar,
     );

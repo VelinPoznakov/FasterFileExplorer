@@ -76,10 +76,10 @@ $listener.Start()
 Start-Process $old
 Write-Host ''
 Write-Host "Started $old"
-Write-Host '1. Wait about 35 seconds. Below, two requests appear: /update.json and the program.'
+Write-Host '1. Wait about 10 seconds. Below, two requests appear: /update.json and the program.'
 Write-Host '2. Settings (Ctrl+comma) > Updates now says that the new version is ready. "Check now" asks again.'
 if ($Broken) {
-    Write-Host "3. Close all its windows and start $old again: the OLD version opens and says that $NewVersion did not start."
+    Write-Host "3. Close all its windows and start $old again: the OLD version opens and says that $NewVersion did not work properly."
     Write-Host '4. Start it once more: the old version, no message, only one .exe in the folder.'
 } else {
     Write-Host "3. Close all its windows and start $old again: version $NewVersion opens with the message 'Updated to version ...'."

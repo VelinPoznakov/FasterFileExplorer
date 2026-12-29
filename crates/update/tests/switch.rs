@@ -2,16 +2,20 @@
 //! their end tell which version they pretend to be and how they behave. No window, no network, nothing outside the folder.
 use fx_update::{Config, Notice, Start, Version, config::Step, manifest};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 #[path = "../src/testing.rs"]
 mod testing;
 use testing::{DOWNLOADS, Signer};
+use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+use windows::Win32::System::Threading::CreateEventW;
+use windows::core::HSTRING;
 
 const MARK: &str = "FFE-FAKE:";
 const DIR: &str = "FFE_FAKE_DIR";
@@ -19,11 +23,16 @@ const SCOPE: &str = "FFE_FAKE_SCOPE";
 const LINKS: &str = "FFE_FAKE_LINKS";
 /// "Step@version": where that version is killed.
 const STOP: &str = "FFE_FAKE_STOP";
+/// Seconds.
 const TRIAL: &str = "FFE_FAKE_TRIAL";
+const PROBATION: &str = "FFE_FAKE_PROBATION";
+const PAUSE: &str = "FFE_FAKE_PAUSE";
 const KILLED: i32 = 77;
+/// For everything that must happen some time. Only reached when a test fails, so it can be very generous.
+const PATIENCE: Duration = Duration::from_secs(180);
 
 fn main() {
-    let exe = std::env::current_exe().unwrap();
+    let exe = Config::running_program();
     if let Some((version, behaviour)) = disguise(&exe) {
         pretend(exe, version, &behaviour);
         return;
@@ -95,6 +104,12 @@ fn log(line: &str) {
 }
 
 fn reached(step: Step) {
+    if step == Step::Copied && world_dir().join("lock while replacing").exists() {
+        // May still be read and started, but not renamed or replaced.
+        let exe = std::env::current_exe().unwrap();
+        let lock = OpenOptions::new().read(true).share_mode(1).open(exe);
+        std::mem::forget(lock.unwrap());
+    }
     if std::env::var(STOP).is_ok_and(|s| s == format!("{step:?}@{}", SELF.get().unwrap())) {
         log(&format!("killed {step:?}"));
         std::process::exit(KILLED);
@@ -102,6 +117,10 @@ fn reached(step: Step) {
 }
 
 static SELF: std::sync::OnceLock<Version> = std::sync::OnceLock::new();
+
+fn number(name: &str) -> u64 {
+    std::env::var(name).unwrap().parse().unwrap()
+}
 
 fn config(dir: &Path, exe: PathBuf, version: Version) -> Config {
     Config {
@@ -114,8 +133,12 @@ fn config(dir: &Path, exe: PathBuf, version: Version) -> Config {
         settings: Some(dir.join("settings.json")),
         scope: std::env::var(SCOPE).unwrap_or_default(),
         inactive: None,
-        trial: Duration::from_secs(std::env::var(TRIAL).unwrap().parse().unwrap()),
+        trial: Duration::from_secs(number(TRIAL)),
+        probation: Duration::from_secs(number(PROBATION)),
+        pause: Duration::from_secs(number(PAUSE)),
         first_check: Duration::ZERO,
+        first_check_overdue: Duration::ZERO,
+        first_check_after_crash: Duration::ZERO,
         links: std::env::var(LINKS).is_ok_and(|l| l == "1"),
         reached,
     }
@@ -124,14 +147,6 @@ fn config(dir: &Path, exe: PathBuf, version: Version) -> Config {
 fn pretend(exe: PathBuf, version: Version, behaviour: &str) {
     let dir = world_dir();
     SELF.set(version).unwrap();
-    // Tells the test that this process still exists.
-    let _alive = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .share_mode(0)
-        .open(dir.join(format!("alive-{}", std::process::id())))
-        .unwrap();
     if behaviour == "crash early" {
         std::process::exit(3);
     }
@@ -143,7 +158,19 @@ fn pretend(exe: PathBuf, version: Version, behaviour: &str) {
     match behaviour {
         "crash" => std::process::exit(4),
         "quit" => std::process::exit(0),
-        "hang" => std::thread::sleep(Duration::from_secs(60)),
+        "hang" => std::thread::sleep(Duration::from_secs(600)),
+        // Ends when the test wants it, but only the one that the old version is waiting for.
+        "hang, then crash" => {
+            log(&format!("{version} hangs"));
+            while !(dir.join("crash now").exists()
+                && args
+                    .iter()
+                    .any(|a| a.to_string_lossy().starts_with("--update-trial=")))
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::process::exit(4);
+        }
         _ => {}
     }
     let later = fx_update::first_frame();
@@ -166,6 +193,9 @@ fn pretend(exe: PathBuf, version: Version, behaviour: &str) {
             std::thread::sleep(Duration::from_millis(10));
         }
     };
+    if behaviour == "crash later" {
+        std::process::exit(5);
+    }
     wait_while("window stays");
     if let Some(later) = later {
         later.join().unwrap();
@@ -184,7 +214,11 @@ struct World {
     links: bool,
     /// Seconds. Generous, because virus scanners look at every new program.
     trial: u32,
+    probation: u32,
+    pause: u32,
     read: usize,
+    /// Output of the programs that were started. Every program they start inherits it, so it ends when the last one has ended.
+    running: Vec<ChildStdout>,
 }
 
 const OLD: &str = "0.2.0";
@@ -211,8 +245,12 @@ impl World {
                 COUNT.fetch_add(1, Ordering::Relaxed)
             ),
             links,
-            trial: 25,
+            trial: PATIENCE.as_secs() as u32,
+            // Only closing the window counts, unless a test wants something else.
+            probation: 3600,
+            pause: 0,
             read: 0,
+            running: Vec::new(),
         }
     }
     fn ours(&self, name: &str) -> PathBuf {
@@ -234,43 +272,41 @@ impl World {
             .env(SCOPE, &self.scope)
             .env(LINKS, if self.links { "1" } else { "0" })
             .env(TRIAL, self.trial.to_string())
-            .env(STOP, stop);
+            .env(PROBATION, self.probation.to_string())
+            .env(PAUSE, self.pause.to_string())
+            .env(STOP, stop)
+            .stdout(Stdio::piped());
         c
     }
-    fn spawn(&self) -> Child {
-        self.command(&self.exe, "").spawn().unwrap()
+    fn spawn(&mut self) -> Child {
+        let command = self.command(&self.exe, "");
+        self.launch(command)
+    }
+    fn launch(&mut self, mut command: Command) -> Child {
+        let mut child = command.spawn().unwrap();
+        self.running.extend(child.stdout.take());
+        child
     }
     /// Start, wait until all processes are gone, and return what has happened.
     fn run(&mut self, stop: &str) -> Vec<String> {
         self.run_program(&self.exe.clone(), stop)
     }
     fn run_program(&mut self, program: &Path, stop: &str) -> Vec<String> {
-        self.command(program, stop)
-            .arg("C:\\a b")
-            .spawn()
-            .unwrap()
-            .wait()
-            .unwrap();
+        let mut command = self.command(program, stop);
+        command.arg("C:\\a b");
+        self.launch(command).wait().unwrap();
         self.settle();
         self.news()
     }
-    fn settle(&self) {
-        let start = Instant::now();
-        loop {
-            let busy = fs::read_dir(self.dir.path())
-                .unwrap()
-                .flatten()
-                .filter(|e| e.file_name().to_string_lossy().starts_with("alive-"))
-                .any(|e| fs::remove_file(e.path()).is_err());
-            // A program that has just been started may not have got as far as its file.
-            let all = fs::read_to_string(self.dir.path().join("log.txt")).unwrap_or_default();
-            let new: Vec<_> = all.lines().skip(self.read).collect();
-            let has = |what: &str| new.iter().any(|l| l.contains(what));
-            if !busy && (!has("handed over") || has("closed") || has("killed")) {
-                return;
-            }
-            assert!(start.elapsed() < Duration::from_secs(30), "still running");
-            std::thread::sleep(Duration::from_millis(5));
+    /// Wait until every program has ended, also those that were started by others.
+    fn settle(&mut self) {
+        for mut output in self.running.drain(..) {
+            let (done, wait) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = output.read_to_end(&mut Vec::new());
+                let _ = done.send(());
+            });
+            wait.recv_timeout(PATIENCE).expect("still running");
         }
     }
     fn news(&mut self) -> Vec<String> {
@@ -280,14 +316,21 @@ impl World {
         new
     }
     fn wait_for_news(&mut self) -> Vec<String> {
-        for _ in 0..2000 {
-            let news = self.news();
-            if !news.is_empty() {
-                return news;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        panic!("nothing happens");
+        let mut news = Vec::new();
+        wait_until("news", || {
+            news = self.news();
+            !news.is_empty()
+        });
+        news
+    }
+    /// Everything up to this line.
+    fn wait_for(&mut self, line: &str) -> Vec<String> {
+        let mut news = Vec::new();
+        wait_until(line, || {
+            news.extend(self.news());
+            contains(&news, line)
+        });
+        news
     }
     fn version(&self) -> String {
         disguise(&self.exe).unwrap().0.to_string()
@@ -309,13 +352,30 @@ impl World {
     }
     /// Two more normal starts: only this version, no more messages, nothing left behind.
     fn is_calm(&mut self, version: &str) {
-        for _ in 0..2 {
+        let mut starts = 0;
+        // A virus scanner may hold what is to be removed; then the start after that removes it.
+        while starts < 2 || (!self.only_the_program() && starts < 20) {
             let news = self.run("");
             assert_eq!(news, window_and_close(version, ""), "{}", self.state());
+            starts += 1;
         }
         assert_eq!(self.version(), version);
         assert!(self.only_the_program(), "{:?}", self.files());
         assert!(!self.state().contains("\"change\": {"), "{}", self.state());
+    }
+}
+
+/// A program that has just ended can still be open for a moment, for example in a virus scanner.
+fn overwrite(program: &Path, contents: &[u8]) {
+    wait_until("the program can be written to", || {
+        fs::write(program, contents).is_ok()
+    });
+}
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < PATIENCE, "waiting for {what}");
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -357,6 +417,26 @@ const TESTS: &[Test] = &[
         "goes_back_while_the_new_version_runs_twice",
         goes_back_while_the_new_version_runs_twice,
     ),
+    ("started_by_its_short_name", started_by_its_short_name),
+    ("dies_after_its_first_picture", dies_after_its_first_picture),
+    ("proves_itself_by_running", proves_itself_by_running),
+    (
+        "repaired_version_after_a_crash",
+        repaired_version_after_a_crash,
+    ),
+    (
+        "slow_version_gets_a_second_chance",
+        slow_version_gets_a_second_chance,
+    ),
+    (
+        "locked_file_is_not_the_fault_of_the_version",
+        locked_file_is_not_the_fault_of_the_version,
+    ),
+    (
+        "hidden_argument_used_by_others",
+        hidden_argument_used_by_others,
+    ),
+    ("names_owned_by_somebody_else", names_owned_by_somebody_else),
     ("waits_for_other_windows", waits_for_other_windows),
     (
         "does_not_wait_for_a_lingering_process",
@@ -449,14 +529,23 @@ fn goes_back_when_the_new_version_fails() {
     ];
     for (links, behaviour) in behaviours {
         let mut w = World::new(links);
-        w.trial = if behaviour == "hang" { 1 } else { 25 };
+        let usual = w.trial;
+        if behaviour == "hang" {
+            w.trial = 1;
+        }
         w.stage(1, NEW, &program(NEW, behaviour));
         assert_eq!(w.run(""), window_and_close(OLD, WENT_BACK), "{behaviour}");
         assert_eq!(w.version(), OLD);
         assert!(w.only_the_program(), "{behaviour}: {:?}", w.files());
-        w.trial = 25;
-        // The same version is not tried again, the next one is.
+        w.trial = usual;
         w.stage(2, NEW, &program(NEW, "ok"));
+        if behaviour == "hang" {
+            // Perhaps the PC was only busy: tried once more, see `slow_version_gets_a_second_chance`.
+            w.run("");
+            w.is_calm(NEW);
+            continue;
+        }
+        // The same version is not tried again, the next one is.
         w.is_calm(OLD);
         w.stage(3, "0.3.1", &program("0.3.1", "ok"));
         w.run("");
@@ -585,7 +674,7 @@ fn two_bad_starts_without_the_old_process() {
         w.run("Started@0.2.0");
         w.run("");
         fs::remove_file(w.beside(".previous.exe")).unwrap();
-        fs::write(&w.exe, program(NEW, "ok")).unwrap();
+        overwrite(&w.exe, &program(NEW, "ok"));
         w.run("");
         w.is_calm(NEW);
     }
@@ -594,28 +683,178 @@ fn two_bad_starts_without_the_old_process() {
 fn goes_back_while_the_new_version_runs_twice() {
     for links in [true, false] {
         let mut w = World::new(links);
-        w.trial = 3;
-        w.stage(1, NEW, &program(NEW, "hang"));
+        w.stage(1, NEW, &program(NEW, "hang, then crash"));
         let mut old = w.spawn();
-        let start = Instant::now();
-        // Without hard links there is a moment without the program.
-        while disguise(&w.exe).is_none_or(|(v, _)| v.to_string() != NEW) {
-            assert!(start.elapsed() < Duration::from_secs(20));
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        w.wait_for("0.3.0 hangs");
         // The user is impatient and clicks again; this one hangs, too, and nobody ends it.
         let mut second = w.spawn();
+        w.wait_for("0.3.0 hangs");
+        fs::write(w.dir.path().join("crash now"), "").unwrap();
+        w.wait_for("0.2.0 window [] went back from 0.3.0");
         old.wait().unwrap();
-        let news = w.news();
-        assert_eq!(news[0], "0.2.0 window [] went back from 0.3.0");
         assert_eq!(w.version(), OLD);
         assert!(second.try_wait().unwrap().is_none());
         second.kill().unwrap();
         second.wait().unwrap();
         w.settle();
-        w.trial = 25;
+        w.news();
         w.is_calm(OLD);
     }
+}
+
+fn started_by_its_short_name() {
+    let mut w = World::called("FasterFileExplorer (1).exe", true);
+    let mut buffer = vec![0u16; 1024];
+    // SAFETY: the buffer is passed with its length.
+    let len =
+        unsafe { GetShortPathNameW(&HSTRING::from(w.exe.as_path()), Some(&mut buffer)) as usize };
+    let short = PathBuf::from(String::from_utf16_lossy(&buffer[..len]));
+    if short.file_name() == w.exe.file_name() || len == 0 {
+        println!("     skipped: this drive has no short names");
+        return;
+    }
+    // The state has to be found under both names: two bad starts count together.
+    w.stage(1, NEW, &program(NEW, "crash"));
+    w.run("Started@0.2.0");
+    assert_eq!(w.run_program(&short, ""), Vec::<String>::new());
+    let news = w.run("");
+    assert!(contains(&news, &window(OLD, WENT_BACK)), "{news:?}");
+    w.is_calm(OLD);
+}
+
+fn dies_after_its_first_picture() {
+    for links in [true, false] {
+        let mut w = World::new(links);
+        w.stage(1, NEW, &program(NEW, "crash later"));
+        let news = w.run("");
+        assert!(contains(&news, &window(NEW, UPDATED)), "{news:?}");
+        // Not proved yet, so the way back is still open.
+        assert_eq!(
+            disguise(&w.beside(".previous.exe")).unwrap().0.to_string(),
+            OLD
+        );
+        w.run("");
+        let news = w.run("");
+        assert!(contains(&news, &window(OLD, WENT_BACK)), "{news:?}");
+        w.is_calm(OLD);
+    }
+}
+
+fn proves_itself_by_running() {
+    let mut w = World::new(true);
+    w.probation = 0;
+    let stays = w.dir.path().join("window stays");
+    fs::write(&stays, "").unwrap();
+    w.stage(1, NEW, &program(NEW, "ok"));
+    let mut old = w.spawn();
+    old.wait().unwrap();
+    wait_until("the proof", || {
+        let state = w.state();
+        !state.contains("\"change\": {") && state.contains("\"leftovers\": true")
+    });
+    fs::remove_file(&stays).unwrap();
+    w.settle();
+    w.news();
+    w.is_calm(NEW);
+}
+
+/// The version dies when it has already proved itself. The repaired one has been downloaded in the short time it ran.
+fn repaired_version_after_a_crash() {
+    let mut w = World::new(true);
+    w.stage(1, NEW, &program(NEW, "crash later"));
+    w.run("");
+    fs::write(w.ours("state.json"), "{}").unwrap();
+    fs::remove_file(w.beside(".previous.exe")).unwrap();
+    w.stage(2, "0.3.1", &program("0.3.1", "ok"));
+    w.run("");
+    w.is_calm("0.3.1");
+
+    // Or while it has not: then the old version comes back and installs the repaired one.
+    let mut w = World::new(true);
+    w.stage(1, NEW, &program(NEW, "crash later"));
+    w.run("");
+    w.stage(2, "0.3.1", &program("0.3.1", "ok"));
+    w.run("");
+    let news = w.run("");
+    assert!(contains(&news, &window(OLD, WENT_BACK)), "{news:?}");
+    w.run("");
+    w.is_calm("0.3.1");
+}
+
+fn slow_version_gets_a_second_chance() {
+    let mut w = World::new(true);
+    w.stage(1, NEW, &program(NEW, "hang"));
+    w.trial = 1;
+    for _ in 0..2 {
+        assert_eq!(w.run(""), window_and_close(OLD, WENT_BACK));
+        assert_eq!(w.version(), OLD);
+    }
+    w.trial = PATIENCE.as_secs() as u32;
+    w.is_calm(OLD);
+    assert!(w.state().contains("\"refused\": [\n    \"0.3.0\""));
+}
+
+/// Something holds the program longer than anybody waits, at more starts than a crashing version would get.
+fn locked_file_is_not_the_fault_of_the_version() {
+    let mut w = World::new(true);
+    w.stage(1, NEW, &program(NEW, "ok"));
+    let lock = w.dir.path().join("lock while replacing");
+    fs::write(&lock, "").unwrap();
+    for _ in 0..4 {
+        assert_eq!(w.run(""), window_and_close(OLD, ""));
+        assert!(w.only_the_program(), "{:?}", w.files());
+        assert!(w.state().contains("\"paused\": 1"), "{}", w.state());
+        assert!(!w.state().contains("\"change\": {"), "{}", w.state());
+    }
+    fs::remove_file(&lock).unwrap();
+    w.run("");
+    w.is_calm(NEW);
+
+    // After such a failure there is a pause, so that not every start is slow.
+    let mut w = World::new(true);
+    w.stage(1, NEW, &program(NEW, "ok"));
+    // Without short names, as the program itself writes it.
+    let path = w.exe.canonicalize().unwrap();
+    let path = serde_json::to_string(path.to_str().unwrap().trim_start_matches(r"\\?\")).unwrap();
+    let state = |paused: u64| format!(r#"{{"installs":[{{"exe":{path},"paused":{paused}}}]}}"#);
+    let now = fx_update::state::now();
+    w.pause = 3600;
+    fs::write(w.ours("state.json"), state(now - 60)).unwrap();
+    assert_eq!(w.run(""), window_and_close(OLD, ""));
+    // The pause is over, or the clock was wrong.
+    for paused in [now - 3700, now + 1_000_000] {
+        overwrite(&w.exe, &program(OLD, "ok"));
+        w.stage(1, NEW, &program(NEW, "ok"));
+        fs::write(w.ours("state.json"), state(paused)).unwrap();
+        w.run("");
+        w.is_calm(NEW);
+    }
+}
+
+fn hidden_argument_used_by_others() {
+    let mut w = World::new(true);
+    w.stage(1, NEW, &program(NEW, "ok"));
+    let mut command = w.command(&w.exe.clone(), "");
+    command.arg(format!("--update-trial={}", "a".repeat(32)));
+    w.launch(command).wait().unwrap();
+    w.settle();
+    assert_eq!(w.news(), ["0.2.0 window []", "0.2.0 closed"]);
+    w.run("");
+    w.is_calm(NEW);
+}
+
+/// Another program of the user can stop updates this way, but nothing worse.
+fn names_owned_by_somebody_else() {
+    let mut w = World::new(true);
+    w.stage(1, NEW, &program(NEW, "ok"));
+    let name = HSTRING::from(format!("Local\\{}-window", w.scope));
+    // SAFETY: valid name; the handle is closed below.
+    let handle = unsafe { CreateEventW(None, true, false, &name) }.unwrap();
+    assert_eq!(w.run(""), window_and_close(OLD, ""));
+    // SAFETY: from above and not used any more.
+    unsafe { CloseHandle(handle) }.unwrap();
+    w.run("");
+    w.is_calm(NEW);
 }
 
 fn waits_for_other_windows() {
@@ -643,23 +882,16 @@ fn does_not_wait_for_a_lingering_process() {
         let lingers = w.dir.path().join("process lingers");
         fs::write(&lingers, "").unwrap();
         let mut first = w.spawn();
-        while !w.news().contains(&"0.2.0 closed".to_owned()) {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        w.wait_for("0.2.0 closed");
         w.stage(1, NEW, &program(NEW, "ok"));
         let mut second = w.spawn();
         let wanted = r#"0.3.0 window [] updated to 0.3.0 ["First", "Second"]"#;
-        let mut news = Vec::new();
-        while !contains(&news, "0.3.0 closed") {
-            news.extend(w.wait_for_news());
-        }
+        let news = w.wait_for("0.3.0 closed");
         assert!(contains(&news, wanted), "{news:?}");
         second.wait().unwrap();
         // The old program is still running, so it cannot be deleted yet. That must disturb nothing.
         let mut third = w.spawn();
-        while !w.news().contains(&"0.3.0 closed".to_owned()) {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        w.wait_for("0.3.0 closed");
         assert!(first.try_wait().unwrap().is_none());
         fs::remove_file(&lingers).unwrap();
         first.wait().unwrap();
@@ -672,6 +904,18 @@ fn does_not_wait_for_a_lingering_process() {
 
 fn foreign_files_are_not_touched() {
     for end in [".previous.exe", ".new.exe"] {
+        // A folder, and a second name of some other program.
+        let mut w = World::new(true);
+        w.stage(1, NEW, &program(NEW, "ok"));
+        fs::create_dir(w.beside(end)).unwrap();
+        assert_eq!(w.run(""), window_and_close(OLD, ""));
+        fs::remove_dir(w.beside(end)).unwrap();
+        let other = w.dir.path().join("other.exe");
+        fs::write(&other, program("9.9.9", "ok")).unwrap();
+        fs::hard_link(&other, w.beside(end)).unwrap();
+        assert_eq!(w.run(""), window_and_close(OLD, ""));
+        assert!(w.beside(end).exists() && other.exists());
+
         let mut w = World::new(true);
         w.stage(1, NEW, &program(NEW, "ok"));
         let mine = w.beside(end);
@@ -892,7 +1136,7 @@ fn replaced_by_the_user_meanwhile() {
     let mut w = World::new(true);
     w.stage(1, NEW, &program(NEW, "ok"));
     w.run("Copied@0.2.0");
-    fs::write(&w.exe, program("0.5.0", "ok")).unwrap();
+    overwrite(&w.exe, &program("0.5.0", "ok"));
     w.is_calm("0.5.0");
 }
 

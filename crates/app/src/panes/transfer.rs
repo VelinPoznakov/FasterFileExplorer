@@ -3,6 +3,7 @@ use super::ops::{self, OpInner, toast};
 use super::{input, merge};
 use crate::state::App;
 use fx_core::Location;
+use fx_core::i18n::{tr, trf, trn};
 use fx_core::location::same_path;
 use fx_core::ops::OpRequest;
 use fx_shell::clipboard;
@@ -57,7 +58,20 @@ pub fn what<P: AsRef<Path>>(paths: &[P]) -> String {
                 |n| n.to_string_lossy().into_owned(),
             )
         }
-        many => format!("{} items", fx_core::format::count(many.len() as u64)),
+        many => trn(many.len() as u64, "{n} item", "{n} items", &[]),
+    }
+}
+
+/// Name of an operation: with the name of the only item, or with the number of items.
+pub fn label_for<P: AsRef<Path>>(
+    paths: &[P],
+    name: &'static str,
+    one: &'static str,
+    many: &'static str,
+) -> String {
+    match paths {
+        [_] => trf(name, &[("name", &what(paths))]),
+        _ => trn(paths.len() as u64, one, many, &[]),
     }
 }
 
@@ -103,9 +117,9 @@ pub fn copy(app: &mut App, cut: bool) {
         return;
     }
     if *app.pane().location() == Location::RecycleBin {
-        app.push(toast(
+        app.push(toast(tr(
             "Restore items of the Recycle Bin before copying them.",
-        ));
+        )));
         return;
     }
     put_files(app, &paths, cut);
@@ -139,7 +153,9 @@ pub fn target_folder(app: &mut App) -> Option<PathBuf> {
         .filter(|d| !super::loader::is_server(d))
         .map(Path::to_path_buf);
     if dir.is_none() {
-        app.push(toast("Items can't be created here. Open a folder first."));
+        app.push(toast(tr(
+            "Items can't be created here. Open a folder first.",
+        )));
     }
     dir
 }
@@ -178,7 +194,12 @@ pub fn paste_shortcut(app: &mut App) {
 }
 
 pub fn link(app: &mut App, targets: Vec<PathBuf>, dest_dir: PathBuf) {
-    let label = format!("Create shortcut to {}", what(&targets));
+    let label = label_for(
+        &targets,
+        "Create shortcut to {name}",
+        "Create shortcut to {n} item",
+        "Create shortcut to {n} items",
+    );
     let inner = OpInner::for_pane(app.pane().id);
     ops::start(
         app,
@@ -190,8 +211,8 @@ pub fn link(app: &mut App, targets: Vec<PathBuf>, dest_dir: PathBuf) {
 
 pub fn extract(app: &mut App, zip: PathBuf, dest_dir: PathBuf, entries: Option<Vec<String>>) {
     let label = match &entries {
-        Some(e) => format!("Extract {}", what(e)),
-        None => format!("Extract {}", what(&[&zip])),
+        Some(e) => label_for(e, "Extract {name}", "Extract {n} item", "Extract {n} items"),
+        None => trf("Extract {name}", &[("name", &what(&[&zip]))]),
     };
     let inner = OpInner::for_pane(app.pane().id);
     ops::start(
@@ -221,7 +242,7 @@ pub fn transfer(app: &mut App, sources: Vec<PathBuf>, dest_dir: PathBuf, kind: T
         .filter(|p| !fx_core::location::is_same_or_inside(&dest_dir, p))
         .collect();
     if sources.len() < before {
-        app.push(toast("A folder can't be copied or moved into itself."));
+        app.push(toast(tr("A folder can't be copied or moved into itself.")));
     }
     let moving = kind != Transfer::Copy;
     if moving {
@@ -231,11 +252,11 @@ pub fn transfer(app: &mut App, sources: Vec<PathBuf>, dest_dir: PathBuf, kind: T
     if sources.is_empty() {
         return;
     }
-    let label = format!(
-        "{} {}",
-        if moving { "Move" } else { "Copy" },
-        what(&sources)
-    );
+    let label = if moving {
+        label_for(&sources, "Move {name}", "Move {n} item", "Move {n} items")
+    } else {
+        label_for(&sources, "Copy {name}", "Copy {n} item", "Copy {n} items")
+    };
     // Copying within a folder makes "name - Copy"; anywhere else name conflicts are the user's decision.
     let keep_both = !moving && sources.iter().all(in_dest);
     let request = if moving {

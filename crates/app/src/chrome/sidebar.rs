@@ -9,9 +9,7 @@ use super::widgets::{self, IconButton, MenuItem, menu_separator};
 use crate::pictures::Pic;
 use crate::state::App;
 use crate::{Action, panes};
-use eframe::egui::{
-    self, Id, Popup, Rect, Response, Sense, Stroke, Ui, accesskit::Role, pos2, vec2,
-};
+use eframe::egui::{self, Id, Rect, Response, Sense, Stroke, Ui, accesskit::Role, pos2, vec2};
 use fx_core::Location;
 use fx_core::i18n::{msg, tr, trf, trn};
 use fx_core::location::same_path;
@@ -22,6 +20,15 @@ use std::sync::Arc;
 /// Drop destinations that are not folders (the last component is what the drag hint shows). `intercept_drops` turns them into the right action before anything runs.
 const DROP_ON_BIN: &str = "shell:bin\\Recycle Bin";
 const DROP_ON_PINS: &str = "shell:pins\\Pinned folders";
+
+/// What the drag hint says about these two.
+pub fn drop_name(dest: &Path) -> Option<&'static str> {
+    match dest.to_str()? {
+        DROP_ON_BIN => Some(tr("Recycle Bin")),
+        DROP_ON_PINS => Some(tr("Pinned folders")),
+        _ => None,
+    }
+}
 
 pub struct Sidebar {
     tree: Tree,
@@ -692,7 +699,7 @@ fn eject_button(ui: &Ui, app: &mut App, t: &Theme, row: &Row, rect: Rect) -> boo
 
 fn row_menu(app: &mut App, t: &Theme, row: &Row, resp: &Response) {
     let Some(loc) = row.location() else { return };
-    Popup::context_menu(resp).show(|ui| {
+    widgets::context_menu(resp, |ui| {
         if MenuItem::new(Icon::Folder, tr("Open"))
             .show(ui, t)
             .clicked()

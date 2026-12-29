@@ -264,6 +264,11 @@ fn find(ext: &str) -> Option<(Pic, &'static str)> {
     KINDS.get(std::str::from_utf8(buf).ok()?).copied()
 }
 
+/// Programs are likely to rely on this extension.
+pub fn is_known(ext: &str) -> bool {
+    find(ext).is_some()
+}
+
 pub fn picture(ext: &str) -> Pic {
     find(ext).map_or(Pic::File, |(pic, _)| pic)
 }

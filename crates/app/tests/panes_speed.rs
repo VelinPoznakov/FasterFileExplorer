@@ -166,9 +166,17 @@ fn wheel(t: &mut T, lines: f32) {
 
 fn synthetic(count: usize) -> Vec<Entry> {
     let exts = ["txt", "jpg", "rs", "pdf", "zip", "mp4"];
+    // Names that never fit cost the most.
+    let more = match std::env::var_os("LONG_NAMES") {
+        Some(_) => {
+            " with a name that is far too long for any column of any view, on any screen".repeat(2)
+        }
+        None => String::new(),
+    };
     let entry = |i: usize| {
         let number = i * 7919 % count;
-        let name = format!("Some file number {number} of many.{}", exts[i % exts.len()]);
+        let ext = exts[i % exts.len()];
+        let name = format!("Some file number {number} of many{more}.{ext}");
         let modified = 133_000_000_000_000_000 + i as u64 * 10_000_000_000;
         Entry::new(name.as_ref(), 0x20, i as u64 * 1000, modified, 0)
     };
@@ -189,7 +197,8 @@ fn with_entries(count: usize) -> (T, tempfile::TempDir) {
     println!("first sorted view after {:.1} ms", ms(begin.elapsed()));
     let used = IN_USE.load(Relaxed).saturating_sub(before);
     println!("memory of entries and view: {:.1} MB", used as f64 / 1e6);
-    assert!(used < count * 250);
+    let long = std::env::var_os("LONG_NAMES").is_some();
+    assert!(long || used < count * 250);
     t.events.push(Event::PointerMoved((SIZE / 2.0).to_pos2()));
     (t, dir)
 }
@@ -345,6 +354,63 @@ fn real_folders() {
             "{count:>6} files: first rows after {:.1} ms, all after {:.1} ms, longest frame {:.2} ms",
             ms(first),
             ms(all),
+            ms(longest)
+        );
+    }
+}
+
+/// Our own engine moves files into the folder on screen, which already has some.
+#[test]
+#[ignore = "measurement"]
+fn moving_into_the_folder_on_screen() {
+    const MOVED: usize = 5000;
+    for there in [100, 20_000] {
+        let root = tempfile::tempdir().unwrap();
+        let (from, to) = (root.path().join("from"), root.path().join("to"));
+        std::fs::create_dir(&from).unwrap();
+        std::fs::create_dir(&to).unwrap();
+        for i in 0..there {
+            std::fs::write(to.join(format!("old {i}.txt")), "").unwrap();
+        }
+        let sources: Vec<_> = (0..MOVED)
+            .map(|i| from.join(format!("new {i}.txt")))
+            .collect();
+        for s in &sources {
+            std::fs::write(s, "x").unwrap();
+        }
+        let mut t = T::open(&to);
+        t.steps(30);
+        let begin = Instant::now();
+        t.app.push(Action::Drop {
+            paths: sources,
+            dest: to.clone(),
+            action: fx_shell::drag::DropAction::Move,
+        });
+        t.steps(2);
+        let (mut refreshes, mut last) = (0, t.app.pane().entries.clone());
+        let (mut engine, mut longest) = (Duration::ZERO, Duration::ZERO);
+        loop {
+            let frame = Instant::now();
+            t.step();
+            longest = longest.max(frame.elapsed());
+            if !Arc::ptr_eq(&last, &t.app.pane().entries) {
+                refreshes += 1;
+                last = t.app.pane().entries.clone();
+            }
+            if engine.is_zero() && fx_app::panes::working(&t.app) == 0 {
+                engine = begin.elapsed();
+            }
+            if !engine.is_zero() && last.len() == there + MOVED {
+                break;
+            }
+            assert!(begin.elapsed().as_secs() < 60, "{} listed", last.len());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        println!(
+            "{MOVED} files into a folder with {there}: engine done after {:.0} ms, all listed after {:.0} ms, {refreshes} \
+             refreshes, longest frame {:.1} ms",
+            ms(engine),
+            ms(begin.elapsed()),
             ms(longest)
         );
     }

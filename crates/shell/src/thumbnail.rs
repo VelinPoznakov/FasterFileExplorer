@@ -3,6 +3,7 @@
 //! a jam in it slows down every program.
 mod document;
 
+use crate::helper::Outcome;
 use crate::images::Image;
 use fx_core::entry::{ATTR_OFFLINE, ATTR_RECALL_ON_DATA_ACCESS, ATTR_RECALL_ON_OPEN};
 use image::metadata::Orientation;
@@ -38,12 +39,31 @@ fn is_picture(ext: &str) -> bool {
 
 /// Picture fitted into `px` x `px`, never enlarged. `stopped` is asked between the steps.
 pub fn load(path: &Path, px: u32, stopped: &dyn Fn() -> bool) -> Option<Image> {
-    let ext = path.extension()?.to_str()?;
+    match try_load(path, px, stopped) {
+        Outcome::Done(image) => image,
+        Outcome::Later => None,
+    }
+}
+
+/// Like `load`, but tells when it may be worth trying again.
+pub(crate) fn try_load(path: &Path, px: u32, stopped: &dyn Fn() -> bool) -> Outcome {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     if !is_supported(ext) || px == 0 {
-        return None;
+        return Outcome::Done(None);
     }
     let path = crate::util::disk_path(path);
-    let (mut file, size) = open(&path)?;
+    if is_picture(ext) || document::is_document(ext) {
+        return Outcome::Done(decode_file(&path, ext, px, stopped));
+    }
+    match open(&path) {
+        Some((file, _)) => crate::helper::preview(&path, file, px, stopped),
+        None => Outcome::Done(None),
+    }
+}
+
+/// Pictures, and documents that contain one.
+fn decode_file(path: &Path, ext: &str, px: u32, stopped: &dyn Fn() -> bool) -> Option<Image> {
+    let (mut file, size) = open(path)?;
     if document::is_document(ext) {
         let data = document::thumbnail(file)?;
         return if stopped() {
@@ -51,9 +71,6 @@ pub fn load(path: &Path, px: u32, stopped: &dyn Fn() -> bool) -> Option<Image> {
         } else {
             from_memory(&data, px, stopped)
         };
-    }
-    if !is_picture(ext) {
-        return crate::helper::preview(&path, file, px, stopped);
     }
     if size > MAX_FILE {
         return None;
