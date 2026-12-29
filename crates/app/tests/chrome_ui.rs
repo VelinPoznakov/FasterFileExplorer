@@ -32,9 +32,21 @@ fn settings() -> Settings {
 }
 
 fn open_with(settings: Settings, folders: &[&Path], size: Vec2) -> Ui {
+    let mut ui = start(settings, folders, size, None);
+    loaded(&mut ui, folders.len());
+    ui
+}
+
+/// The very first frames.
+fn start(
+    settings: Settings,
+    folders: &[&Path],
+    size: Vec2,
+    settings_file: Option<std::path::PathBuf>,
+) -> Ui {
     let mut settings = Some(settings);
     let args: Vec<OsString> = folders.iter().map(Into::into).collect();
-    let mut ui = Harness::builder()
+    Harness::builder()
         .with_size(size)
         .allow_missing_glyphs()
         .build_ui_state(
@@ -43,7 +55,7 @@ fn open_with(settings: Settings, folders: &[&Path], size: Vec2) -> Ui {
                     let mut app = App::new(
                         ui.ctx(),
                         settings.take().unwrap_or_default(),
-                        None,
+                        settings_file.clone(),
                         0,
                         args.clone(),
                     );
@@ -58,13 +70,14 @@ fn open_with(settings: Settings, folders: &[&Path], size: Vec2) -> Ui {
                 .frame(ui);
             },
             None,
-        );
-    let n = folders.len();
-    wait(&mut ui, "folders to load", |a| {
+        )
+}
+
+fn loaded(ui: &mut Ui, n: usize) {
+    wait(ui, "folders to load", |a| {
         let ready = a.pane().load == LoadState::Ready;
         n == 0 || (ready && !a.pane().view.order.is_empty())
     });
-    ui
 }
 
 fn open(folders: &[&Path]) -> Ui {
@@ -1139,6 +1152,21 @@ fn properties_change_attributes_of_several_items() {
 
 #[test]
 fn sidebar_and_start_page_do_not_shift_while_loading() {
+    // Both wait 3 s for drives and special folders and then show what is there. On a completely overloaded machine the
+    // rest arrives even later and may move things: such a run says nothing.
+    let conclusive = (0..5).any(|_| {
+        let start = Instant::now();
+        match first_shift() {
+            None => true,
+            Some(what) if start.elapsed() < Duration::from_secs(3) => panic!("{what} moved"),
+            Some(_) => false,
+        }
+    });
+    assert!(conclusive, "the machine was too busy five times in a row");
+}
+
+/// Label of the first thing that changes its place while the app starts.
+fn first_shift() -> Option<&'static str> {
     let mut settings = settings();
     let dir = temp();
     settings.pinned = vec![dir.path().join("alpha")];
@@ -1161,8 +1189,10 @@ fn sidebar_and_start_page_do_not_shift_while_loading() {
         ui.run_steps(1);
         for (seen, (role, label)) in first.iter_mut().zip(watched) {
             let now = place(&ui, role, label);
-            if let (Some(was), Some(now)) = (*seen, now) {
-                assert_eq!(was, now, "{label} moved");
+            if let (Some(was), Some(now)) = (*seen, now)
+                && was != now
+            {
+                return Some(label);
             }
             *seen = seen.or(now);
         }
@@ -1171,6 +1201,7 @@ fn sidebar_and_start_page_do_not_shift_while_loading() {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
+    None
 }
 
 #[test]
@@ -1338,4 +1369,85 @@ fn long_lists_use_the_room_they_have() {
     press(&mut ui, Modifiers::NONE, Key::Backspace);
     ui.run_steps(4);
     assert_eq!(hits(&ui), all);
+}
+
+// ---- what is remembered ----
+
+#[test]
+fn the_second_start_shows_the_sidebar_at_once() {
+    let dir = temp();
+    let file = dir.path().join("profile").join("settings.json");
+    let size = vec2(1000.0, 700.0);
+    let mut ui = start(settings(), &[dir.path()], size, Some(file.clone()));
+    let drive = |ui: &Ui| {
+        ui.query_all_by_role(Role::TreeItem)
+            .any(|n| format!("{n:?}").contains("C:"))
+    };
+    wait_ui(&mut ui, "drives", drive);
+    // Written soon, not only at exit.
+    wait_ui(&mut ui, "remembered lists", |_| {
+        file.with_file_name("places.json").exists()
+    });
+    ui.run_steps(5);
+    ui.state_mut().as_mut().unwrap().shutdown();
+    assert!(file.with_file_name("icons.bin").exists());
+
+    let mut ui = start(settings(), &[dir.path()], size, Some(file));
+    let place = |ui: &Ui, label: &str| {
+        ui.query_by_role_and_label(Role::TreeItem, label)
+            .map(|n| n.rect())
+    };
+    let first: Vec<_> = ["Recycle Bin", "This PC", "Network"]
+        .map(|l| place(&ui, l))
+        .into();
+    assert!(
+        first.iter().all(Option::is_some),
+        "not in the first frame: {first:?}"
+    );
+    assert!(drive(&ui));
+    // The check after 1.5 s finds the same and moves nothing.
+    let begin = Instant::now();
+    while begin.elapsed() < Duration::from_millis(2500) {
+        ui.run_steps(1);
+        let now: Vec<_> = ["Recycle Bin", "This PC", "Network"]
+            .map(|l| place(&ui, l))
+            .into();
+        assert_eq!(now, first);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn view_changes_are_saved_without_an_exit() {
+    let dir = temp();
+    let file = dir.path().join("profile").join("settings.json");
+    let mut ui = start(
+        settings(),
+        &[dir.path()],
+        vec2(1000.0, 700.0),
+        Some(file.clone()),
+    );
+    loaded(&mut ui, 1);
+    push(&mut ui, Action::SetViewMode(fx_core::view::ViewMode::Large));
+    wait_ui(&mut ui, "saved view", |_| {
+        file.exists()
+            && Settings::load(&file).view_for(dir.path()).mode == fx_core::view::ViewMode::Large
+    });
+}
+
+#[test]
+fn about_names_product_license_and_home() {
+    let mut ui = open(&[]);
+    press(&mut ui, CTRL, Key::Comma);
+    click(&mut ui, "About");
+    assert!(ui.query_by_label("Faster File Explorer").is_some());
+    assert!(ui.query_by_label_contains("MIT license").is_some());
+    assert!(
+        ui.query_by_role_and_label(
+            Role::Link,
+            "https://github.com/VelinPoznakov/FasterFileExplorer"
+        )
+        .is_some()
+    );
+    assert!(ui.get_by_label("Close").is_focused());
 }

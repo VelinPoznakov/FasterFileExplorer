@@ -9,7 +9,7 @@ license.workspace = true
 name = "fx_app"
 
 [[bin]]
-name = "NewFileExplorer"
+name = "FasterFileExplorer"
 path = "src/main.rs"
 
 [dependencies]

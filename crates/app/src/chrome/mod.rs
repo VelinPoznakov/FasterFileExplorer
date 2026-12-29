@@ -18,6 +18,7 @@ mod ops_panel;
 mod palette;
 mod places;
 mod properties;
+mod remember;
 mod search;
 mod sidebar;
 mod sidepane;
@@ -42,10 +43,13 @@ use eframe::egui::{self, ViewportCommand};
 use fx_core::Location;
 use fx_core::location::{is_same_or_inside, same_path};
 use fx_core::settings::{Settings, SidePane};
-use std::path::PathBuf;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use theme::SystemLook;
 use worker::{Job, Poll, take};
+
+/// How often unannounced changes of the settings are looked for.
+const COMPARE_EVERY: Duration = Duration::from_secs(3);
 
 /// A running shell call.
 struct Call {
@@ -83,6 +87,12 @@ pub struct ChromeState {
     calls: Vec<Call>,
     pin_job: Option<Job<Vec<PathBuf>>>,
     settings_dirty: bool,
+    /// Settings as last written or read, to notice changes nobody announced (columns, views of folders).
+    saved_settings: Settings,
+    compared_at: Instant,
+    /// Lists in the file for the next start.
+    remembered: Option<remember::Remembered>,
+    remember_job: Option<Job<()>>,
     save_job: Option<Job<Result<(), String>>>,
     /// Drives, Recycle Bin and folder tree may have changed.
     refresh_places: bool,
@@ -97,13 +107,16 @@ pub struct ChromeState {
 }
 
 impl ChromeState {
-    pub fn new(ctx: &egui::Context, settings: &Settings) -> Self {
+    /// `settings_file` tells where the lists of the last run are.
+    pub fn new(ctx: &egui::Context, settings: &Settings, settings_file: Option<&Path>) -> Self {
         fonts::install(ctx);
         let system = SystemLook::read();
         let theme = Theme::new(settings, system);
         theme::apply(ctx, &theme, settings.compact);
-        let mut places = places::Places::default();
-        places.load_all(ctx);
+        // The window geometry is stored at the first exit, so without one this is the first start.
+        let seed_pins = settings.pinned.is_empty() && settings.window.is_none();
+        let remembered = settings_file.and_then(remember::Remembered::load);
+        let places = places::Places::new(remembered.clone(), seed_pins);
         Self {
             theme,
             system,
@@ -128,11 +141,14 @@ impl ChromeState {
             calls: Vec::new(),
             pin_job: None,
             settings_dirty: false,
+            saved_settings: settings.clone(),
+            compared_at: Instant::now(),
+            remembered,
+            remember_job: None,
             save_job: None,
             refresh_places: false,
             noted: None,
-            // The window geometry is stored at the first exit, so without one this is the first start.
-            seed_pins: settings.pinned.is_empty() && settings.window.is_none(),
+            seed_pins,
             open_folder_palette: false,
             window_focused: true,
             captured: false,
@@ -219,6 +235,7 @@ pub fn pump(ctx: &egui::Context, app: &mut App) {
     if app.chrome.places.pump(ctx) {
         seed_pins(app);
     }
+    remember_places(ctx, app);
     app.chrome.sidebar.pump();
     address::pump(ctx, app);
     menu::pump(app);
@@ -259,6 +276,51 @@ fn system_changes(ctx: &egui::Context, app: &mut App) {
             .refresh_if_old(ctx, Duration::from_secs(10));
     }
     app.chrome.window_focused = focused;
+}
+
+/// Keep the lists for the next start, when more than the free space has changed.
+fn remember_places(ctx: &egui::Context, app: &mut App) {
+    take(&mut app.chrome.remember_job);
+    if app.chrome.remember_job.is_some() || !app.chrome.places.take_changed() {
+        return;
+    }
+    let (Some(file), Some(now)) = (app.settings_file.clone(), app.chrome.places.remembered())
+    else {
+        return;
+    };
+    let old = app.chrome.remembered.as_ref();
+    if old.is_none_or(|old| old.differs_notably(&now)) {
+        app.chrome.remembered = Some(now.clone());
+        app.chrome.remember_job = Some(Job::spawn(ctx, "remember", move |_| {
+            // Only costs some speed at the next start.
+            let _ = now.save(&file);
+        }));
+    }
+}
+
+/// At exit: the last numbers and the icons.
+fn remember_at_exit(app: &mut App) {
+    if let Some(job) = app.chrome.remember_job.take() {
+        job.wait();
+    }
+    let Some(file) = app.settings_file.clone() else {
+        return;
+    };
+    if let Some(now) = app.chrome.places.remembered()
+        && app.chrome.remembered.as_ref() != Some(&now)
+    {
+        let _ = now.save(&file);
+    }
+    if let Some(icons) = app.images.new_lasting() {
+        let _ = remember::save_icons(&file, &icons);
+    }
+}
+
+pub use remember::unix_now;
+
+/// Icons of the last run, for the first frame.
+pub fn remembered_icons(settings_file: &Path) -> Vec<remember::Icon> {
+    remember::load_icons(settings_file)
 }
 
 /// Very first start: take over the folders pinned in Explorer.
@@ -328,15 +390,29 @@ fn save_when_dirty(ctx: &egui::Context, app: &mut App) {
             .toasts
             .add(format!("Could not save settings: {e}"), true, None);
     }
+    notice_changes(app);
     if !app.chrome.settings_dirty || app.chrome.save_job.is_some() {
         return;
     }
     app.chrome.settings_dirty = false;
+    app.chrome.saved_settings = app.settings.clone();
     if let Some(file) = app.settings_file.clone() {
         let settings = app.settings.clone();
         app.chrome.save_job = Some(Job::spawn(ctx, "save", move |_| {
             settings.save(&file).map_err(|e| e.to_string())
         }));
+    }
+}
+
+/// Widths of columns and views of folders change without telling us; look every few seconds, but only in frames that are
+/// drawn anyway.
+fn notice_changes(app: &mut App) {
+    if app.settings_file.is_none() || app.chrome.compared_at.elapsed() < COMPARE_EVERY {
+        return;
+    }
+    app.chrome.compared_at = Instant::now();
+    if app.settings != app.chrome.saved_settings {
+        app.chrome.settings_dirty = true;
     }
 }
 
@@ -353,7 +429,7 @@ fn close_request(ctx: &egui::Context, app: &mut App) {
 }
 
 fn update_title(ctx: &egui::Context, app: &mut App) {
-    let title = format!("{} - New File Explorer", app.pane().location().title());
+    let title = format!("{} - {}", app.pane().location().title(), crate::NAME);
     if app.chrome.window_title != title {
         ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
         app.chrome.window_title = title;

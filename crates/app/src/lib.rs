@@ -16,11 +16,14 @@ use eframe::egui;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::path::PathBuf;
 
-/// %APPDATA%\NewFileExplorer\settings.json
+/// Name of the product.
+pub const NAME: &str = "Faster File Explorer";
+
+/// %APPDATA%\FasterFileExplorer\settings.json
 pub fn settings_file() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(|d| {
         PathBuf::from(d)
-            .join("NewFileExplorer")
+            .join("FasterFileExplorer")
             .join("settings.json")
     })
 }
@@ -35,7 +38,7 @@ pub fn run(args: Vec<std::ffi::OsString>) {
         .map(fx_core::settings::Settings::load)
         .unwrap_or_default();
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("New File Explorer")
+        .with_title(NAME)
         .with_min_inner_size([560.0, 360.0])
         .with_inner_size([1180.0, 740.0])
         .with_drag_and_drop(false);
@@ -58,7 +61,7 @@ pub fn run(args: Vec<std::ffi::OsString>) {
         ..Default::default()
     };
     let result = eframe::run_native(
-        "New File Explorer",
+        NAME,
         options,
         Box::new(move |cc| {
             let hwnd = match cc.window_handle().map(|h| h.as_raw()) {
@@ -69,7 +72,7 @@ pub fn run(args: Vec<std::ffi::OsString>) {
         }),
     );
     if let Err(e) = result {
-        fx_shell::system::fatal_message(&format!("New File Explorer could not start:\n{e}"));
+        fx_shell::system::fatal_message(&format!("{NAME} could not start:\n{e}"));
     }
 }
 

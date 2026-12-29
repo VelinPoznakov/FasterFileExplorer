@@ -127,7 +127,7 @@ pub fn show(ui: &Ui, app: &mut App) {
             Dialog::Bulk(bulk) => close_if(bulk.show(ui, app, &t, fresh)),
             Dialog::Settings => settings(ui, app, &t, fresh),
             Dialog::Shortcuts => shortcuts(ui, &t, fresh),
-            Dialog::About => about(ui, &t, fresh),
+            Dialog::About => about(ui, app, &t, fresh),
             Dialog::Errors { title, errors } => show_errors(ui, &t, fresh, title, errors),
             Dialog::Busy { cancelling } => busy(ui, app, &t, fresh, cancelling),
             Dialog::Conflicts(c) => close_if(c.show(ui, &t, fresh)),
@@ -416,10 +416,18 @@ fn show_errors(ui: &mut Ui, t: &Theme, fresh: bool, heading: &str, errors: &[OpE
     }
 }
 
-fn about(ui: &mut Ui, t: &Theme, fresh: bool) -> After {
-    title(ui, t, Icon::Folder, t.accent, "New File Explorer");
+const HOME_PAGE: &str = "https://github.com/VelinPoznakov/FasterFileExplorer";
+
+fn about(ui: &mut Ui, app: &mut App, t: &Theme, fresh: bool) -> After {
+    title(ui, t, Icon::Folder, t.accent, crate::NAME);
     ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
     widgets::dim(ui, t, "A fast file manager for Windows, written in Rust.");
+    ui.add_space(6.0);
+    ui.label("Open source under the MIT license.");
+    // The browser is opened by a click only; the program itself never uses the network.
+    if ui.link(HOME_PAGE).clicked() {
+        app.push(Action::OpenInExplorer(HOME_PAGE.into()));
+    }
     close_row(ui, fresh)
 }
 

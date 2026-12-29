@@ -8,7 +8,7 @@ use fx_core::settings::{FolderView, Settings};
 use fx_core::undo::UndoStack;
 use fx_core::view::ViewModel;
 use fx_core::{Entry, Location};
-use fx_shell::images::{ImageKey, ImageLoader};
+use fx_shell::images::{Image, ImageKey, ImageLoader};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -109,10 +109,14 @@ pub struct ImageCache {
     map: HashMap<ImageKey, (Option<egui::TextureHandle>, u64)>,
     bytes: usize,
     tick: u64,
+    /// Icons worth keeping for the next start, with the time the shell delivered them.
+    lasting: HashMap<ImageKey, (Option<Image>, u64)>,
+    lasting_changed: bool,
 }
 
 impl ImageCache {
     const BUDGET: usize = 256 << 20;
+    const MAX_LASTING: usize = 150;
 
     pub fn new(wake: Wake) -> Self {
         Self {
@@ -120,6 +124,8 @@ impl ImageCache {
             map: HashMap::new(),
             bytes: 0,
             tick: 0,
+            lasting: HashMap::new(),
+            lasting_changed: false,
         }
     }
     /// Texture if ready; otherwise requests it. `Some(None)` = known to have no image; `None` = still loading.
@@ -137,19 +143,50 @@ impl ImageCache {
     pub(crate) fn pump(&mut self, ctx: &egui::Context) {
         self.tick += 1;
         for (key, image) in self.loader.poll() {
-            let tex = image.map(|im| {
-                self.bytes += im.rgba.len();
-                let size = [im.width as usize, im.height as usize];
-                let color = egui::ColorImage::from_rgba_premultiplied(size, &im.rgba);
-                ctx.load_texture("shell", color, egui::TextureOptions::LINEAR)
-            });
-            if let Some((Some(old), _)) = self.map.insert(key, (tex, self.tick)) {
-                self.bytes = self.bytes.saturating_sub(old.byte_size());
+            if let (Some(slot), Some(image)) = (self.lasting.get_mut(&key), &image) {
+                *slot = (Some(image.clone()), chrome::unix_now());
+                self.lasting_changed = true;
             }
+            self.insert(ctx, key, image);
         }
         if self.bytes > Self::BUDGET {
             self.evict();
         }
+    }
+    fn insert(&mut self, ctx: &egui::Context, key: ImageKey, image: Option<Image>) {
+        let tex = image.map(|im| {
+            self.bytes += im.rgba.len();
+            let size = [im.width as usize, im.height as usize];
+            let color = egui::ColorImage::from_rgba_premultiplied(size, &im.rgba);
+            ctx.load_texture("shell", color, egui::TextureOptions::LINEAR)
+        });
+        if let Some((Some(old), _)) = self.map.insert(key, (tex, self.tick)) {
+            self.bytes = self.bytes.saturating_sub(old.byte_size());
+        }
+    }
+    /// Remember this icon for the next start once it is there.
+    pub(crate) fn mark_lasting(&mut self, key: &ImageKey) {
+        if !self.map.contains_key(key)
+            && !self.lasting.contains_key(key)
+            && self.lasting.len() < Self::MAX_LASTING
+        {
+            self.lasting.insert(key.clone(), (None, 0));
+        }
+    }
+    /// Icons of the last run.
+    fn seed(&mut self, ctx: &egui::Context, icons: Vec<(ImageKey, Image, u64)>) {
+        for (key, image, time) in icons.into_iter().take(Self::MAX_LASTING) {
+            self.lasting
+                .insert(key.clone(), (Some(image.clone()), time));
+            self.insert(ctx, key, Some(image));
+        }
+    }
+    /// Everything to be remembered, if that has changed.
+    pub(crate) fn new_lasting(&self) -> Option<Vec<(ImageKey, Image, u64)>> {
+        let all = self.lasting.iter();
+        let icons =
+            all.filter_map(|(key, (image, time))| Some((key.clone(), image.clone()?, *time)));
+        self.lasting_changed.then(|| icons.collect())
     }
     fn evict(&mut self) {
         let mut by_age: Vec<(u64, ImageKey, usize)> = self
@@ -203,7 +240,7 @@ impl App {
             hwnd,
             images: ImageCache::new(wake),
             panes: panes::PanesState::new(ctx, hwnd),
-            chrome: chrome::ChromeState::new(ctx, &settings),
+            chrome: chrome::ChromeState::new(ctx, &settings, settings_file.as_deref()),
             settings,
             settings_file,
             tabs: Vec::new(),
@@ -213,6 +250,9 @@ impl App {
             undo: UndoStack::default(),
             next_id: 1,
         };
+        if let Some(file) = &app.settings_file {
+            app.images.seed(ctx, chrome::remembered_icons(file));
+        }
         for loc in chrome::initial_locations(&app.settings, &args) {
             let tab = app.make_tab(loc);
             app.tabs.push(tab);
