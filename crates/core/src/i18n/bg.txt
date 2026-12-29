@@ -2084,3 +2084,116 @@ tr: Отказано: „{part}“ не е валидно име. {error}
 
 msg: The item is not in the archive
 tr: Елементът не е в архива
+
+# ---- Updates ----
+
+en: Updates
+tr: Обновяване
+
+en: Download new versions and install them at the next start
+tr: Изтегляне на новите версии и инсталиране при следващото стартиране
+
+en: Asks GitHub once a day. GitHub sees your IP address, as with every website; nothing else about you or your files is sent.
+tr: Прави проверка в GitHub веднъж на ден. GitHub вижда вашия IP адрес, както всеки сайт; нищо друго за вас или вашите файлове не се изпраща.
+
+en: Check now
+tr: Проверка сега
+
+en: Download now
+tr: Изтегляне сега
+
+en: Open website
+tr: Към сайта
+
+en: Last checked: {time}
+tr: Последна проверка: {time}
+
+en: What's new
+tr: Новости
+
+en: Updated to version {version}
+tr: Обновено до версия {version}
+
+en: Version {version} did not start. The previous version is back.
+tr: Версия {version} не се стартира. Предишната версия е върната.
+
+en: Version {version} is available, but has to be downloaded from the website.
+tr: Има версия {version}, но тя трябва да се изтегли от сайта.
+
+en: Version {version} is available. It cannot be installed automatically, because you may not change files in the program's folder.
+tr: Има версия {version}. Тя не може да се инсталира автоматично, защото нямате право да променяте файлове в папката на програмата.
+
+en: Version {version} is available. It cannot be installed automatically until you move or rename this file: {file}
+tr: Има версия {version}. Тя не може да се инсталира автоматично, докато не преместите или преименувате този файл: {file}
+
+en: Checking for a new version…
+tr: Проверка за нова версия…
+
+en: Downloading version {version}: {percent} %
+tr: Изтегляне на версия {version}: {percent} %
+
+en: This is the newest version.
+tr: Това е най-новата версия.
+
+en: Version {version} is ready. It is installed at the next start, when no other window is open.
+tr: Версия {version} е готова. Инсталира се при следващото стартиране, когато няма друг отворен прозорец.
+
+en: Version {version} ({size}) is available. It is not downloaded, because this connection is metered.
+tr: Има версия {version} ({size}). Тя не се изтегля, защото връзката е с отчитане на трафика.
+
+en: Version {version} ({size}) is available.
+tr: Има версия {version} ({size}).
+
+en: Version {version} is available, but could not be installed on this PC.
+tr: Има версия {version}, но тя не можа да се инсталира на този компютър.
+
+en: Another window is checking right now.
+tr: В момента проверява друг прозорец.
+
+en: The last check failed: {reason}.
+tr: Последната проверка е неуспешна: {reason}.
+
+en: Updates are not set up in this build.
+tr: В тази версия обновяването не е настроено.
+
+en: Updates are switched off in development builds.
+tr: Във версиите за разработка обновяването е изключено.
+
+en: This window has administrator rights. Updates are only installed by a normal window.
+tr: Този прозорец е с администраторски права. Обновяването става само от обикновен прозорец.
+
+en: The program is on a network drive. Updates have to be installed by hand.
+tr: Програмата е на мрежово устройство. Обновяването трябва да стане ръчно.
+
+en: The program cannot be updated where it is now. Updates have to be installed by hand.
+tr: Програмата не може да се обнови там, където е сега. Обновяването трябва да стане ръчно.
+
+msg: no connection to GitHub ({code})
+tr: няма връзка с GitHub ({code})
+
+msg: GitHub answered with code {code}
+tr: GitHub отговори с код {code}
+
+msg: GitHub pointed to an unexpected address
+tr: GitHub препрати към неочакван адрес
+
+msg: GitHub delivered outdated update information
+tr: GitHub върна остаряла информация за обновяване
+
+msg: the file is larger than announced
+tr: файлът е по-голям от обявеното
+
+msg: the connection is too slow
+tr: връзката е твърде бавна
+
+msg: the update information cannot be read
+tr: информацията за обновяване не може да се прочете
+
+msg: the signature of the update information is not valid
+tr: подписът на информацията за обновяване не е валиден
+
+msg: the update information has an invalid {field}
+tr: информацията за обновяване съдържа невалидна стойност ({field})
+
+msg: the downloaded file is not the published one
+tr: изтегленият файл не е публикуваният

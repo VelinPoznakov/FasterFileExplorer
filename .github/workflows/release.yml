@@ -1,23 +1,42 @@
 name: Release
 
-# Pushing a version tag builds, tests and publishes the program.
+# Pushing a version tag builds, tests and publishes the program. Programs of users do not take it before site/update.json
+# has been signed for it: see tools/sign-update/README.md.
 on:
   push:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   windows:
     runs-on: windows-latest
     timeout-minutes: 60
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Install stable Rust
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
+      - name: Compare the tag with the version
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $packages = (cargo metadata --no-deps --locked --format-version 1 | ConvertFrom-Json).packages
+          $version = ($packages | Where-Object name -eq 'new_file_explorer').version
+          if (-not $version -or $env:TAG -cnotin "v$version", "v$version-beta") {
+            Write-Output "::error::The tag $env:TAG does not belong to version '$version' in Cargo.toml."
+            exit 1
+          }
+          if (Select-String -Path crates/update/src/config.rs -Pattern '^pub const KEYS: .* = &\[\];') {
+            Write-Output '::warning::No update key is embedded. This version will never update itself.'
+          }
       - name: Test
         run: .github/test.ps1
       - name: Build

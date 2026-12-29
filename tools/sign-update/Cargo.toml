@@ -1,0 +1,31 @@
+# Developer tool, not part of the app: creates the keys for updates and signs site/update.json. See README.md next to it.
+[workspace]
+
+[package]
+name = "sign-update"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+argon2 = "0.6"
+base64 = "0.23"
+chacha20poly1305 = "0.11"
+ed25519-dalek = "3"
+# The same code that checks the result in the program.
+fx_update = { path = "../../crates/update" }
+getrandom = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+zeroize = "1"
+windows = { version = "0.101", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Console"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+# Argon2 is meant to be slow, but not that slow.
+[profile.dev.package."*"]
+opt-level = 3
+debug = false

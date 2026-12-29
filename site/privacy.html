@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width">
 <title>Privacy policy | Faster File Explorer</title>
-<meta name="description" content="What Faster File Explorer and this website store and send: the app sends nothing to us.">
+<meta name="description" content="What Faster File Explorer and this website store and send. The app sends no information about you or your files.">
 <meta name="theme-color" content="#04121d">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'">
 <link rel="icon" href="icon.svg">
@@ -16,16 +16,21 @@
 <main>
 <h1>Privacy policy</h1>
 <p class="fine">Last updated: 29 December 2026</p>
-<p><strong>In short: the app does not collect, send or sell any information about you.</strong> There is no account, no advertising, no analytics and no crash reporting.</p>
+<p><strong>In short: the app does not collect or sell any information about you, and sends nothing about you or your files.</strong> There is no account, no advertising, no analytics and no crash reporting. From version 0.2 on, the app asks GitHub once a day whether there is a new version; you can switch that off.</p>
 <h2>What the app stores on your PC</h2>
 <ul class="plain">
 <li>Your settings, pinned folders, recently opened folders, how each folder is displayed and the tabs of your last session, and a list of your drives and special folders, in <code>%APPDATA%\FasterFileExplorer</code>.</li>
+<li>From version 0.2 on: a downloaded new version until it is installed, when the app last looked for one, and where the app is, in <code>%LOCALAPPDATA%\FasterFileExplorer</code>. The version before the last update stays next to the app, with <code>.previous</code> in its name, until the next start.</li>
 <li>Temporary copies of files that you open from inside a zip file, in <code>%TEMP%\FasterFileExplorer</code>. Unchanged copies are removed when you close the app.</li>
 </ul>
-<p>This stays on your PC. You can delete both at any time; the app then starts with its default settings.</p>
+<p>This stays on your PC. You can delete all of it at any time while the app is closed; the app then starts with its default settings.</p>
 <h2>What the app reads</h2>
 <p>To do its job, the app reads the folders you open or search, including file names, sizes and dates, and the contents of files you preview, copy or search with <code>content:</code>. None of it leaves your PC through the app.</p>
-<h2>When the network is involved</h2>
+<h2>Automatic updates</h2>
+<p>This applies from version 0.2 on. Half a minute after its start, and then once a day, the app downloads a small file from this website, <code>velinpoznakov.github.io</code>. If that file announces a new version, the app downloads it from the project's releases on GitHub (<code>github.com</code> and <code>githubusercontent.com</code>), but not over a metered connection. Both are run by GitHub, which sees your IP address and the time, as with every website. The request says only that it comes from “FasterFileExplorer”: no version number, no identifier, no cookies, nothing about you, your PC or your files. We only see how often each version was downloaded in total.</p>
+<p>The new version is installed only if it carries our digital signature, at the next start when no other window of the app is open.</p>
+<p><strong>To switch it off,</strong> open Settings (<kbd>Ctrl ,</kbd>) and clear “Download new versions and install them at the next start”. After that the app contacts GitHub only when you click “Check now” or “Download now” there.</p>
+<h2>When else the network is involved</h2>
 <ul class="plain">
 <li>If you open a network folder or a mapped drive, Windows connects to that computer.</li>
 <li>If you open a file stored only in OneDrive or another cloud drive, that service downloads it. The app avoids downloading such files just to show a preview.</li>
