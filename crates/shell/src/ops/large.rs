@@ -66,12 +66,17 @@ struct Patience {
     /// Leaves the file to the system where that is faster: if it has to be read from the drive first, and if the drive
     /// turns out to be slow soon after the beginning.
     or_system: bool,
+    /// Reports less than was transferred, once: whether when writing, and at which place in the file.
+    #[cfg(test)]
+    cut: Option<(bool, u64)>,
 }
 const PATIENCE: Patience = Patience {
     // The system's copy function manages 2.2 to 3.4 GB/s as long as it only fills the cache.
     too_slow: 2.5e9,
     after: Duration::from_millis(40),
     or_system: true,
+    #[cfg(test)]
+    cut: None,
 };
 /// A drive found to be slow is not tried again before that.
 const REST: Duration = Duration::from_secs(60);
@@ -207,9 +212,11 @@ fn mark_of(path: &Path) -> PathBuf {
 impl Source {
     /// Only if it has nothing about it that this way of copying does not know.
     fn open(path: &Path) -> Result<Self, Stop> {
-        // The standard sharing of `OpenOptions` admits everybody, so nobody is disturbed by our reading.
+        // Like the system's copy function: nobody can begin to write to it before we are done, or the copy would be a
+        // mixture that never existed. Whoever is writing already makes this fail, and the system decides.
         let file = OpenOptions::new()
             .read(true)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0)
             .custom_flags(FILE_FLAG_OVERLAPPED.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
             .open(path)?;
         ntfs_volume(&file)?;
@@ -653,7 +660,11 @@ impl<'a> Line<'a> {
             let rest = &mut piece[done..];
             // SAFETY: `rest` is borrowed until `access` returns, and by then the system is done with it.
             let read = |state| unsafe { ReadFile(handle(file), Some(rest), None, Some(state)) };
-            match event.access(file, offset + done as u64, self.crew, read)? {
+            let at = offset + done as u64;
+            let len = event.access(file, at, self.crew, read)?;
+            #[cfg(test)]
+            let len = self.patience.cut_short(false, at, len);
+            match len {
                 // Cannot happen before the end, except that the file has become shorter.
                 0 => return Err(Stop::Unsuited),
                 len => done += len,
@@ -745,7 +756,10 @@ impl<'a> Line<'a> {
     fn write(&self, file: &File, bytes: &[u8], offset: u64, event: &Event) -> Result<(), Stop> {
         // SAFETY: `bytes` is borrowed until `access` returns, and by then the system is done with it.
         let write = |state| unsafe { WriteFile(handle(file), Some(bytes), None, Some(state)) };
-        if event.access(file, offset, self.crew, write)? == bytes.len() {
+        let len = event.access(file, offset, self.crew, write)?;
+        #[cfg(test)]
+        let len = self.patience.cut_short(true, offset, len);
+        if len == bytes.len() {
             Ok(())
         } else {
             Err(Stop::Unsuited)

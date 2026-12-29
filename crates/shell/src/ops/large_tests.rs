@@ -13,12 +13,24 @@ const DIRECT: Patience = Patience {
     too_slow: 0.0,
     after: Duration::ZERO,
     or_system: false,
+    cut: None,
 };
 const CHANGING: Patience = Patience {
     too_slow: f64::INFINITY,
     after: Duration::ZERO,
     or_system: false,
+    cut: None,
 };
+
+impl Patience {
+    pub(super) fn cut_short(&self, write: bool, offset: u64, len: usize) -> usize {
+        if self.cut == Some((write, offset)) {
+            len.saturating_sub(SECTOR).max(1)
+        } else {
+            len
+        }
+    }
+}
 
 /// The tests that judge a drive share one memory of slow drives.
 static ALONE: Mutex<()> = Mutex::new(());
@@ -113,6 +125,36 @@ fn contents_arrive_whatever_the_size() {
 }
 
 #[test]
+fn a_piece_that_arrives_in_part_is_never_taken_for_complete() {
+    if !suited() {
+        return;
+    }
+    let (_t, d) = temp();
+    let (from, to) = (d.join("from"), d.join("to"));
+    let size = PIECE * 5 + 12_345;
+    let data = noise(size);
+    fs::write(&from, &data).unwrap();
+    for at in (0..size as u64).step_by(PIECE) {
+        for patience in [DIRECT, CHANGING] {
+            let cut = |write| Patience {
+                cut: Some((write, at)),
+                ..patience
+            };
+            // Written in part: the system has to do it, and nothing is left or counted.
+            let tried = attempt(&from, &to, cut(true), None);
+            assert_eq!(tried.result, Ok(false), "{at}");
+            assert_eq!(tried.counted, 0);
+            assert!(!to.exists());
+            // Read in part: the rest is read from the right place.
+            let tried = attempt(&from, &to, cut(false), None);
+            assert_eq!(tried.result, Ok(true), "{at}");
+            assert!(fs::read(&to).unwrap() == data, "differs at {at}");
+            fs::remove_file(&to).unwrap();
+        }
+    }
+}
+
+#[test]
 fn everything_else_is_as_the_system_copies_it() {
     if !suited() {
         return;
@@ -144,7 +186,9 @@ fn everything_else_is_as_the_system_copies_it() {
         set_times(&from, 100_000 + i as u64);
         set_attrs(&from, attrs);
         for folder in &rights {
-            let (ours, theirs) = (folder.join("ours"), folder.join("theirs"));
+            // New names each time: the system gives a file the creation time of one of that name deleted just before.
+            let name = |whose| folder.join(format!("{whose} {i}"));
+            let (ours, theirs) = (name("ours"), name("theirs"));
             let start = std::time::SystemTime::now() - Duration::from_secs(1);
             let stop = std::sync::atomic::AtomicI32::new(0);
             disk::copy_new(&from, &theirs, &stop, None, std::ptr::null_mut()).unwrap();
@@ -268,7 +312,13 @@ fn a_source_that_shrinks_or_grows_is_not_taken_for_complete() {
         let control = Arc::new(OpControl::default());
         let shared = Shared::new(Arc::default(), control, quiet());
         let crew = Crew::new(&shared, 0, true);
-        let source = Source::open(&from).unwrap();
+        let mut source = Source::open(&from).unwrap();
+        // Nobody could do that with the handle it comes with; the check has to work all the same.
+        source.file = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OVERLAPPED.0)
+            .open(&from)
+            .unwrap();
         let target = Target::create(&to, source.size).unwrap();
         let writer = OpenOptions::new().write(true).open(&from).unwrap();
         writer.set_len((size as i64 + change) as u64).unwrap();
@@ -282,6 +332,28 @@ fn a_source_that_shrinks_or_grows_is_not_taken_for_complete() {
         let left = names(&d);
         assert_eq!(left, ["from"], "{change}");
     }
+}
+
+#[test]
+fn nobody_writes_to_the_source_meanwhile() {
+    if !suited() {
+        return;
+    }
+    let (_t, d) = temp();
+    let (from, to) = (d.join("from"), d.join("to"));
+    fs::write(&from, noise(PIECE + 5)).unwrap();
+    let write = || OpenOptions::new().write(true).open(&from);
+    let source = Source::open(&from).unwrap();
+    assert!(write().is_err());
+    // Reading does not disturb.
+    assert!(fs::File::open(&from).is_ok());
+    drop(source);
+    // Who has begun before is a case for the system, which knows whether to copy all the same.
+    let writer = write().unwrap();
+    assert_eq!(attempt(&from, &to, DIRECT, None).result, Ok(false));
+    assert!(!to.exists());
+    drop(writer);
+    assert_eq!(attempt(&from, &to, DIRECT, None).result, Ok(true));
 }
 
 #[test]

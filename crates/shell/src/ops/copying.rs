@@ -1139,6 +1139,27 @@ impl<'a> Copying<'a> {
 
     // --- Afterwards ---
 
+    /// The contents are on the disk already. Before the originals go the new names have to be as well: after a power failure
+    /// a copy could still have its temporary name, and `held::clean_up` would take it for an unfinished one.
+    ///
+    /// Not right after each file, where it would be in the way of another one that is to replace the same target. One file
+    /// is enough for its folder, as the system writes down such changes in their order. If somebody prevents it for all of
+    /// them that is no reason to call the move a failure.
+    fn make_names_last(&self, copied: &[usize]) {
+        let mut safe = HashSet::new();
+        for file in copied.iter().rev().map(|&i| &self.files[i]) {
+            let renamed = |before: &held::Facts| {
+                !before.is_link && (before.size >= LARGE || file.fate == Fate::Replace)
+            };
+            if file.done.get().is_some_and(renamed) && !safe.contains(&file.folder) {
+                let target = self.folders[file.folder].target.join(file.target_name());
+                if disk::flush(&target).is_ok() {
+                    safe.insert(file.folder);
+                }
+            }
+        }
+    }
+
     /// Deletes what has arrived safely at the other volume; returns which roots are gone completely.
     fn delete_sources(&self) -> Vec<bool> {
         let shared = self.shared;
@@ -1146,6 +1167,7 @@ impl<'a> Copying<'a> {
         let copied: Vec<usize> = (0..self.files.len())
             .filter(|&i| self.files[i].done.get().is_some())
             .collect();
+        self.make_names_last(&copied);
         let board = Board::new(self, copied.iter().copied());
         crew.each(self.threads, copied.len(), |n| {
             let file = &self.files[copied[n]];
