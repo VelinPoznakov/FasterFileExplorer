@@ -1,0 +1,31 @@
+[package]
+name = "new_file_explorer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "fx_app"
+
+[[bin]]
+name = "NewFileExplorer"
+path = "src/main.rs"
+
+[dependencies]
+fx_core.workspace = true
+fx_fs.workspace = true
+fx_shell.workspace = true
+crossbeam-channel.workspace = true
+parking_lot.workspace = true
+rayon.workspace = true
+serde_json.workspace = true
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "default_fonts", "glow"] }
+raw-window-handle = "0.6"
+
+[dev-dependencies]
+tempfile.workspace = true
+egui_kittest = "0.38.1"
+
+[build-dependencies]
+winresource = "0.1"

@@ -1,0 +1,420 @@
+use super::index::{self, Index, Item};
+use super::job::Job;
+use super::plan::{self, Plan};
+use super::{Unfinished, create_unique, is_disk_full, message};
+use crate::list;
+use fx_core::text::name_key;
+use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::fs::{self, File, FileTimes, OpenOptions};
+use std::io::{self, BufReader, Read, Write};
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime};
+use windows::Win32::Storage::FileSystem::{
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES, GetDiskFreeSpaceExW,
+};
+use windows::core::PCWSTR;
+use zip::ZipReadOptions;
+
+const CHUNK: usize = 256 * 1024;
+/// Creating files costs more time than decompressing them, mostly because of virus scanners, and that runs in parallel.
+const MAX_THREADS: usize = 8;
+
+pub(super) fn run(job: &Job, zip: &Path, dest_dir: &Path, entries: Option<&[String]>) {
+    let index = match index::open(zip) {
+        Ok(index) => index,
+        Err(e) => return job.error(zip, e.to_string()),
+    };
+    if index.metadata.has_duplicate_names() {
+        job.error(zip, "The archive has several items of the same name; only the last one of each is extracted");
+    }
+    let dest = list::verbatim(dest_dir);
+    let existing = match list::read_all(dest_dir) {
+        Ok(entries) => entries.iter().map(|e| name_key(&e.name)).collect(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => HashSet::new(),
+        Err(e) => return job.error(dest_dir, e.to_string()),
+    };
+    let mut plan = plan::plan(&index.items, entries, existing, &|| !job.go_on());
+    if !job.go_on() {
+        return;
+    }
+    for (name, reason) in plan.errors.drain(..) {
+        job.error(zip.join(shown(&name)), reason);
+    }
+    if plan.dirs.is_empty() && plan.files.is_empty() && !index.items.is_empty() {
+        return;
+    }
+    let created_dest = match create_dest(dest_dir) {
+        Ok(created) => created,
+        Err(e) => return job.error(dest_dir, e.to_string()),
+    };
+    if let Some(created) = &created_dest {
+        job.created(created.clone());
+    }
+    if let Some(free) = free_space(&dest)
+        && free < plan.bytes
+    {
+        let (need, free) = (
+            fx_core::format::size(plan.bytes),
+            fx_core::format::size(free),
+        );
+        return job.error(
+            dest_dir,
+            format!("There is not enough space: {need} needed, {free} free"),
+        );
+    }
+    job.set_total(plan.bytes);
+    let run = Run {
+        job,
+        zip,
+        index: &index,
+        plan: &plan,
+        dest: &dest,
+        mark: read_mark(zip),
+    };
+    let (dirs, mut created) = run.create_dirs();
+    created.extend(run.extract_files(&dirs));
+    // The times of folders change with every item created in them, so they come last, innermost first.
+    for (dir, path) in plan.dirs.iter().zip(&dirs).rev() {
+        if let (Some(item), Some(path)) = (dir.item, path) {
+            let _ = set_dir_times(path, &index.items[item]);
+        }
+    }
+    if created_dest.is_none() {
+        created.sort_by_key(|(order, _)| *order);
+        for (_, name) in created {
+            job.created(list::child(dest_dir, OsStr::new(&name)));
+        }
+    }
+    if job.go_on() {
+        job.completed();
+    }
+}
+
+/// For error messages only: hostile names must not look like other places.
+fn shown(name: &str) -> String {
+    name.replace('/', "\\")
+        .trim_start_matches('\\')
+        .replace(':', "\u{A789}")
+}
+
+/// Create the destination with its parents. Returns the topmost folder that was missing.
+fn create_dest(dest_dir: &Path) -> io::Result<Option<PathBuf>> {
+    let mut missing = None;
+    for dir in dest_dir
+        .ancestors()
+        .take_while(|d| !d.as_os_str().is_empty())
+    {
+        match list::verbatim(dir).metadata() {
+            Ok(m) if m.is_dir() => break,
+            Ok(_) => return Err(io::ErrorKind::NotADirectory.into()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => missing = Some(dir.to_path_buf()),
+            Err(e) => return Err(e),
+        }
+    }
+    if missing.is_some() {
+        fs::create_dir_all(list::verbatim(dest_dir))?;
+    }
+    Ok(missing)
+}
+
+/// Bytes available to the user, if known.
+fn free_space(dir: &Path) -> Option<u64> {
+    let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
+    wide.extend([u16::from(b'\\'), 0]);
+    let mut free = 0;
+    // SAFETY: `wide` is NUL-terminated and `free` a valid out pointer.
+    unsafe { GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&mut free), None, None) }.ok()?;
+    Some(free)
+}
+
+/// Windows remembers in this alternate stream that a file comes from the internet and warns before running it. The
+/// content of a downloaded archive is just as suspicious as the archive.
+fn mark_path(file: &Path) -> PathBuf {
+    let mut path = list::verbatim(file).into_os_string();
+    path.push(":Zone.Identifier");
+    path.into()
+}
+
+fn read_mark(zip: &Path) -> Option<Vec<u8>> {
+    let mut mark = Vec::new();
+    File::open(mark_path(zip))
+        .ok()?
+        .take(64 * 1024)
+        .read_to_end(&mut mark)
+        .ok()?;
+    Some(mark)
+}
+
+fn system_time(ticks: u64) -> Option<SystemTime> {
+    // `SystemTime` cannot be made from ticks directly, but it counts from the same epoch on Windows.
+    let epoch = SystemTime::UNIX_EPOCH - Duration::from_secs(11_644_473_600);
+    let since = Duration::new(ticks / 10_000_000, (ticks % 10_000_000) as u32 * 100);
+    if ticks == 0 {
+        None
+    } else {
+        epoch.checked_add(since)
+    }
+}
+
+fn times(item: &Item) -> FileTimes {
+    let mut times = FileTimes::new();
+    if let Some(t) = system_time(item.modified) {
+        times = times.set_modified(t);
+    }
+    if let Some(t) = system_time(item.created) {
+        times = times.set_created(t);
+    }
+    times
+}
+
+fn set_dir_times(path: &Path, item: &Item) -> io::Result<()> {
+    OpenOptions::new()
+        .access_mode(FILE_WRITE_ATTRIBUTES.0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(path)?
+        .set_times(times(item))
+}
+
+struct Run<'a> {
+    job: &'a Job,
+    zip: &'a Path,
+    index: &'a Index,
+    plan: &'a Plan,
+    /// Verbatim.
+    dest: &'a Path,
+    mark: Option<Vec<u8>>,
+}
+
+/// A new top-level item: position in the archive (for a stable order) and name.
+type Created = (usize, String);
+
+impl Run<'_> {
+    /// Verbatim paths of the planned folders (`None` = could not be created), and the top-level ones among them.
+    fn create_dirs(&self) -> (Vec<Option<PathBuf>>, Vec<Created>) {
+        let mut paths: Vec<Option<PathBuf>> = Vec::with_capacity(self.plan.dirs.len());
+        let mut created = Vec::new();
+        for (i, dir) in self.plan.dirs.iter().enumerate() {
+            if !self.job.go_on() {
+                paths.resize(self.plan.dirs.len(), None);
+                break;
+            }
+            let result = match dir.parent {
+                None => create_unique(self.dest, &dir.name, true, |p| fs::create_dir(p)).map(
+                    |(name, ())| {
+                        let path = list::child(self.dest, OsStr::new(&name));
+                        created.push((i, name));
+                        path
+                    },
+                ),
+                Some(parent) => {
+                    // Without its parent there is nothing to do; that has been reported already.
+                    let Some(parent) = &paths[parent] else {
+                        paths.push(None);
+                        continue;
+                    };
+                    let path = list::child(parent, OsStr::new(&dir.name));
+                    match fs::create_dir(&path) {
+                        // Within our own new folder: names that only the file system considers equal.
+                        Err(e) if e.kind() != io::ErrorKind::AlreadyExists || !path.is_dir() => {
+                            Err(e)
+                        }
+                        _ => Ok(path),
+                    }
+                }
+            };
+            paths.push(match result {
+                Ok(path) => Some(path),
+                Err(e) => {
+                    self.failed(&dir.name, &e);
+                    None
+                }
+            });
+        }
+        (paths, created)
+    }
+
+    fn failed(&self, name: &str, e: &io::Error) {
+        let path = self.zip.join(shown(name));
+        if is_disk_full(e) {
+            self.job.fail(path, e.to_string())
+        } else {
+            self.job.error(path, e.to_string())
+        }
+    }
+
+    fn extract_files(&self, dirs: &[Option<PathBuf>]) -> Vec<Created> {
+        let files = &self.plan.files;
+        let next = AtomicUsize::new(0);
+        let work = || {
+            let mut created = Vec::new();
+            let mut worker = Worker {
+                run: self,
+                archive: None,
+                buffer: vec![0; CHUNK],
+            };
+            while self.job.go_on() {
+                let Some(file) = files.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                    break;
+                };
+                let dir = match file.parent {
+                    None => self.dest,
+                    Some(parent) => match &dirs[parent] {
+                        Some(path) => path,
+                        None => continue,
+                    },
+                };
+                if let Some(name) = worker.extract(dir, &file.name, file.item)
+                    && file.parent.is_none()
+                {
+                    created.push((dirs.len() + file.item, name));
+                }
+            }
+            created
+        };
+        let threads = std::thread::available_parallelism()
+            .map_or(4, usize::from)
+            .min(MAX_THREADS)
+            .min(files.len());
+        std::thread::scope(|scope| {
+            let helpers: Vec<_> = (1..threads)
+                .filter_map(|_| {
+                    std::thread::Builder::new()
+                        .name("fx-extract".into())
+                        .spawn_scoped(scope, work)
+                        .ok()
+                })
+                .collect();
+            let mut created = work();
+            for helper in helpers {
+                match helper.join() {
+                    Ok(more) => created.extend(more),
+                    Err(panic) => std::panic::resume_unwind(panic),
+                }
+            }
+            created
+        })
+    }
+}
+
+struct Worker<'a> {
+    run: &'a Run<'a>,
+    /// Own handle, as threads must not share a file position.
+    archive: Option<BufReader<File>>,
+    buffer: Vec<u8>,
+}
+
+impl Worker<'_> {
+    /// The name of the new file, or `None` after a failure (already reported) or cancellation.
+    fn extract(&mut self, dir: &Path, name: &str, item: usize) -> Option<String> {
+        let meta = &self.run.index.items[item];
+        let mut done = 0;
+        let result = self.try_extract(dir, name, item, &mut done);
+        match result {
+            Ok(name) => name,
+            Err((e, full)) => {
+                let path = self.run.zip.join(shown(&meta.name));
+                if full {
+                    self.run.job.fail(path, e)
+                } else {
+                    self.run.job.error(path, e)
+                }
+                // Count it as dealt with, so that the bar gets to its end.
+                self.run.job.advance(meta.size.saturating_sub(done), name);
+                None
+            }
+        }
+    }
+
+    /// An error comes with its text and whether the disk is full.
+    fn try_extract(
+        &mut self,
+        dir: &Path,
+        name: &str,
+        item: usize,
+        done: &mut u64,
+    ) -> Result<Option<String>, (String, bool)> {
+        let Self {
+            run,
+            archive,
+            buffer,
+        } = self;
+        let meta = &run.index.items[item];
+        let zip_error = |e| (message(&e), false);
+        let read_error = |e: io::Error| (e.to_string(), false);
+        let write_error = |e: io::Error| (e.to_string(), is_disk_full(&e));
+
+        let archive = match archive {
+            Some(open) => open,
+            None => archive.insert(BufReader::with_capacity(
+                64 * 1024,
+                File::open(list::verbatim(run.zip)).map_err(read_error)?,
+            )),
+        };
+        let entry = run.index.metadata.entry(item).map_err(zip_error)?;
+        let mut source = entry
+            .with_reader(archive, ZipReadOptions::new())
+            .map_err(zip_error)?;
+
+        let (name, mut target) = create_unique(dir, name, false, |p| {
+            OpenOptions::new().write(true).create_new(true).open(p)
+        })
+        .map_err(write_error)?;
+        let path = list::child(dir, OsStr::new(&name));
+        let mut unfinished = Unfinished::new(&path);
+        let copied = (|| {
+            loop {
+                let len = fill(&mut source, buffer).map_err(read_error)?;
+                if len > 0 {
+                    // The declared size is only a claim, but a wrong one means that the archive is damaged or a trap.
+                    if *done + len as u64 > meta.size {
+                        return Err(("The item is larger than the archive says".into(), false));
+                    }
+                    target.write_all(&buffer[..len]).map_err(write_error)?;
+                    *done += len as u64;
+                    run.job.advance(len as u64, &name);
+                }
+                if len < buffer.len() {
+                    break;
+                }
+                if !run.job.go_on() {
+                    return Ok(false);
+                }
+            }
+            if *done != meta.size {
+                return Err(("The item is incomplete".into(), false));
+            }
+            Ok(true)
+        })();
+        if let Ok(true) = copied {
+            if let Some(mark) = &run.mark {
+                // Not possible on FAT, which is no reason to fail.
+                let _ = fs::write(mark_path(&path), mark);
+            }
+            // After everything else, because writing changes the time.
+            let _ = target.set_times(times(meta));
+            unfinished.keep = true;
+        }
+        // Closed before it is possibly removed.
+        drop(target);
+        drop(unfinished);
+        copied.map(|complete| complete.then_some(name))
+    }
+}
+
+/// Read until the buffer is full or the item ends (then the checksum has been verified).
+fn fill(source: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
+    let mut len = 0;
+    while len < buffer.len() {
+        match source.read(&mut buffer[len..]) {
+            Ok(0) => break,
+            Ok(n) => len += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(len)
+}

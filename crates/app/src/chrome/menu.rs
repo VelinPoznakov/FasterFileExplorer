@@ -1,0 +1,514 @@
+//! Our instant context menu and the hand-over to the native Windows menu.
+use super::icons::Icon;
+use super::theme::Theme;
+use super::toolbar::{self, Can};
+use super::widgets::{IconButton, MenuItem, menu_separator};
+use crate::Action;
+use crate::state::App;
+use crossbeam_channel::{Receiver, TryRecvError};
+use eframe::egui::{self, Id, Popup, PopupKind, Pos2, Ui};
+use fx_core::{Entry, Location};
+use fx_shell::context_menu::{MenuResult, MenuTarget};
+use std::path::PathBuf;
+
+pub struct OpenMenu {
+    pos: Pos2,
+    background: bool,
+    /// Every opening gets its own id, so nothing is left over from the previous menu.
+    id: Id,
+}
+
+#[derive(Default)]
+pub struct Menus {
+    open: Option<OpenMenu>,
+    count: u64,
+    native: Option<Receiver<MenuResult>>,
+}
+
+impl Menus {
+    pub fn is_open(&self) -> bool {
+        self.open.is_some()
+    }
+    pub fn open(&mut self, pos: Pos2, background: bool) {
+        self.count += 1;
+        self.open = Some(OpenMenu {
+            pos,
+            background,
+            id: Id::unique(("chrome-context-menu", self.count)),
+        });
+    }
+    pub fn close(&mut self) {
+        self.open = None;
+    }
+}
+
+/// The single selected entry with its path on disk.
+struct Single {
+    entry: Entry,
+    path: PathBuf,
+}
+
+pub fn show(ui: &Ui, app: &mut App) {
+    let Some(menu) = app.chrome.menus.open.take() else {
+        return;
+    };
+    let t = app.chrome.theme;
+    let mut open = true;
+    Popup::new(menu.id, ui.ctx().clone(), menu.pos, ui.layer_id())
+        .kind(PopupKind::Menu)
+        .layout(egui::Layout::top_down_justified(egui::Align::Min))
+        .style(egui::containers::menu::menu_style)
+        .open_bool(&mut open)
+        .show(|ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            let c = toolbar::can(app);
+            if menu.background || c.items == 0 {
+                background(ui, app, &t, c, menu.pos)
+            } else {
+                items(ui, app, &t, c, menu.pos)
+            }
+        });
+    // An action may have opened another menu meanwhile.
+    if open && app.chrome.menus.open.is_none() {
+        app.chrome.menus.open = Some(menu);
+    }
+}
+
+fn entry(
+    ui: &mut Ui,
+    app: &mut App,
+    t: &Theme,
+    icon: impl Into<Option<Icon>>,
+    text: &str,
+    keys: &str,
+    action: Action,
+) {
+    if MenuItem::new(icon, text)
+        .shortcut(keys)
+        .show(ui, t)
+        .clicked()
+    {
+        app.push(action);
+    }
+}
+
+fn icon_row(ui: &mut Ui, app: &mut App, t: &Theme, c: Can) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (icon, label, keys, on, action) in [
+            (Icon::Cut, "Cut", "Ctrl+X", c.cut, Action::Cut),
+            (Icon::Copy, "Copy", "Ctrl+C", c.copy, Action::Copy),
+            (Icon::Paste, "Paste", "Ctrl+V", c.paste, Action::Paste),
+            (Icon::Rename, "Rename", "F2", c.rename, Action::Rename),
+            (Icon::Delete, "Delete", "Delete", c.delete, Action::Delete),
+        ] {
+            if IconButton::new(icon, label)
+                .shortcut(keys)
+                .enabled(on)
+                .size(34.0)
+                .show(ui, t)
+                .clicked()
+            {
+                app.push(action);
+                ui.close();
+            }
+        }
+    });
+    menu_separator(ui, t);
+}
+
+fn items(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, pos: Pos2) {
+    if c.bin {
+        entry(
+            ui,
+            app,
+            t,
+            Icon::Restore,
+            "Restore",
+            "",
+            Action::RestoreSelection,
+        );
+        if MenuItem::new(Icon::Delete, "Delete permanently")
+            .shortcut("Delete")
+            .danger()
+            .show(ui, t)
+            .clicked()
+        {
+            app.push(Action::DeletePermanently);
+        }
+        menu_separator(ui, t);
+        entry(
+            ui,
+            app,
+            t,
+            Icon::Info,
+            "Properties",
+            "Alt+Enter",
+            Action::Properties,
+        );
+        return;
+    }
+    if c.archive {
+        entry(
+            ui,
+            app,
+            t,
+            Icon::Folder,
+            "Open",
+            "Enter",
+            Action::OpenSelection,
+        );
+        entry(
+            ui,
+            app,
+            t,
+            Icon::Zip,
+            "Extract selected",
+            "",
+            Action::ExtractAll,
+        );
+        entry(ui, app, t, Icon::Copy, "Copy", "Ctrl+C", Action::Copy);
+        entry(
+            ui,
+            app,
+            t,
+            Icon::Link,
+            "Copy as path",
+            "Ctrl+Shift+C",
+            Action::CopyPath,
+        );
+        return;
+    }
+    icon_row(ui, app, t, c);
+    let pane = app.pane();
+    let single = pane.single_selected().and_then(|(i, e)| {
+        Some(Single {
+            entry: e.clone(),
+            path: pane.path_of(i)?,
+        })
+    });
+    let search = matches!(pane.location(), Location::Search { .. });
+    let folders_only = pane
+        .selection
+        .iter()
+        .all(|i| pane.entries.get(i as usize).is_some_and(Entry::is_dir));
+
+    entry(
+        ui,
+        app,
+        t,
+        if folders_only {
+            Icon::Folder
+        } else {
+            Icon::Document
+        },
+        "Open",
+        "Enter",
+        Action::OpenSelection,
+    );
+    if folders_only {
+        entry(
+            ui,
+            app,
+            t,
+            Icon::Add,
+            "Open in new tab",
+            "",
+            Action::OpenSelectionNewTab,
+        );
+    }
+    if let Some(s) = &single {
+        single_entries(ui, app, t, s);
+    }
+    if search && let Some(s) = &single {
+        entry(
+            ui,
+            app,
+            t,
+            Icon::Folder,
+            "Open file location",
+            "",
+            Action::Reveal(s.path.clone()),
+        );
+    }
+    menu_separator(ui, t);
+    if c.extract {
+        entry(ui, app, t, Icon::Zip, "Extract all", "", Action::ExtractAll);
+    }
+    entry(
+        ui,
+        app,
+        t,
+        Icon::Zip,
+        "Compress to ZIP file",
+        "",
+        Action::CompressToZip,
+    );
+    entry(
+        ui,
+        app,
+        t,
+        Icon::Link,
+        "Copy as path",
+        "Ctrl+Shift+C",
+        Action::CopyPath,
+    );
+    if !search {
+        entry(ui, app, t, Icon::Copy, "Duplicate", "", Action::Duplicate);
+        entry(
+            ui,
+            app,
+            t,
+            Icon::Link,
+            "Create shortcut",
+            "",
+            Action::CreateShortcut,
+        );
+    }
+    let hidden = single.as_ref().is_some_and(|s| s.entry.is_hidden());
+    entry(
+        ui,
+        app,
+        t,
+        Icon::Hidden,
+        if hidden {
+            "Show again (remove hidden attribute)"
+        } else if single.is_some() {
+            "Hide"
+        } else {
+            "Toggle hidden attribute"
+        },
+        "",
+        Action::ToggleHiddenAttribute,
+    );
+    menu_separator(ui, t);
+    entry(
+        ui,
+        app,
+        t,
+        Icon::Info,
+        "Properties",
+        "Alt+Enter",
+        Action::Properties,
+    );
+    more(ui, app, t, false, pos);
+}
+
+fn single_entries(ui: &mut Ui, app: &mut App, t: &Theme, s: &Single) {
+    if s.entry.is_dir() {
+        let loc = Location::Folder(s.path.clone());
+        if app.tab().panes.len() > 1
+            && MenuItem::new(Icon::DualPane, "Open in other pane")
+                .show(ui, t)
+                .clicked()
+        {
+            app.push(Action::SwitchPane);
+            app.push(Action::Navigate(loc));
+            app.push(Action::SwitchPane);
+        }
+        let pinned = super::tabs::is_pinned(app, &s.path);
+        let (icon, text) = if pinned {
+            (Icon::Unpin, "Unpin folder")
+        } else {
+            (Icon::Pin, "Pin folder")
+        };
+        entry(
+            ui,
+            app,
+            t,
+            icon,
+            text,
+            "",
+            Action::TogglePin(s.path.clone()),
+        );
+        entry(
+            ui,
+            app,
+            t,
+            Icon::Terminal,
+            "Open terminal here",
+            "",
+            Action::OpenTerminal,
+        );
+        return;
+    }
+    entry(
+        ui,
+        app,
+        t,
+        Icon::OpenWith,
+        "Open with...",
+        "",
+        Action::OpenWith,
+    );
+    if toolbar::runs_elevated(s.entry.ext()) {
+        entry(
+            ui,
+            app,
+            t,
+            Icon::Shield,
+            "Run as administrator",
+            "",
+            Action::RunAsAdmin,
+        );
+    }
+}
+
+fn background(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, pos: Pos2) {
+    if c.bin {
+        let full = !app.pane().entries.is_empty();
+        if MenuItem::new(Icon::Delete, "Empty Recycle Bin")
+            .enabled(full)
+            .show(ui, t)
+            .clicked()
+        {
+            app.push(Action::ConfirmEmptyRecycleBin);
+        }
+        if MenuItem::new(Icon::Restore, "Restore all items")
+            .enabled(full)
+            .show(ui, t)
+            .clicked()
+        {
+            app.push(Action::RestoreAll);
+        }
+        menu_separator(ui, t);
+    }
+    if c.archive {
+        entry(ui, app, t, Icon::Zip, "Extract all", "", Action::ExtractAll);
+        menu_separator(ui, t);
+    }
+    MenuItem::new(Icon::View, "View").submenu(ui, t, |ui| toolbar::view_modes(ui, app, t));
+    MenuItem::new(Icon::Sort, "Sort by").submenu(ui, t, |ui| toolbar::sort_menu(ui, app, t));
+    MenuItem::new(Icon::Group, "Group by").submenu(ui, t, |ui| toolbar::group_menu(ui, app, t));
+    entry(ui, app, t, Icon::Refresh, "Refresh", "F5", Action::Refresh);
+    if !c.create {
+        return;
+    }
+    menu_separator(ui, t);
+    if MenuItem::new(Icon::Paste, "Paste")
+        .shortcut("Ctrl+V")
+        .enabled(c.paste)
+        .show(ui, t)
+        .clicked()
+    {
+        app.push(Action::Paste);
+    }
+    if MenuItem::new(Icon::Link, "Paste shortcut")
+        .enabled(c.paste)
+        .show(ui, t)
+        .clicked()
+    {
+        app.push(Action::PasteShortcut);
+    }
+    let undo = app.undo.undo_label().map(|l| format!("Undo {l}"));
+    if let Some(text) = undo {
+        entry(ui, app, t, Icon::Undo, &text, "Ctrl+Z", Action::Undo);
+    }
+    menu_separator(ui, t);
+    MenuItem::new(Icon::Add, "New").submenu(ui, t, |ui| toolbar::new_menu(ui, app, t));
+    if let Some(dir) = app.pane().location().folder().map(PathBuf::from) {
+        let pinned = super::tabs::is_pinned(app, &dir);
+        let (icon, text) = if pinned {
+            (Icon::Unpin, "Unpin this folder")
+        } else {
+            (Icon::Pin, "Pin this folder")
+        };
+        entry(ui, app, t, icon, text, "", Action::TogglePin(dir));
+    }
+    entry(
+        ui,
+        app,
+        t,
+        Icon::Terminal,
+        "Open terminal here",
+        "",
+        Action::OpenTerminal,
+    );
+    menu_separator(ui, t);
+    entry(
+        ui,
+        app,
+        t,
+        Icon::Info,
+        "Properties",
+        "Alt+Enter",
+        Action::Properties,
+    );
+    more(ui, app, t, true, pos);
+}
+
+fn more(ui: &mut Ui, app: &mut App, t: &Theme, background: bool, pos: Pos2) {
+    menu_separator(ui, t);
+    if MenuItem::new(Icon::More, "Show more options")
+        .shortcut("Shift+F10")
+        .show(ui, t)
+        .clicked()
+    {
+        let extended = ui.input(|i| i.modifiers.shift);
+        app.push(Action::NativeMenu {
+            pos,
+            background,
+            extended,
+        });
+    }
+}
+
+/// Show the menu of Windows itself, with the entries of all installed programs.
+pub fn native(ctx: &egui::Context, app: &mut App, pos: Pos2, background: bool, extended: bool) {
+    app.chrome.menus.close();
+    if app.chrome.menus.native.is_some() {
+        return;
+    }
+    let pane = app.pane();
+    let target = if background || pane.selection.is_empty() {
+        pane.location()
+            .folder()
+            .map(|p| MenuTarget::Background(p.to_path_buf()))
+    } else {
+        Some(MenuTarget::Items(pane.selected_paths()))
+            .filter(|t| !matches!(t, MenuTarget::Items(v) if v.is_empty()))
+    };
+    let Some(target) = target else { return };
+    if let MenuTarget::Items(paths) = &target
+        && paths.iter().any(|p| p.parent() != paths[0].parent())
+    {
+        let text = "Windows can show this menu only for items of one folder.".into();
+        app.push(Action::Toast { text, error: false });
+        return;
+    }
+    let (x, y) = screen_position(ctx, pos);
+    app.chrome.menus.native = Some(fx_shell::context_menu::show(
+        target,
+        x,
+        y,
+        extended,
+        app.wake(),
+    ));
+}
+
+/// Physical screen pixels of a point in the window.
+fn screen_position(ctx: &egui::Context, pos: Pos2) -> (i32, i32) {
+    let origin = ctx
+        .input(|i| i.viewport().inner_rect)
+        .map_or(Pos2::ZERO, |r| r.min);
+    let p = (origin + pos.to_vec2()) * ctx.pixels_per_point();
+    (p.x.round() as i32, p.y.round() as i32)
+}
+
+pub fn pump(app: &mut App) {
+    let Some(rx) = &app.chrome.menus.native else {
+        return;
+    };
+    let result = match rx.try_recv() {
+        Ok(r) => r,
+        Err(TryRecvError::Empty) => return,
+        Err(TryRecvError::Disconnected) => MenuResult::Dismissed,
+    };
+    app.chrome.menus.native = None;
+    match result {
+        MenuResult::Dismissed => {}
+        MenuResult::Rename => app.push(Action::Rename),
+        MenuResult::Invoked(_) => app.chrome.refresh_places = true,
+        MenuResult::Failed(text) => app.push(Action::Toast { text, error: true }),
+    }
+}

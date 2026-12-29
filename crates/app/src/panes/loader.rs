@@ -1,0 +1,505 @@
+//! Background work of a pane: listing a location (streamed), re-listing or re-reading parts of it, sorting big lists.
+//! The UI thread only ever swaps finished results in.
+use super::merge;
+use super::util::{Watched, worker};
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use fx_core::format::now_filetime;
+use fx_core::ops::Wake;
+use fx_core::query::Query;
+use fx_core::view::{ViewModel, ViewSpec, build_view};
+use fx_core::{CancelToken, Entry, Location};
+use fx_fs::search::SearchOptions;
+use fx_fs::watch::{DirWatcher, WatchEvent};
+use fx_shell::{places, system};
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+/// Lists up to this size are sorted on the UI thread: faster than a round trip through a worker.
+pub const INLINE: usize = 3000;
+pub const MAX_RESULTS: usize = 100_000;
+/// More changed names than this are cheaper to handle by listing the folder again.
+const MAX_TOUCHED: usize = 512;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailKind {
+    NotFound,
+    Denied,
+    Disconnected,
+    /// The location is a file, not a folder.
+    File,
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Failure {
+    pub kind: FailKind,
+    pub text: String,
+    /// The path leads into a .zip: show this instead.
+    pub redirect: Option<Location>,
+}
+
+impl Failure {
+    pub fn other(text: String) -> Self {
+        Self {
+            kind: FailKind::Other,
+            text,
+            redirect: None,
+        }
+    }
+    fn from_io(path: &Path, e: &io::Error) -> Self {
+        let shown = path.display();
+        let (kind, text) = match (e.raw_os_error(), e.kind()) {
+            // ERROR_NOT_READY, BAD_NETPATH, NETWORK_UNREACHABLE, UNEXP_NET_ERR, NETNAME_DELETED, SEM_TIMEOUT, HOST_UNREACHABLE,
+            // DEVICE_NOT_CONNECTED, NO_SUCH_DEVICE
+            (Some(21 | 53 | 1231 | 59 | 64 | 121 | 1232 | 1167 | 433), _) => (
+                FailKind::Disconnected,
+                format!("{shown} is not available. Check that the drive or network is connected."),
+            ),
+            (_, io::ErrorKind::PermissionDenied) => (
+                FailKind::Denied,
+                format!("You don't have permission to open {shown}."),
+            ),
+            // BAD_NET_NAME, INVALID_NAME
+            (Some(67 | 123), _) | (_, io::ErrorKind::NotFound) => (
+                FailKind::NotFound,
+                format!("{shown} could not be found. It may have been moved, renamed or deleted."),
+            ),
+            _ => (FailKind::Other, format!("{shown} could not be opened: {e}")),
+        };
+        Self {
+            kind,
+            text,
+            redirect: None,
+        }
+    }
+}
+
+/// `\\server` without a share: lists shares instead of files.
+pub fn is_server(path: &Path) -> bool {
+    let Some(s) = path.to_str() else { return false };
+    let Some(rest) = s.strip_prefix(r"\\") else {
+        return false;
+    };
+    let rest = rest.trim_end_matches('\\');
+    !rest.is_empty() && !rest.contains(['\\', '/', '?']) && rest != "."
+}
+
+/// Everything except searches, delivered in one or more batches.
+fn list(
+    loc: &Location,
+    cancel: &CancelToken,
+    on_batch: &mut dyn FnMut(Vec<Entry>),
+) -> Result<(), Failure> {
+    match loc {
+        Location::Folder(dir) if is_server(dir) => {
+            let shares = places::server_shares(dir).map_err(Failure::other)?;
+            let entry = |p: places::Place| {
+                let name = p
+                    .path
+                    .file_name()
+                    .map_or_else(|| share_name(&p.path), OsString::from);
+                Entry::new(&name, fx_core::entry::ATTR_DIRECTORY, 0, 0, 0)
+            };
+            on_batch(shares.into_iter().map(entry).collect());
+            Ok(())
+        }
+        Location::Folder(dir) => match fx_fs::list::list_dir(dir, cancel, on_batch) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let is_file = |p: &Path| fx_fs::list::stat(p).is_ok_and(|e| !e.is_dir());
+                let mut failure = Failure::from_io(dir, &e);
+                if is_file(dir) {
+                    failure = Failure {
+                        kind: FailKind::File,
+                        ..Failure::other(format!("{} is a file.", dir.display()))
+                    };
+                }
+                let resolved = loc.clone().resolve_archive(&is_file);
+                failure.redirect = Some(resolved).filter(|l| l != loc);
+                Err(failure)
+            }
+        },
+        Location::Archive { zip, inner } => {
+            on_batch(fx_fs::archive::list(zip, inner).map_err(|e| Failure::from_io(zip, &e))?);
+            Ok(())
+        }
+        Location::RecycleBin => {
+            on_batch(places::recycle_bin().map_err(Failure::other)?);
+            Ok(())
+        }
+        Location::Home | Location::ThisPc | Location::Network | Location::Search { .. } => Ok(()),
+    }
+}
+
+/// `file_name` is `None` for share roots such as `\\server\share`.
+fn share_name(path: &Path) -> OsString {
+    let s = path.to_string_lossy();
+    s.trim_end_matches('\\')
+        .rsplit('\\')
+        .next()
+        .unwrap_or_default()
+        .into()
+}
+
+pub fn build(entries: &[Entry], spec: &ViewSpec) -> ViewModel {
+    let type_name = |e: &Entry| system::type_name(e.ext(), e.is_dir());
+    build_view(
+        entries,
+        spec,
+        now_filetime(),
+        system::utc_offset_secs(),
+        &type_name,
+    )
+}
+
+pub enum Msg {
+    /// Empty: changes of this folder can't be watched.
+    Watching(Watched),
+    Snapshot {
+        entries: Arc<Vec<Entry>>,
+        view: ViewModel,
+        spec: ViewSpec,
+    },
+    Done {
+        result: Result<(), Failure>,
+        truncated: bool,
+    },
+}
+
+/// A listing or search in progress. Dropping it cancels the work.
+pub struct Load {
+    cancel: CancelToken,
+    pub started: Instant,
+    pub rx: Receiver<Msg>,
+    pub scanned: Arc<AtomicU64>,
+}
+
+impl Drop for Load {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+/// Accumulates batches and publishes sorted snapshots at growing intervals, so the total effort stays linear-ish.
+struct Collector<'a> {
+    acc: Vec<Entry>,
+    spec: &'a ViewSpec,
+    tx: &'a Sender<Msg>,
+    wake: &'a Wake,
+    cancel: &'a CancelToken,
+    last: Instant,
+    interval: Duration,
+}
+
+impl Collector<'_> {
+    fn add(&mut self, batch: Vec<Entry>) {
+        let first = self.acc.is_empty() && !batch.is_empty();
+        self.acc.extend(batch);
+        if first || self.last.elapsed() >= self.interval {
+            self.publish();
+        }
+    }
+    fn publish(&mut self) {
+        if self.cancel.is_cancelled() {
+            return;
+        }
+        let begin = Instant::now();
+        self.send(self.acc.clone());
+        self.interval = (self.interval * 2)
+            .max(begin.elapsed() * 4)
+            .min(Duration::from_secs(2));
+        self.last = Instant::now();
+    }
+    fn send(&self, entries: Vec<Entry>) {
+        let view = build(&entries, self.spec);
+        // The receiver is gone after a navigation: nothing to do.
+        let _ = self.tx.send(Msg::Snapshot {
+            entries: Arc::new(entries),
+            view,
+            spec: self.spec.clone(),
+        });
+        (self.wake)();
+    }
+    fn finish(mut self, result: Result<(), Failure>, truncated: bool) {
+        if self.cancel.is_cancelled() {
+            return;
+        }
+        let all = std::mem::take(&mut self.acc);
+        self.send(all);
+        let _ = self.tx.send(Msg::Done { result, truncated });
+        (self.wake)();
+    }
+}
+
+pub struct Request {
+    pub loc: Location,
+    pub spec: ViewSpec,
+    pub watch: Option<Sender<WatchEvent>>,
+}
+
+pub fn start(req: Request, wake: Wake) -> Load {
+    let (tx, rx) = unbounded();
+    let cancel = CancelToken::new();
+    let scanned = Arc::new(AtomicU64::new(0));
+    let load = Load {
+        cancel: cancel.clone(),
+        started: Instant::now(),
+        rx,
+        scanned: scanned.clone(),
+    };
+    let failed = tx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("list".into())
+        .spawn(move || {
+            if let (Some(events), Location::Folder(dir)) = (req.watch, &req.loc) {
+                // Watch before listing, so that nothing that changes in between is missed.
+                let _ = tx.send(Msg::Watching(watch(dir, events, wake.clone())));
+            }
+            let mut c = Collector {
+                acc: Vec::new(),
+                spec: &req.spec,
+                tx: &tx,
+                wake: &wake,
+                cancel: &cancel,
+                last: Instant::now(),
+                interval: Duration::from_millis(80),
+            };
+            if let Location::Search { root, query } = &req.loc {
+                let truncated =
+                    search(root.as_deref(), query, &req.spec, &cancel, &scanned, &mut c);
+                c.finish(Ok(()), truncated);
+            } else {
+                let result = list(&req.loc, &cancel, &mut |batch| c.add(batch));
+                c.finish(result, false);
+            }
+        });
+    if let Err(e) = spawned {
+        let text = format!("Could not start listing: {e}");
+        let _ = failed.send(Msg::Done {
+            result: Err(Failure::other(text)),
+            truncated: false,
+        });
+    }
+    load
+}
+
+fn search(
+    root: Option<&Path>,
+    query: &str,
+    spec: &ViewSpec,
+    cancel: &CancelToken,
+    scanned: &AtomicU64,
+    c: &mut Collector,
+) -> bool {
+    let roots = match root {
+        Some(r) => vec![r.to_path_buf()],
+        None => {
+            let fixed = |d: &places::Drive| d.kind == places::DriveKind::Fixed;
+            places::drives()
+                .into_iter()
+                .filter(fixed)
+                .map(|d| d.root)
+                .collect()
+        }
+    };
+    let query = Query::parse(query, now_filetime(), system::utc_offset_secs());
+    if query.is_empty() {
+        return false;
+    }
+    let opts = SearchOptions {
+        include_hidden: spec.show_hidden,
+        include_system: spec.show_system,
+        max_results: MAX_RESULTS,
+    };
+    let (tx, rx) = unbounded::<Vec<Entry>>();
+    std::thread::scope(|s| {
+        let worker = s.spawn(|| {
+            // `tx` must be dropped when the search ends, or the loop below would never finish.
+            let tx = tx;
+            fx_fs::search::search(&roots, &query, opts, cancel, scanned, &|batch| {
+                let _ = tx.send(batch);
+            })
+        });
+        loop {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(batch) => c.add(batch),
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => c.add(Vec::new()),
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        worker.join().is_ok_and(|stats| stats.truncated)
+    })
+}
+
+fn watch(dir: &Path, events: Sender<WatchEvent>, wake: Wake) -> Watched {
+    if is_server(dir) {
+        return Watched(None);
+    }
+    let watcher = DirWatcher::new(dir, move |event| {
+        let _ = events.send(event);
+        wake();
+    });
+    Watched(watcher.ok())
+}
+
+/// What has to be brought up to date in a listing that is already shown.
+#[derive(Default)]
+pub struct Pending {
+    pub view: bool,
+    pub relist: bool,
+    /// Leaf names in the folder that may have changed.
+    pub touched: HashSet<OsString>,
+    /// Search results: (old path, new path) of items that were renamed, moved or deleted (old == new).
+    pub paths: Vec<(PathBuf, PathBuf)>,
+    pub watch: Option<Sender<WatchEvent>>,
+}
+
+impl Pending {
+    pub fn any(&self) -> bool {
+        self.view
+            || self.relist
+            || self.watch.is_some()
+            || !self.touched.is_empty()
+            || !self.paths.is_empty()
+    }
+}
+
+pub struct Update {
+    /// New entries and, for every old index, the new one (`merge::GONE` if removed). `None`: only the view changed.
+    pub entries: Option<(Arc<Vec<Entry>>, Vec<u32>)>,
+    pub view: ViewModel,
+    pub spec: ViewSpec,
+    pub fail: Option<Failure>,
+    pub watcher: Option<Watched>,
+}
+
+pub struct Job {
+    cancel: CancelToken,
+    pub rx: Receiver<Update>,
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+/// `renames`: (old, new) keys of items being renamed, which keep their identity in the index map.
+pub fn start_job(
+    loc: Location,
+    base: Arc<Vec<Entry>>,
+    todo: Pending,
+    spec: ViewSpec,
+    renames: Vec<(OsString, OsString)>,
+    wake: Wake,
+) -> Job {
+    let (tx, rx) = unbounded();
+    let cancel = CancelToken::new();
+    let job = Job {
+        cancel: cancel.clone(),
+        rx,
+    };
+    worker("refresh", move || {
+        let watcher = match (todo.watch, &loc) {
+            (Some(events), Location::Folder(dir)) => Some(watch(dir, events, wake.clone())),
+            _ => None,
+        };
+        let mut fail = None;
+        let merged = if todo.relist || todo.touched.len() > MAX_TOUCHED {
+            let mut all = Vec::new();
+            match list(&loc, &cancel, &mut |b| all.extend(b)) {
+                Ok(()) if !cancel.is_cancelled() => merge::all(&base, all),
+                Ok(()) => None,
+                Err(f) => {
+                    fail = Some(f);
+                    None
+                }
+            }
+        } else if let (Location::Folder(dir), false) = (&loc, todo.touched.is_empty()) {
+            merge::names(&base, stat_names(dir, todo.touched))
+        } else if !todo.paths.is_empty() {
+            merge::paths(
+                &base,
+                todo.paths
+                    .into_iter()
+                    .map(|(old, new)| (old, stat_result(&new)))
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        if !cancel.is_cancelled() {
+            let entries = merged.map(|(v, mut map)| {
+                merge::follow_renames(&base, &v, &mut map, &renames);
+                (Arc::new(v), map)
+            });
+            let view = build(entries.as_ref().map_or(&base, |(v, _)| v), &spec);
+            let _ = tx.send(Update {
+                entries,
+                view,
+                spec,
+                fail,
+                watcher,
+            });
+        }
+        wake();
+    });
+    job
+}
+
+fn stat_names(dir: &Path, names: HashSet<OsString>) -> HashMap<OsString, Option<Entry>> {
+    let mut out = HashMap::with_capacity(names.len());
+    for name in names {
+        match fx_fs::list::stat(&join(dir, &name)) {
+            Ok(e) => {
+                let key = merge::key(e.os_name());
+                let asked = merge::key(&name);
+                // An 8.3 alias or similar: the requested name itself is not in the folder.
+                if asked != key {
+                    out.entry(asked).or_insert(None);
+                }
+                out.insert(key, Some(e));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                out.entry(merge::key(&name)).or_insert(None);
+            }
+            // Locked or inaccessible at this moment: keep showing what we have.
+            Err(_) => {}
+        }
+    }
+    out
+}
+
+/// Entry of a search result at its (new) place, with `parent` set.
+fn stat_result(path: &Path) -> Option<Entry> {
+    let mut e = fx_fs::list::stat(path).ok()?;
+    e.parent = path.parent().map(Arc::from);
+    Some(e)
+}
+
+/// Like `Path::join`, but never lets the leaf name replace the folder.
+pub fn join(dir: &Path, name: &std::ffi::OsStr) -> PathBuf {
+    let mut s = OsString::from(dir);
+    if !matches!(s.as_encoded_bytes().last(), Some(b'\\' | b'/') | None) {
+        s.push("\\");
+    }
+    s.push(name);
+    PathBuf::from(s)
+}
+
+/// Closest ancestor that still exists. May block on slow drives.
+pub fn nearest_existing(path: &Path) -> Option<PathBuf> {
+    path.ancestors()
+        .skip(1)
+        .find(|p| fx_fs::list::stat(p).is_ok_and(|e| e.is_dir()))
+        .map(Path::to_path_buf)
+}
+
+pub fn scanned(load: &Load) -> u64 {
+    load.scanned.load(Ordering::Relaxed)
+}

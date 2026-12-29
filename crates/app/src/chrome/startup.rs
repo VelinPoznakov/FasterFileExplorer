@@ -1,0 +1,176 @@
+//! What to open at start, and what to remember at exit.
+use super::address::env;
+use crate::state::App;
+use eframe::egui;
+use fx_core::Location;
+use fx_core::settings::{Settings, StartWith};
+use std::ffi::OsString;
+use std::path::Path;
+
+/// Command line paths, last session or the configured start page.
+pub fn initial_locations(settings: &Settings, args: &[OsString]) -> Vec<Location> {
+    let cwd = std::env::current_dir().ok();
+    let given: Vec<Location> = args
+        .iter()
+        .filter_map(|a| from_arg(&a.to_string_lossy(), cwd.as_deref()))
+        .collect();
+    if !given.is_empty() {
+        return given;
+    }
+    match settings.start_with {
+        StartWith::Home => vec![Location::Home],
+        StartWith::ThisPc => vec![Location::ThisPc],
+        StartWith::LastSession if settings.last_session.is_empty() => vec![Location::Home],
+        StartWith::LastSession => settings.last_session.clone(),
+    }
+}
+
+/// `"C:\"` on a command line arrives as `C:"`, because the backslash escapes the quote. Nothing after a quote belongs to a path.
+fn clean(arg: &str) -> &str {
+    let arg = arg.trim().trim_start_matches('"');
+    arg.split('"').next().unwrap_or_default().trim_end()
+}
+
+fn from_arg(arg: &str, cwd: Option<&Path>) -> Option<Location> {
+    let mut text = clean(arg);
+    let mut select = false;
+    // The switches of explorer.exe, so that scripts written for it keep working.
+    for prefix in ["/select,", "/root,", "/e,"] {
+        if text
+            .get(..prefix.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+        {
+            select = prefix == "/select,";
+            text = clean(&text[prefix.len()..]);
+        }
+    }
+    if text.is_empty() || text.starts_with('-') {
+        return None;
+    }
+    match Location::parse(text, cwd, &env).ok()? {
+        Location::Folder(p) if select || is_file(&p) => {
+            p.parent().map(|d| Location::Folder(d.to_path_buf()))
+        }
+        loc => Some(loc),
+    }
+}
+
+/// A server that does not answer must not delay the window, so files on shares are recognised by their extension only.
+fn is_file(p: &Path) -> bool {
+    if p.to_string_lossy().starts_with("\\\\") {
+        return p.extension().is_some();
+    }
+    std::fs::metadata(fx_fs::list::verbatim(p)).is_ok_and(|m| m.is_file())
+}
+
+/// Position and size of the window when it is neither maximised nor minimised.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Geometry {
+    normal: Option<(f32, f32, f32, f32)>,
+    maximized: bool,
+}
+
+impl Geometry {
+    pub fn from_settings(settings: &Settings) -> Self {
+        match settings.window {
+            Some((x, y, w, h, maximized)) => Self {
+                normal: Some((x, y, w, h)),
+                maximized,
+            },
+            None => Self::default(),
+        }
+    }
+
+    pub fn update(&mut self, ctx: &egui::Context) {
+        let zoom = ctx.zoom_factor();
+        ctx.input(|i| {
+            let v = i.viewport();
+            if v.minimized == Some(true) || v.fullscreen == Some(true) {
+                return;
+            }
+            self.maximized = v.maximized.unwrap_or(false);
+            if let (false, Some(outer), Some(inner)) = (self.maximized, v.outer_rect, v.inner_rect)
+                && inner.width() >= 100.0
+                && inner.height() >= 100.0
+            {
+                // Window builders work in unzoomed points.
+                self.normal = Some((
+                    outer.min.x * zoom,
+                    outer.min.y * zoom,
+                    inner.width() * zoom,
+                    inner.height() * zoom,
+                ));
+            }
+        });
+    }
+
+    fn save(&self) -> Option<(f32, f32, f32, f32, bool)> {
+        self.normal.map(|(x, y, w, h)| (x, y, w, h, self.maximized))
+    }
+}
+
+pub fn before_exit(app: &mut App) {
+    if let Some(window) = app.chrome.geometry.save() {
+        app.settings.window = Some(window);
+    }
+    app.settings.last_session = app
+        .tabs
+        .iter()
+        .map(|t| t.pane().location().clone())
+        .collect();
+    // `App::shutdown` writes the file next; an older version still being written must not overtake it.
+    app.chrome.finish_saving();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<OsString> {
+        list.iter().map(Into::into).collect()
+    }
+
+    #[test]
+    fn arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a b.txt");
+        std::fs::write(&file, "").unwrap();
+        let folder = Location::Folder(dir.path().to_path_buf());
+        let s = Settings::default();
+        let d = dir.path().to_str().unwrap();
+        assert_eq!(initial_locations(&s, &args(&[d])), [folder.clone()]);
+        assert_eq!(
+            initial_locations(&s, &args(&[&format!("\"{d}\"")])),
+            [folder.clone()]
+        );
+        assert_eq!(
+            initial_locations(&s, &args(&[file.to_str().unwrap()])),
+            [folder.clone()]
+        );
+        assert_eq!(
+            initial_locations(&s, &args(&[&format!("/select,{}", file.display())])),
+            [folder]
+        );
+        assert_eq!(
+            initial_locations(&s, &args(&["C:\""])),
+            [Location::Folder("C:\\".into())]
+        );
+        assert_eq!(
+            initial_locations(&s, &args(&["--unknown"])),
+            [Location::Home]
+        );
+    }
+
+    #[test]
+    fn session() {
+        let mut s = Settings {
+            start_with: StartWith::LastSession,
+            ..Default::default()
+        };
+        assert_eq!(initial_locations(&s, &[]), [Location::Home]);
+        s.last_session = vec![Location::ThisPc, Location::RecycleBin];
+        assert_eq!(initial_locations(&s, &[]), s.last_session);
+        s.start_with = StartWith::ThisPc;
+        assert_eq!(initial_locations(&s, &[]), [Location::ThisPc]);
+    }
+}

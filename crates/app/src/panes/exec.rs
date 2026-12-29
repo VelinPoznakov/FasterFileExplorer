@@ -1,0 +1,880 @@
+//! Execution of the actions that belong to the panes.
+use super::layout::Layout;
+use super::loader::is_server;
+use super::ops::{self, Kind, OpInner, background, toast, try_in_background};
+use super::transfer::{self, Transfer, archive_selection, target_folder, what};
+use super::util::{pos_of, recount, worker};
+use super::{PanesState, Then, details, input, merge, nav, rename, sync};
+use crate::Action;
+use crate::state::{App, LoadState, Pane};
+use eframe::egui;
+use fx_core::Location;
+use fx_core::entry::ATTR_HIDDEN;
+use fx_core::ops::{OpRecord, OpRequest};
+use fx_core::rename::unique_name;
+use fx_core::settings::Settings;
+use fx_shell::drag::DropAction;
+use fx_shell::{clipboard, launch};
+use std::path::{Path, PathBuf};
+
+/// Opening more items than this at once is almost certainly a mistake.
+const MAX_OPEN: usize = 15;
+
+pub fn handle(ctx: &egui::Context, app: &mut App, action: Action) -> Option<Action> {
+    let id = app.pane().id;
+    match action {
+        Action::Navigate(loc) => nav::navigate(ctx, app, id, loc),
+        Action::NavigateNewTab(loc, activate) => new_tab(app, loc, activate),
+        Action::Reveal(path) => reveal(ctx, app, id, &path),
+        Action::Back => nav::back(ctx, app, id, -1),
+        Action::Forward => nav::back(ctx, app, id, 1),
+        Action::HistoryJump(delta) => nav::back(ctx, app, id, delta),
+        Action::Up => nav::up(ctx, app, id),
+        Action::Refresh => nav::refresh(ctx, app, id),
+        Action::OpenSelection => open_selection(ctx, app),
+        Action::OpenPath(path) => open_path(app, id, path),
+        Action::OpenSelectionNewTab => open_in_tabs(app),
+        Action::OpenWith => with_one(app, launch::open_with),
+        Action::RunAsAdmin => with_one(app, launch::run_as_admin),
+        Action::OpenTerminal => open_terminal(app),
+        Action::Properties => properties(app),
+        Action::Cut => transfer::copy(app, true),
+        Action::Copy => transfer::copy(app, false),
+        Action::Paste => transfer::paste(app),
+        Action::PasteShortcut => transfer::paste_shortcut(app),
+        Action::CopyPath => copy_path(app),
+        Action::CopyTo(dest) => send_to(app, dest, Transfer::Copy),
+        Action::MoveTo(dest) => send_to(app, dest, Transfer::Move { cut: false }),
+        // Pseudo targets such as the Recycle Bin have been translated by chrome before.
+        Action::Drop { dest, .. } if !dest.is_absolute() => {}
+        Action::Drop {
+            paths,
+            dest,
+            action,
+        } => match action {
+            DropAction::Copy => transfer::transfer(app, paths, dest, Transfer::Copy),
+            DropAction::Move => transfer::transfer(app, paths, dest, Transfer::Move { cut: false }),
+            DropAction::Link => transfer::link(app, paths, dest),
+            DropAction::None => {}
+        },
+        Action::Duplicate => duplicate(app),
+        Action::Delete => delete(app, false),
+        Action::DeletePermanently => delete(app, true),
+        Action::DeleteConfirmed { paths, permanent } => run_delete(app, paths, permanent),
+        Action::NewFolder => create(app, "New folder", true),
+        Action::NewFile(name) => create(app, &name, false),
+        Action::CreateShortcut => create_shortcut(app),
+        Action::Rename => return start_rename(app),
+        Action::CompressToZip => compress(app),
+        Action::ExtractAll => extract_all(app),
+        Action::RestoreSelection => restore(app, false),
+        Action::RestoreAll => restore(app, true),
+        Action::EmptyRecycleBinConfirmed => {
+            ops::start(
+                app,
+                "Empty Recycle Bin".into(),
+                OpRequest::EmptyRecycleBin,
+                OpInner::default(),
+            );
+        }
+        Action::Undo => {
+            if let Some(e) = app.undo.pop_undo() {
+                let inner = OpInner {
+                    kind: Kind::Undo,
+                    entry: Some(e.clone()),
+                    ..OpInner::for_pane(id)
+                };
+                ops::start(app, e.label, e.undo, inner);
+            }
+        }
+        Action::Redo => {
+            if let Some(e) = app.undo.pop_redo() {
+                let inner = OpInner {
+                    kind: Kind::Redo,
+                    entry: Some(e.clone()),
+                    ..OpInner::for_pane(id)
+                };
+                ops::start(app, e.label, e.redo, inner);
+            }
+        }
+        Action::RunOp { label, request } => ops::start(app, label, request, OpInner::for_pane(id)),
+        Action::SelectAll => select(app.pane_mut(), |s, order| s.select_all(order)),
+        Action::SelectNone => select(app.pane_mut(), |s, _| s.clear()),
+        Action::InvertSelection => select(app.pane_mut(), |s, order| s.invert(order)),
+        Action::SetViewMode(mode) => change_view(app, |v| v.mode = mode),
+        Action::SortBy(column) => change_view(app, |v| {
+            v.sort.descending = v.sort.column == column && !v.sort.descending;
+            v.sort.column = column;
+        }),
+        Action::SetSortDescending(on) => change_view(app, |v| v.sort.descending = on),
+        Action::SetGroup(group) => change_view(app, |v| v.group = group),
+        Action::ToggleColumn(column) => details::toggle(&mut app.settings, column),
+        Action::AutoSizeColumns => auto_size(ctx, app),
+        Action::SetFilter(text) => set_filter(app, text),
+        Action::Search(query) => search(ctx, app, id, &query),
+        Action::ToggleHiddenAttribute => toggle_hidden(app),
+        Action::FocusPane => focus_pane(ctx, app.pane_mut()),
+        Action::ToggleDualPane => toggle_dual(app),
+        Action::SwitchPane => {
+            let tab = app.tab_mut();
+            if tab.panes.len() > 1 {
+                tab.active = 1 - tab.active.min(1);
+            }
+        }
+        // Fired by us; the message is chrome's part.
+        other => return Some(other),
+    }
+    None
+}
+
+fn new_tab(app: &mut App, loc: Location, activate: bool) {
+    let tab = app.make_tab(loc);
+    let at = (app.active_tab + 1).min(app.tabs.len());
+    app.tabs.insert(at, tab);
+    if activate {
+        app.active_tab = at;
+    }
+}
+
+fn reveal(ctx: &egui::Context, app: &mut App, id: u64, path: &Path) {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        nav::navigate(ctx, app, id, Location::Folder(path.to_path_buf()));
+        return;
+    };
+    let loc = Location::Folder(parent.to_path_buf());
+    if !nav::find(app, id).is_some_and(|p| nav::same_location(p.location(), &loc)) {
+        nav::navigate(ctx, app, id, loc);
+    }
+    if let Some(pane) = nav::find(app, id) {
+        pane.inner.restore = None;
+        sync::select_when_listed(pane, [name.to_owned()], false);
+    }
+}
+
+// ---- opening ----
+
+fn open_selection(ctx: &egui::Context, app: &mut App) {
+    let id = app.pane().id;
+    let pane = app.pane();
+    if *pane.location() == Location::RecycleBin {
+        if !pane.selection.is_empty() {
+            app.push(Action::Toast {
+                text: "Restore the item to open it.".into(),
+                error: false,
+            });
+        }
+        return;
+    }
+    let selected: Vec<u32> = pane
+        .view
+        .order
+        .iter()
+        .copied()
+        .filter(|&i| pane.selection.contains(i))
+        .collect();
+    if selected.len() > MAX_OPEN {
+        app.push(toast(format!(
+            "Select at most {MAX_OPEN} items to open them together."
+        )));
+        return;
+    }
+    if let [one] = selected[..] {
+        let folder = pane
+            .entries
+            .get(one as usize)
+            .and_then(|e| input::folder_location(pane, e));
+        if let Some(loc) = folder {
+            nav::navigate(ctx, app, id, loc);
+            return;
+        }
+    }
+    for i in selected {
+        let pane = app.pane();
+        let Some(e) = pane.entries.get(i as usize) else {
+            continue;
+        };
+        if let Some(loc) = input::folder_location(pane, e) {
+            new_tab(app, loc, false);
+        } else if let Location::Archive { zip, inner } = pane.location() {
+            let (zip, item) = (zip.clone(), input::join_inner(inner, &e.name));
+            open_from_archive(app, zip, item);
+        } else if let Some(path) = pane.path_of(i) {
+            open_path(app, id, path);
+        }
+    }
+}
+
+fn is_zip(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+}
+
+/// Folders are shown in the pane, archives browsed, everything else goes to its program.
+fn open_path(app: &mut App, pane: u64, path: PathBuf) {
+    background(app, move || {
+        let go = |loc: Location| -> Option<Then> {
+            Some(Box::new(move |ctx: &egui::Context, app: &mut App| {
+                nav::navigate(ctx, app, pane, loc)
+            }))
+        };
+        // Follows links, so that a linked folder opens here as well.
+        let dir = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.is_dir());
+        if is_server(&path) || dir(&path) {
+            return go(Location::Folder(path));
+        }
+        if is_zip(&path) {
+            return go(Location::Archive {
+                zip: path,
+                inner: String::new(),
+            });
+        }
+        if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+            && let Some(target) = launch::resolve_shortcut(&path)
+            && dir(&target)
+        {
+            return go(Location::Folder(target));
+        }
+        let error = launch::open(&path).err()?;
+        Some(Box::new(move |_, app| app.push(toast(error))))
+    });
+}
+
+/// Programs can't read inside a .zip: open a temporary copy, as Explorer does.
+fn open_from_archive(app: &mut App, zip: PathBuf, item: String) {
+    background(app, move || {
+        let unique = format!("{}-{}", std::process::id(), fx_core::format::now_filetime());
+        let dir = std::env::temp_dir().join("NewFileExplorer").join(unique);
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            return Some(Box::new(move |_, app| {
+                app.push(toast(format!("Could not create a temporary folder: {e}")))
+            }));
+        }
+        Some(Box::new(move |_, app| {
+            let label = format!("Open {}", item.rsplit('/').next().unwrap_or(&item));
+            let then = Box::new(|app: &mut App, outcome: &fx_core::ops::OpOutcome| {
+                if let Some(OpRecord::Created { path }) = outcome.records.first() {
+                    let path = path.clone();
+                    try_in_background(app, move || launch::open(&path));
+                }
+            });
+            let inner = OpInner {
+                kind: Kind::Quiet,
+                then: Some(then),
+                ..Default::default()
+            };
+            ops::start(
+                app,
+                label,
+                OpRequest::Extract {
+                    zip,
+                    dest_dir: dir,
+                    entries: Some(vec![item]),
+                },
+                inner,
+            );
+        }))
+    });
+}
+
+fn open_in_tabs(app: &mut App) {
+    let pane = app.pane();
+    let selected = pane
+        .view
+        .order
+        .iter()
+        .filter(|&&i| pane.selection.contains(i));
+    let folders: Vec<Location> = selected
+        .filter_map(|&i| {
+            let e = pane.entries.get(i as usize)?;
+            let zip = || {
+                let path = pane.path_of(i).filter(|p| is_zip(p))?;
+                (pane.location().folder().is_some()).then_some(Location::Archive {
+                    zip: path,
+                    inner: String::new(),
+                })
+            };
+            input::folder_location(pane, e).or_else(zip)
+        })
+        .collect();
+    if folders.len() > MAX_OPEN {
+        app.push(toast(format!(
+            "Select at most {MAX_OPEN} folders to open them together."
+        )));
+        return;
+    }
+    // Inserted right after the current tab, so the last one goes in first.
+    for (i, loc) in folders.into_iter().enumerate().rev() {
+        new_tab(app, loc, i == 0);
+    }
+}
+
+/// Path of the only selected item that exists on disk.
+fn one_path(app: &App) -> Option<PathBuf> {
+    let (i, _) = app.pane().single_selected()?;
+    if matches!(
+        app.pane().location(),
+        Location::Archive { .. } | Location::RecycleBin
+    ) {
+        return None;
+    }
+    app.pane().path_of(i)
+}
+
+fn with_one(app: &mut App, call: fn(&Path) -> Result<(), String>) {
+    match one_path(app) {
+        Some(path) => try_in_background(app, move || call(&path)),
+        None if app.pane().selection.is_empty() => {}
+        None => app.push(toast("Select a single item in a folder to do this.")),
+    }
+}
+
+fn open_terminal(app: &mut App) {
+    let selected = app
+        .pane()
+        .single_selected()
+        .filter(|(_, e)| e.is_dir())
+        .map(|(i, _)| i);
+    let dir = selected
+        .and_then(|_| one_path(app))
+        .or_else(|| app.pane().location().folder().map(Path::to_path_buf));
+    match dir {
+        Some(dir) => try_in_background(app, move || launch::open_terminal(&dir)),
+        None => app.push(toast("Open a folder first.")),
+    }
+}
+
+fn properties(app: &mut App) {
+    let mut paths = app.pane().selected_paths();
+    if paths.is_empty() {
+        paths = match app.pane().location() {
+            Location::Folder(dir) => vec![dir.clone()],
+            Location::Archive { zip, .. } => vec![zip.clone()],
+            _ => return,
+        };
+    }
+    try_in_background(app, move || launch::properties(&paths));
+}
+
+fn copy_path(app: &mut App) {
+    let pane = app.pane();
+    let mut paths: Vec<String> = match pane.location() {
+        Location::Archive { zip, .. } => {
+            let zip = zip.display().to_string();
+            archive_selection(app)
+                .iter()
+                .map(|e| format!("{zip}\\{}", e.replace('/', "\\")))
+                .collect()
+        }
+        _ => pane
+            .selected_paths()
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect(),
+    };
+    if paths.is_empty() {
+        paths.extend(pane.location().folder().map(|d| d.display().to_string()));
+    }
+    if paths.is_empty() {
+        return;
+    }
+    let lines: Vec<String> = paths.iter().map(|p| format!("\"{p}\"")).collect();
+    if let Err(e) = clipboard::set_text(&lines.join("\r\n")) {
+        app.push(toast(e));
+    }
+}
+
+// ---- file operations ----
+
+fn send_to(app: &mut App, dest: PathBuf, kind: Transfer) {
+    match app.pane().location().clone() {
+        Location::Archive { zip, .. } => {
+            let entries = archive_selection(app);
+            if !entries.is_empty() {
+                transfer::extract(app, zip, dest, Some(entries));
+            }
+        }
+        Location::RecycleBin => app.push(toast("Restore items of the Recycle Bin first.")),
+        _ => {
+            let paths = app.pane().selected_paths();
+            transfer::transfer(app, paths, dest, kind);
+        }
+    }
+}
+
+/// Selected paths of an ordinary folder or search; explains itself where that makes no sense.
+fn ordinary_selection(app: &mut App) -> Vec<PathBuf> {
+    match app.pane().location() {
+        Location::Folder(d) if !is_server(d) => app.pane().selected_paths(),
+        Location::Search { .. } => app.pane().selected_paths(),
+        Location::Archive { .. } if !app.pane().selection.is_empty() => {
+            app.push(toast(
+                "Items inside a .zip can't be changed. Extract them first.",
+            ));
+            Vec::new()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Group paths by their folder, keeping the order.
+fn by_folder(paths: Vec<PathBuf>) -> Vec<(PathBuf, Vec<PathBuf>)> {
+    let mut out: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
+    for p in paths {
+        let Some(dir) = p.parent().map(Path::to_path_buf) else {
+            continue;
+        };
+        match out.iter_mut().find(|(d, _)| *d == dir) {
+            Some((_, list)) => list.push(p),
+            None => out.push((dir, vec![p])),
+        }
+    }
+    out
+}
+
+fn run_per_folder(
+    app: &mut App,
+    label: String,
+    paths: Vec<PathBuf>,
+    request: fn(PathBuf, Vec<PathBuf>) -> OpRequest,
+) {
+    let mut steps: Vec<OpRequest> = by_folder(paths)
+        .into_iter()
+        .map(|(dir, list)| request(dir, list))
+        .collect();
+    let request = match steps.len() {
+        0 => return,
+        1 => steps.remove(0),
+        _ => OpRequest::Batch(steps),
+    };
+    let inner = OpInner::for_pane(app.pane().id);
+    ops::start(app, label, request, inner);
+}
+
+fn duplicate(app: &mut App) {
+    let paths = ordinary_selection(app);
+    run_per_folder(
+        app,
+        format!("Duplicate {}", what(&paths)),
+        paths,
+        |dest_dir, sources| OpRequest::Copy {
+            sources,
+            dest_dir,
+            keep_both: true,
+        },
+    );
+}
+
+fn create_shortcut(app: &mut App) {
+    let paths = ordinary_selection(app);
+    run_per_folder(
+        app,
+        format!("Create shortcut to {}", what(&paths)),
+        paths,
+        |dest_dir, targets| OpRequest::CreateShortcuts { targets, dest_dir },
+    );
+}
+
+fn delete(app: &mut App, permanent: bool) {
+    let bin = *app.pane().location() == Location::RecycleBin;
+    let paths = if bin {
+        app.pane().selected_paths()
+    } else {
+        ordinary_selection(app)
+    };
+    if paths.is_empty() {
+        return;
+    }
+    // Deleting from the Recycle Bin can't be taken back.
+    let permanent = permanent || bin;
+    if permanent || app.settings.confirm_recycle {
+        app.push(Action::ConfirmDelete { paths, permanent });
+    } else {
+        run_delete(app, paths, false);
+    }
+}
+
+fn run_delete(app: &mut App, paths: Vec<PathBuf>, permanent: bool) {
+    if paths.is_empty() {
+        return;
+    }
+    let label = format!(
+        "{} {}",
+        if permanent {
+            "Permanently delete"
+        } else {
+            "Delete"
+        },
+        what(&paths)
+    );
+    let inner = OpInner::for_pane(app.pane().id);
+    ops::start(app, label, OpRequest::Delete { paths, permanent }, inner);
+}
+
+fn create(app: &mut App, wanted: &str, folder: bool) {
+    let Some(parent) = target_folder(app) else {
+        return;
+    };
+    let taken: std::collections::HashSet<_> = app
+        .pane()
+        .entries
+        .iter()
+        .map(|e| merge::key(e.os_name()))
+        .collect();
+    let name = unique_name(wanted, folder, &|n| taken.contains(&merge::key(n.as_ref())));
+    let request = if folder {
+        OpRequest::CreateFolder {
+            parent,
+            name: name.clone(),
+        }
+    } else {
+        OpRequest::CreateFile {
+            parent,
+            name: name.clone(),
+        }
+    };
+    // A filter would hide the new item.
+    if !app.pane().filter.is_empty() {
+        set_filter(app, String::new());
+    }
+    let inner = OpInner {
+        rename: true,
+        ..OpInner::for_pane(app.pane().id)
+    };
+    ops::start(app, format!("Create {name}"), request, inner);
+}
+
+fn start_rename(app: &mut App) -> Option<Action> {
+    let pane = app.pane_mut();
+    if !rename::allowed(pane) {
+        let _ = ordinary_selection(app);
+        return None;
+    }
+    match pane.selection.len() {
+        0 => None,
+        1 => {
+            let one = pane.selection.iter().next();
+            if let Some(i) = one.filter(|&i| pos_of(&pane.view, i).is_some()) {
+                rename::begin(pane, i);
+            }
+            None
+        }
+        _ => {
+            app.push(Action::ShowBulkRename);
+            None
+        }
+    }
+}
+
+fn compress(app: &mut App) {
+    let paths = ordinary_selection(app);
+    let Some(first) = paths.first() else { return };
+    let single_file = paths.len() == 1
+        && app
+            .pane()
+            .single_selected()
+            .is_some_and(|(_, e)| !e.is_dir());
+    let name = if single_file {
+        first.file_stem()
+    } else {
+        first.file_name()
+    };
+    let (Some(dir), Some(name)) = (first.parent(), name) else {
+        return;
+    };
+    let mut leaf = name.to_owned();
+    leaf.push(".zip");
+    let (zip, label) = (
+        super::loader::join(dir, &leaf),
+        format!("Compress {}", what(&paths)),
+    );
+    let inner = OpInner {
+        rename: true,
+        ..OpInner::for_pane(app.pane().id)
+    };
+    ops::start(
+        app,
+        label,
+        OpRequest::Compress {
+            sources: paths,
+            zip,
+        },
+        inner,
+    );
+}
+
+fn extract_all(app: &mut App) {
+    let id = app.pane().id;
+    let jobs: Vec<(PathBuf, Option<Vec<String>>)> = match app.pane().location() {
+        Location::Archive { zip, inner } => {
+            let mut items = archive_selection(app);
+            if items.is_empty() && !inner.is_empty() {
+                items.push(inner.clone());
+            }
+            vec![(zip.clone(), (!items.is_empty()).then_some(items))]
+        }
+        Location::Folder(_) | Location::Search { .. } => app
+            .pane()
+            .selected_paths()
+            .into_iter()
+            .filter(|p| is_zip(p))
+            .map(|p| (p, None))
+            .collect(),
+        _ => Vec::new(),
+    };
+    if jobs.is_empty() {
+        return;
+    }
+    // Finding a free folder name needs the disk.
+    background(app, move || {
+        let jobs: Vec<_> = jobs
+            .into_iter()
+            .filter_map(|(zip, items)| Some((free_folder(&zip)?, zip, items)))
+            .collect();
+        Some(Box::new(move |_, app| {
+            for (dest_dir, zip, entries) in jobs {
+                let label = format!("Extract {}", what(&[&zip]));
+                ops::start(
+                    app,
+                    label,
+                    OpRequest::Extract {
+                        zip,
+                        dest_dir,
+                        entries,
+                    },
+                    OpInner::for_pane(id),
+                );
+            }
+        }))
+    });
+}
+
+/// "photos.zip" -> "photos" next to it, or "photos (2)" if that exists.
+fn free_folder(zip: &Path) -> Option<PathBuf> {
+    let (dir, stem) = (zip.parent()?, zip.file_stem()?.to_string_lossy());
+    let exists = |n: &str| {
+        super::loader::join(dir, n.as_ref())
+            .symlink_metadata()
+            .is_ok()
+    };
+    Some(super::loader::join(
+        dir,
+        unique_name(&stem, true, &exists).as_ref(),
+    ))
+}
+
+fn restore(app: &mut App, all: bool) {
+    let pane = app.pane();
+    if *pane.location() != Location::RecycleBin {
+        return;
+    }
+    let wanted = pane
+        .entries
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| all || pane.selection.contains(*i as u32));
+    let items: Vec<(PathBuf, PathBuf)> = wanted
+        .filter_map(|(_, e)| {
+            let r = e.recycle.as_ref()?;
+            Some((
+                r.physical.clone(),
+                super::loader::join(&r.original_dir, e.os_name()),
+            ))
+        })
+        .collect();
+    if items.is_empty() {
+        return;
+    }
+    let names: Vec<&PathBuf> = items.iter().map(|(_, to)| to).collect();
+    let label = format!("Restore {}", what(&names));
+    ops::start(app, label, OpRequest::Restore { items }, OpInner::default());
+}
+
+fn toggle_hidden(app: &mut App) {
+    let paths = ordinary_selection(app);
+    if paths.is_empty() {
+        return;
+    }
+    let pane = app.pane();
+    let all_hidden = pane
+        .selection
+        .iter()
+        .filter_map(|i| pane.entries.get(i as usize))
+        .all(|e| e.is_hidden());
+    let (set, clear) = if all_hidden {
+        (0, ATTR_HIDDEN)
+    } else {
+        (ATTR_HIDDEN, 0)
+    };
+    background(app, move || {
+        let error = paths
+            .iter()
+            .filter_map(|p| launch::set_attributes(p, set, clear).err())
+            .next();
+        Some(Box::new(move |_, app| {
+            ops::touch_paths(app, paths.iter());
+            if let Some(e) = error {
+                app.push(toast(e));
+            }
+        }))
+    });
+}
+
+// ---- view ----
+
+fn select(pane: &mut Pane, change: impl FnOnce(&mut fx_core::selection::Selection, &[u32])) {
+    change(&mut pane.selection, &pane.view.order);
+    recount(pane);
+}
+
+pub fn remember_view(settings: &mut Settings, pane: &Pane) {
+    if let Location::Folder(dir) = pane.location() {
+        settings.remember_view(dir, pane.folder_view.clone());
+    }
+}
+
+fn change_view(app: &mut App, change: impl FnOnce(&mut fx_core::settings::FolderView)) {
+    let tab = app.active_tab.min(app.tabs.len() - 1);
+    let App { tabs, settings, .. } = app;
+    let pane = tabs[tab].pane_mut();
+    let before = pane.folder_view.clone();
+    change(&mut pane.folder_view);
+    if pane.folder_view == before {
+        return;
+    }
+    remember_view(settings, pane);
+    if pane.folder_view.group != before.group {
+        pane.inner.collapsed.clear();
+    }
+    if (pane.folder_view.sort, pane.folder_view.group) != (before.sort, before.group) {
+        sync::refresh_view(settings, pane);
+    }
+    // Keep an eye on the item the user is working with.
+    pane.inner.reveal = pane.selection.focus.filter(|&f| pane.selection.contains(f));
+}
+
+fn auto_size(ctx: &egui::Context, app: &mut App) {
+    let tab = app.active_tab.min(app.tabs.len() - 1);
+    let App {
+        tabs,
+        settings,
+        panes,
+        ..
+    } = app;
+    let pane = tabs[tab].pane();
+    let mut columns: Vec<_> = settings.columns.iter().map(|(c, _)| *c).collect();
+    match pane.location() {
+        Location::RecycleBin => columns.extend([
+            fx_core::view::Column::Folder,
+            fx_core::view::Column::Deleted,
+        ]),
+        Location::Search { .. } => columns.push(fx_core::view::Column::Folder),
+        _ => {}
+    }
+    for col in columns {
+        let width = details::best_width(ctx, settings, pane, col);
+        details::set_width(settings, panes, col, width);
+    }
+}
+
+fn set_filter(app: &mut App, text: String) {
+    let tab = app.active_tab.min(app.tabs.len() - 1);
+    let App { tabs, settings, .. } = app;
+    let pane = tabs[tab].pane_mut();
+    if pane.filter != text {
+        pane.filter = text;
+        pane.inner.scroll_to = Some((0.0, 0.0));
+        sync::refresh_view(settings, pane);
+    }
+}
+
+fn search(ctx: &egui::Context, app: &mut App, id: u64, query: &str) {
+    let query = query.trim();
+    let current = app.pane().location().clone();
+    let root = match &current {
+        Location::Folder(dir) => Some(dir.clone()),
+        Location::Search { root, .. } => root.clone(),
+        // These lists are complete already: narrow them down instead.
+        Location::Archive { .. } | Location::RecycleBin => {
+            set_filter(app, query.to_owned());
+            return;
+        }
+        _ => None,
+    };
+    let searching = matches!(current, Location::Search { .. });
+    if query.is_empty() {
+        if searching {
+            nav::navigate(
+                ctx,
+                app,
+                id,
+                root.map_or(Location::ThisPc, Location::Folder),
+            );
+        }
+        return;
+    }
+    let loc = Location::Search {
+        root,
+        query: query.to_owned(),
+    };
+    if searching && loc != current {
+        // Refining a search is one step in the history, not one per letter.
+        nav::replace(ctx, app, id, loc);
+    } else {
+        nav::navigate(ctx, app, id, loc);
+    }
+}
+
+fn focus_pane(ctx: &egui::Context, pane: &mut Pane) {
+    ctx.memory_mut(|m| {
+        if let Some(id) = m.focused() {
+            m.surrender_focus(id);
+        }
+    });
+    if pane.selection.focus.is_none() {
+        let first = pane
+            .inner
+            .layout
+            .as_ref()
+            .and_then(Layout::first)
+            .and_then(|p| pane.view.order.get(p as usize));
+        if let Some(&idx) = first {
+            pane.selection.select_only(idx);
+            recount(pane);
+        }
+    }
+}
+
+fn toggle_dual(app: &mut App) {
+    if app.tab().panes.len() > 1 {
+        let tab = app.tab_mut();
+        let keep = tab.active.min(tab.panes.len() - 1);
+        tab.panes.swap(0, keep);
+        tab.panes.truncate(1);
+        tab.active = 0;
+    } else {
+        let loc = app.pane().location().clone();
+        let pane = app.make_pane(loc);
+        app.tab_mut().panes.push(pane);
+    }
+}
+
+impl PanesState {
+    /// The location is gone: look for the closest folder that still exists and show that.
+    pub(super) fn go_to_nearest(&self, ctx: &egui::Context, pane: &mut Pane) {
+        let (tx, wake, id) = (self.tx.clone(), crate::state::wake(ctx), pane.id);
+        let from = match pane.location() {
+            Location::Folder(dir) => dir.clone(),
+            Location::Archive { zip, .. } => zip.clone(),
+            _ => return,
+        };
+        pane.load = LoadState::Loading;
+        worker("find parent", move || {
+            let to =
+                super::loader::nearest_existing(&from).map_or(Location::ThisPc, Location::Folder);
+            let _ = tx.send(Box::new(move |ctx, app| nav::navigate(ctx, app, id, to)));
+            wake();
+        });
+    }
+}

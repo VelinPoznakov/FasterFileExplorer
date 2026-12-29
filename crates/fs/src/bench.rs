@@ -1,0 +1,181 @@
+//! Measurements, not checks. Run with:
+//! `cargo test -p fx_fs --release -- --ignored --nocapture --test-threads 1`
+use crate::search::{SearchOptions, search};
+use crate::{archive, list, size};
+use fx_core::query::Query;
+use fx_core::{CancelToken, Entry};
+use std::fs;
+use std::hint::black_box;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::time::{Duration, Instant};
+
+/// Best of several runs, so that everything comes from the cache and the overhead is what counts.
+fn best<T>(what: &str, mut f: impl FnMut() -> T) -> Duration {
+    let time = (0..7)
+        .map(|_| {
+            let start = Instant::now();
+            black_box(f());
+            start.elapsed()
+        })
+        .min()
+        .unwrap_or_default();
+    println!("{what:<58} {:>9.2} ms", time.as_secs_f64() * 1000.0);
+    time
+}
+
+fn std_walk(dir: &Path, bytes: &mut u64, hits: &mut usize) {
+    for entry in fs::read_dir(dir).unwrap().flatten() {
+        let meta = entry.metadata().unwrap();
+        *bytes += meta.len();
+        *hits += usize::from(
+            entry
+                .file_name()
+                .to_string_lossy()
+                .to_lowercase()
+                .contains("77"),
+        );
+        if meta.is_dir() {
+            std_walk(&entry.path(), bytes, hits);
+        }
+    }
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_list_dir() {
+    const COUNT: usize = 50_000;
+    let t = tempfile::tempdir().unwrap();
+    for i in 0..COUNT {
+        fs::write(t.path().join(format!("Some document number {i}.txt")), b"").unwrap();
+    }
+    println!("one folder with {COUNT} files");
+    best("std::fs::read_dir + metadata", || {
+        let all: Vec<_> = fs::read_dir(t.path())
+            .unwrap()
+            .flatten()
+            .map(|e| (e.file_name(), e.metadata().unwrap()))
+            .collect();
+        assert_eq!(all.len(), COUNT);
+    });
+    best("std::fs::read_dir + fs::metadata(path)", || {
+        fs::read_dir(t.path())
+            .unwrap()
+            .flatten()
+            .map(|e| fs::metadata(e.path()).unwrap().len())
+            .sum::<u64>()
+    });
+    best("list::read_all", || {
+        assert_eq!(list::read_all(t.path()).unwrap().len(), COUNT)
+    });
+    best("list::list_dir until the first batch", || {
+        let cancel = CancelToken::new();
+        list::list_dir(t.path(), &cancel, &mut |_| cancel.cancel()).unwrap();
+    });
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_tree() {
+    let t = tempfile::tempdir().unwrap();
+    let start = Instant::now();
+    std::thread::scope(|scope| {
+        for a in 0..10 {
+            let root = t.path().join(format!("area {a}"));
+            scope.spawn(move || {
+                for b in 0..100 {
+                    let dir = root.join(format!("project {}/part {b}", b % 10));
+                    fs::create_dir_all(&dir).unwrap();
+                    for c in 0..100 {
+                        fs::write(
+                            dir.join(format!("file {c} of {b}.txt")),
+                            "some text to look at ".repeat(20),
+                        )
+                        .unwrap();
+                    }
+                }
+            });
+        }
+    });
+    println!(
+        "tree with 100 000 files in 1 110 folders, created in {:?}",
+        start.elapsed()
+    );
+    best("std::fs recursion with metadata, one thread", || {
+        let (mut bytes, mut hits) = (0, 0);
+        std_walk(t.path(), &mut bytes, &mut hits);
+        (bytes, hits)
+    });
+    best("size::dir_size", || {
+        let size = size::dir_size(t.path(), &CancelToken::new()).unwrap();
+        assert_eq!((size.files, size.dirs), (100_000, 1_110));
+    });
+    let roots = [t.path().to_path_buf()];
+    let run = |text: &str| {
+        let query = Query::parse(text, 0, 0);
+        let opts = SearchOptions {
+            include_hidden: true,
+            include_system: true,
+            max_results: usize::MAX,
+        };
+        best(&format!("search \"{text}\""), || {
+            let send = |batch: Vec<Entry>| drop(black_box(batch));
+            search(
+                &roots,
+                &query,
+                opts,
+                &CancelToken::new(),
+                &AtomicU64::new(0),
+                &send,
+            )
+        });
+    };
+    run("77");
+    run("nothing at all");
+    run("*.txt");
+    run("content:missing");
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_archive() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("src");
+    let words = ["alpha ", "beta ", "gamma\n", "delta ", "epsilon ", "zeta\n"];
+    let mut state = 1usize;
+    for i in 0..3_000 {
+        let dir = src.join(format!("{}", i % 30));
+        fs::create_dir_all(&dir).unwrap();
+        let mut text = String::new();
+        while text.len() < 50_000 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            text.push_str(words[(state >> 33) % words.len()]);
+        }
+        fs::write(dir.join(format!("{i}.txt")), text).unwrap();
+    }
+    println!("archive of 3 000 text files, 150 MB");
+    let zip = t.path().join("a.zip");
+    let wake: fx_core::ops::Wake = Arc::new(|| {});
+    let time = |what: &str, f: &dyn Fn() -> fx_core::ops::OpHandle| {
+        let start = Instant::now();
+        let outcome = f().outcome.recv().unwrap();
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        println!(
+            "{what:<58} {:>9.2} ms",
+            start.elapsed().as_secs_f64() * 1000.0
+        );
+    };
+    let sources: Vec<PathBuf> = vec![src];
+    // The first access to new files includes the virus scanner.
+    for run in ["compress, first time", "compress, again"] {
+        time(run, &|| {
+            archive::start_compress(sources.clone(), zip.clone(), wake.clone())
+        });
+    }
+    time("extract", &|| {
+        archive::start_extract(zip.clone(), t.path().join("out"), None, wake.clone())
+    });
+}

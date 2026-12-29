@@ -1,0 +1,734 @@
+//! Preview and details pane on the right.
+use super::icons::{self, Icon};
+use super::theme::{Theme, medium};
+use super::widgets::{self, IconButton};
+use super::worker::{Job, Poll};
+use crate::Action;
+use crate::state::App;
+use eframe::egui::{self, Rect, Sense, Ui, pos2, vec2};
+use fx_core::entry::{
+    ATTR_ARCHIVE, ATTR_COMPRESSED, ATTR_ENCRYPTED, ATTR_HIDDEN, ATTR_READONLY, ATTR_REPARSE_POINT,
+    ATTR_SYSTEM,
+};
+use fx_core::settings::SidePane;
+use fx_core::{Entry, FileKind, Location, format};
+use fx_fs::size::DirSize;
+use fx_shell::images::{ImageKey, has_own_icon};
+use fx_shell::system::{format_time, type_name};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const MAX_TEXT: usize = 256 * 1024;
+/// Very long lines are cut: laying them out would stall the UI and nobody reads them here.
+const MAX_LINE: usize = 1000;
+const MAX_ZIP_ITEMS: usize = 500;
+/// The selection must rest this long before anything is read, so holding an arrow key stays smooth.
+const SETTLE: Duration = Duration::from_millis(120);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Subject {
+    path: PathBuf,
+    modified: u64,
+    size: u64,
+}
+
+struct FolderInfo {
+    folders: u64,
+    files: u64,
+}
+
+enum Loaded {
+    Text {
+        lines: Vec<String>,
+        truncated: bool,
+        encoding: &'static str,
+    },
+    Zip {
+        items: Vec<(String, bool, u64)>,
+        more: usize,
+    },
+    Failed(String),
+    /// Nothing to show beyond the icon.
+    Plain,
+}
+
+#[derive(Default)]
+pub struct SideState {
+    subject: Option<Subject>,
+    since: Option<Instant>,
+    started: bool,
+    content: Option<Loaded>,
+    content_job: Option<Job<Loaded>>,
+    folder: Option<Result<FolderInfo, String>>,
+    folder_job: Option<Job<Result<FolderInfo, String>>>,
+    size: Option<DirSize>,
+    size_job: Option<Job<Option<DirSize>>>,
+}
+
+fn poll<T: Send + 'static>(slot: &mut Option<Job<T>>, into: &mut Option<T>) {
+    match slot.as_ref().map(Job::poll) {
+        Some(Poll::Ready(v)) => {
+            *into = Some(v);
+            *slot = None;
+        }
+        Some(Poll::Lost) => *slot = None,
+        _ => {}
+    }
+}
+
+impl SideState {
+    /// Forget everything about the previous item; its jobs are cancelled by being dropped.
+    fn set_subject(&mut self, subject: Option<Subject>) {
+        if self.subject != subject {
+            *self = Self {
+                subject,
+                since: Some(Instant::now()),
+                ..Self::default()
+            };
+        }
+    }
+
+    fn pump(&mut self) {
+        poll(&mut self.content_job, &mut self.content);
+        poll(&mut self.folder_job, &mut self.folder);
+        let mut size = None;
+        poll(&mut self.size_job, &mut size);
+        if let Some(size) = size {
+            self.size = size;
+        }
+    }
+
+    /// Start reading once the selection has settled.
+    fn start(&mut self, ctx: &egui::Context, entry: &Entry, preview: bool) {
+        if self.started {
+            return;
+        }
+        let (Some(subject), Some(since)) = (&self.subject, self.since) else {
+            return;
+        };
+        let waited = since.elapsed();
+        if waited < SETTLE {
+            ctx.request_repaint_after(SETTLE - waited);
+            return;
+        }
+        self.started = true;
+        let path = subject.path.clone();
+        // Contents that are only in the cloud would be downloaded by reading them.
+        if entry.is_cloud_only() {
+            return;
+        }
+        if entry.is_dir() {
+            if entry.is_link() {
+                return;
+            }
+            let dir = path.clone();
+            self.folder_job = Some(Job::spawn(ctx, "folder-info", move |_| {
+                let list = fx_fs::list::read_all(&dir).map_err(|e| e.to_string())?;
+                let folders = list.iter().filter(|e| e.is_dir()).count() as u64;
+                Ok(FolderInfo {
+                    folders,
+                    files: list.len() as u64 - folders,
+                })
+            }));
+            self.size_job = Some(Job::spawn(ctx, "folder-size", move |cancel| {
+                fx_fs::size::dir_size(&path, cancel)
+            }));
+        } else if preview {
+            let ext = entry.ext().to_lowercase();
+            let name_only = ext.is_empty();
+            if ext == "zip" {
+                self.content_job = Some(Job::spawn(ctx, "zip-preview", move |_| read_zip(&path)));
+            } else if FileKind::is_texty(&ext) || (name_only && subject.size < 1 << 20) {
+                self.content_job = Some(Job::spawn(ctx, "text-preview", move |_| read_text(&path)));
+            }
+        }
+    }
+}
+
+/// WORKER.
+fn read_text(path: &Path) -> Loaded {
+    match fx_fs::preview::load_text(path, MAX_TEXT) {
+        Ok(Some(p)) => {
+            let cut = |l: &str| match l.char_indices().nth(MAX_LINE) {
+                Some((i, _)) => format!("{}…", &l[..i]),
+                None => l.replace('\t', "    "),
+            };
+            Loaded::Text {
+                lines: p.text.lines().map(cut).collect(),
+                truncated: p.truncated,
+                encoding: p.encoding,
+            }
+        }
+        Ok(None) => Loaded::Plain,
+        Err(e) => Loaded::Failed(e.to_string()),
+    }
+}
+
+/// WORKER.
+fn read_zip(path: &Path) -> Loaded {
+    match fx_fs::archive::list(path, "") {
+        Ok(mut list) => {
+            list.sort_by(|a, b| {
+                b.is_dir()
+                    .cmp(&a.is_dir())
+                    .then_with(|| fx_core::view::natural_cmp(&a.name, &b.name))
+            });
+            let more = list.len().saturating_sub(MAX_ZIP_ITEMS);
+            list.truncate(MAX_ZIP_ITEMS);
+            Loaded::Zip {
+                items: list
+                    .into_iter()
+                    .map(|e| (e.name.to_string(), e.is_dir(), e.size))
+                    .collect(),
+                more,
+            }
+        }
+        Err(e) => Loaded::Failed(e.to_string()),
+    }
+}
+
+pub fn show(ui: &mut Ui, app: &mut App) {
+    let which = app.settings.side_pane;
+    let window = ui.available_width();
+    // Leave a usable file list in narrow windows.
+    if which == SidePane::None || window < 520.0 || super::is_start_page(app) {
+        app.chrome.side.set_subject(None);
+        return;
+    }
+    let t = app.chrome.theme;
+    let frame = egui::Frame::new()
+        .fill(t.surface)
+        .inner_margin(egui::Margin::symmetric(12, 8));
+    egui::Panel::right("chrome-side-pane")
+        .resizable(true)
+        .default_size(300.0)
+        .size_range(200.0..=(window * 0.6).clamp(210.0, 1200.0))
+        .frame(frame)
+        .show(ui, |ui| {
+            ui.set_min_height(ui.available_height());
+            ui.horizontal(|ui| {
+                for (label, pane) in [
+                    ("Preview", SidePane::Preview),
+                    ("Details", SidePane::Details),
+                ] {
+                    if ui.selectable_label(which == pane, label).clicked() {
+                        app.push(Action::SetSidePane(pane));
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if IconButton::new(Icon::Close, "Close pane")
+                        .shortcut("Alt+P")
+                        .size(22.0)
+                        .show(ui, &t)
+                        .clicked()
+                    {
+                        app.push(Action::SetSidePane(SidePane::None));
+                    }
+                });
+            });
+            ui.separator();
+            contents(ui, app, &t, which);
+        });
+}
+
+fn contents(ui: &mut Ui, app: &mut App, t: &Theme, which: SidePane) {
+    let pane = app.pane();
+    let count = pane.selection.len();
+    if count > 1 {
+        app.chrome.side.set_subject(None);
+        return several(ui, app, t);
+    }
+    // Items inside an archive have no path on disk.
+    let in_archive = matches!(pane.location(), Location::Archive { .. });
+    let single = pane
+        .single_selected()
+        .and_then(|(i, e)| Some((e.clone(), pane.path_of(i)?)));
+    let Some((entry, path)) = single else {
+        app.chrome.side.set_subject(None);
+        return nothing(ui, app, t);
+    };
+    if in_archive {
+        app.chrome.side.set_subject(None);
+        return header(ui, app, t, &entry, None);
+    }
+    let subject = Subject {
+        path: path.clone(),
+        modified: entry.modified,
+        size: entry.size,
+    };
+    app.chrome.side.set_subject(Some(subject));
+    app.chrome.side.pump();
+    let ctx = ui.ctx().clone();
+    app.chrome
+        .side
+        .start(&ctx, &entry, which == SidePane::Preview);
+    if which == SidePane::Preview {
+        preview(ui, app, t, &entry, &path)
+    } else {
+        details(ui, app, t, &entry, &path)
+    }
+}
+
+fn nothing(ui: &mut Ui, app: &App, t: &Theme) {
+    ui.add_space(24.0);
+    ui.vertical_centered(|ui| {
+        ui.label(egui::RichText::new(app.pane().location().title()).font(medium(15.0)));
+        let n = app.pane().view.order.len();
+        widgets::dim(ui, t, super::statusbar::plural(n, "item", "items"));
+        ui.add_space(8.0);
+        widgets::dim(ui, t, "Select a file to see more about it.");
+    });
+}
+
+fn several(ui: &mut Ui, app: &App, t: &Theme) {
+    let pane = app.pane();
+    let (mut folders, mut files) = (0usize, 0usize);
+    for e in pane
+        .selection
+        .iter()
+        .filter_map(|i| pane.entries.get(i as usize))
+    {
+        if e.is_dir() { folders += 1 } else { files += 1 }
+    }
+    ui.add_space(12.0);
+    ui.label(
+        egui::RichText::new(super::statusbar::plural(
+            folders + files,
+            "item selected",
+            "items selected",
+        ))
+        .font(medium(15.0)),
+    );
+    ui.add_space(6.0);
+    let size = format::size(pane.selected_bytes);
+    let mut rows = vec![
+        ("Files", format::count(files as u64)),
+        ("Folders", format::count(folders as u64)),
+        ("Size of files", size),
+    ];
+    rows.retain(|(k, _)| *k != "Folders" || folders > 0);
+    table(ui, t, &rows);
+}
+
+fn icon_key(entry: &Entry, path: &Path, px: u32) -> ImageKey {
+    if entry.is_dir() || has_own_icon(&entry.ext().to_lowercase()) {
+        ImageKey::Item {
+            path: path.to_path_buf(),
+            px,
+        }
+    } else {
+        ImageKey::Ext {
+            ext: entry.ext().to_lowercase(),
+            px,
+        }
+    }
+}
+
+fn fallback_glyph(entry: &Entry) -> Icon {
+    if entry.is_dir() {
+        Icon::Folder
+    } else {
+        Icon::Document
+    }
+}
+
+fn kind_text(entry: &Entry) -> String {
+    type_name(&entry.ext().to_lowercase(), entry.is_dir())
+}
+
+/// Big icon, name and type.
+fn header(ui: &mut Ui, app: &mut App, t: &Theme, entry: &Entry, path: Option<&Path>) {
+    ui.add_space(12.0);
+    let side = 96.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), side), Sense::hover());
+    let rect = Rect::from_center_size(rect.center(), egui::Vec2::splat(side));
+    let px = widgets::px(ui, side);
+    let key = match path {
+        Some(p) => icon_key(entry, p, px),
+        None if entry.is_dir() => ImageKey::Folder { px },
+        None => ImageKey::Ext {
+            ext: entry.ext().to_lowercase(),
+            px,
+        },
+    };
+    widgets::image(
+        ui,
+        &mut app.images,
+        rect,
+        &key,
+        fallback_glyph(entry),
+        t.text_dim,
+    );
+    ui.add_space(6.0);
+    name_block(ui, t, entry);
+}
+
+fn name_block(ui: &mut Ui, t: &Theme, entry: &Entry) {
+    ui.vertical_centered(|ui| {
+        ui.add(
+            egui::Label::new(egui::RichText::new(&*entry.name).font(medium(14.0)))
+                .wrap()
+                .selectable(true),
+        );
+        widgets::dim(ui, t, kind_text(entry));
+    });
+    ui.add_space(6.0);
+}
+
+fn preview(ui: &mut Ui, app: &mut App, t: &Theme, entry: &Entry, path: &Path) {
+    let state = std::mem::take(&mut app.chrome.side);
+    match &state.content {
+        Some(Loaded::Text {
+            lines,
+            truncated,
+            encoding,
+        }) => text(ui, t, entry, lines, *truncated, encoding),
+        Some(Loaded::Zip { items, more }) => zip(ui, t, entry, items, *more),
+        Some(Loaded::Failed(e)) => {
+            header(ui, app, t, entry, Some(path));
+            widgets::dim(ui, t, format!("No preview: {e}"));
+        }
+        Some(Loaded::Plain) => summary(ui, app, t, entry, path, &state),
+        None if state.content_job.is_some() => {
+            ui.add_space(24.0);
+            ui.vertical_centered(|ui| ui.spinner());
+        }
+        // Not settled yet: showing the summary now would make it flash by before the picture.
+        None if !state.started && !entry.is_dir() => {}
+        None => {
+            if entry.is_dir() || !picture(ui, app, t, entry, path) {
+                summary(ui, app, t, entry, path, &state);
+            }
+        }
+    }
+    app.chrome.side = state;
+}
+
+/// Thumbnail in the width of the pane. Returns false when the shell has none.
+fn picture(ui: &mut Ui, app: &mut App, t: &Theme, entry: &Entry, path: &Path) -> bool {
+    let width = ui.available_width();
+    // A few fixed sizes, so that resizing the pane does not decode the picture again and again.
+    let wanted = widgets::px(ui, width);
+    let px = [256, 512, 1024]
+        .into_iter()
+        .find(|&p| p >= wanted)
+        .unwrap_or(1024);
+    let key = ImageKey::Thumb {
+        path: path.to_path_buf(),
+        px,
+        stamp: entry.modified,
+        cached_only: entry.is_cloud_only(),
+    };
+    let height = (ui.available_height() - 150.0).clamp(80.0, 900.0);
+    match app.images.get(&key) {
+        None => {
+            ui.add_space(24.0);
+            ui.vertical_centered(|ui| ui.spinner());
+            true
+        }
+        Some(None) => false,
+        Some(Some(tex)) => {
+            let size = tex.resolution_vec2();
+            let scale = (width / size.x).min(height / size.y).min(1.0);
+            let (rect, _) = ui.allocate_exact_size(vec2(width, size.y * scale), Sense::hover());
+            widgets::draw_texture(ui, &tex, rect);
+            ui.add_space(8.0);
+            name_block(ui, t, entry);
+            table(ui, t, &basic_rows(entry));
+            true
+        }
+    }
+}
+
+fn text(ui: &mut Ui, t: &Theme, entry: &Entry, lines: &[String], truncated: bool, encoding: &str) {
+    ui.add(egui::Label::new(egui::RichText::new(&*entry.name).font(medium(13.0))).truncate());
+    let mut info = format!(
+        "{}, {encoding}",
+        super::statusbar::plural(lines.len(), "line", "lines")
+    );
+    if truncated {
+        info.push_str(", first part only");
+    }
+    widgets::dim(ui, t, info);
+    let font = egui::TextStyle::Monospace.resolve(ui.style());
+    let row = ui.text_style_height(&egui::TextStyle::Monospace) + 2.0;
+    let digits = lines.len().max(1).ilog10() as usize + 1;
+    let gutter = widgets::text_width(ui, &"0".repeat(digits), font.clone()) + 12.0;
+    egui::Frame::new()
+        .fill(t.field)
+        .corner_radius(t.radius())
+        .inner_margin(6)
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            egui::ScrollArea::both()
+                .id_salt("text-preview")
+                .auto_shrink([false, false])
+                .show_rows(ui, row, lines.len(), |ui, range| {
+                    for n in range {
+                        let galley =
+                            ui.painter()
+                                .layout_no_wrap(lines[n].clone(), font.clone(), t.text);
+                        let (rect, _) = ui.allocate_exact_size(
+                            vec2(gutter + galley.size().x, row),
+                            Sense::hover(),
+                        );
+                        let number = pos2(rect.left() + gutter - 10.0, rect.center().y);
+                        ui.painter().text(
+                            number,
+                            egui::Align2::RIGHT_CENTER,
+                            n + 1,
+                            font.clone(),
+                            t.text_dim,
+                        );
+                        ui.painter()
+                            .galley(pos2(rect.left() + gutter, rect.top()), galley, t.text);
+                    }
+                });
+        });
+}
+
+fn zip(ui: &mut Ui, t: &Theme, entry: &Entry, items: &[(String, bool, u64)], more: usize) {
+    ui.add(egui::Label::new(egui::RichText::new(&*entry.name).font(medium(13.0))).truncate());
+    let total = items.len() + more;
+    widgets::dim(
+        ui,
+        t,
+        format!(
+            "{}, {}",
+            super::statusbar::plural(total, "item", "items"),
+            format::size(entry.size)
+        ),
+    );
+    let row = t.row_height;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    egui::ScrollArea::vertical()
+        .id_salt("zip-preview")
+        .auto_shrink([false, false])
+        .show_rows(ui, row, items.len() + usize::from(more > 0), |ui, range| {
+            for n in range {
+                let (rect, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), row), Sense::hover());
+                let Some((name, dir, size)) = items.get(n) else {
+                    widgets::line(
+                        ui,
+                        rect.left_center(),
+                        &format!("and {} more", format::count(more as u64)),
+                        widgets::small(ui),
+                        t.text_dim,
+                        rect.width(),
+                    );
+                    continue;
+                };
+                icons::paint(
+                    ui.painter(),
+                    pos2(rect.left() + 9.0, rect.center().y),
+                    if *dir { Icon::Folder } else { Icon::Document },
+                    14.0,
+                    t.text_dim,
+                );
+                widgets::line(
+                    ui,
+                    pos2(rect.left() + 24.0, rect.center().y),
+                    name,
+                    widgets::body(ui),
+                    t.text,
+                    rect.width() - 100.0,
+                );
+                if !dir {
+                    ui.painter().text(
+                        rect.right_center() - vec2(8.0, 0.0),
+                        egui::Align2::RIGHT_CENTER,
+                        format::size(*size),
+                        widgets::small(ui),
+                        t.text_dim,
+                    );
+                }
+            }
+        });
+}
+
+fn basic_rows(entry: &Entry) -> Vec<(&'static str, String)> {
+    let mut rows = Vec::new();
+    if !entry.is_dir() {
+        rows.push((
+            "Size",
+            format!(
+                "{} ({} bytes)",
+                format::size(entry.size),
+                format::count(entry.size)
+            ),
+        ));
+    }
+    for (label, time) in [("Modified", entry.modified), ("Created", entry.created)] {
+        if time != 0 {
+            rows.push((label, format_time(time)));
+        }
+    }
+    if let Some(r) = &entry.recycle {
+        rows.push(("Deleted", format_time(r.deleted)));
+        rows.push(("Original location", r.original_dir.display().to_string()));
+    }
+    rows
+}
+
+fn folder_rows(state: &SideState) -> Vec<(&'static str, String)> {
+    let mut rows = Vec::new();
+    match &state.folder {
+        Some(Ok(info)) => rows.push((
+            "Contains",
+            format!(
+                "{} files, {} folders",
+                format::count(info.files),
+                format::count(info.folders)
+            ),
+        )),
+        Some(Err(e)) => rows.push(("Contains", e.clone())),
+        None => {}
+    }
+    if let Some(s) = &state.size {
+        let mut text = format!(
+            "{} in {}",
+            format::size(s.bytes),
+            super::statusbar::plural(s.files as usize, "file", "files")
+        );
+        if s.inaccessible > 0 {
+            text.push_str(" (some folders are not accessible)");
+        }
+        rows.push(("Total size", text));
+    } else if state.size_job.is_some() {
+        rows.push(("Total size", "Calculating...".into()));
+    }
+    rows
+}
+
+fn summary(ui: &mut Ui, app: &mut App, t: &Theme, entry: &Entry, path: &Path, state: &SideState) {
+    header(ui, app, t, entry, Some(path));
+    let mut rows = folder_rows(state);
+    rows.extend(basic_rows(entry));
+    if entry.is_cloud_only() {
+        rows.push(("Availability", "Only in the cloud".into()));
+    }
+    table(ui, t, &rows);
+}
+
+fn attributes(entry: &Entry) -> String {
+    let names = [
+        (ATTR_READONLY, "Read-only"),
+        (ATTR_HIDDEN, "Hidden"),
+        (ATTR_SYSTEM, "System"),
+        (ATTR_ARCHIVE, "Archive"),
+        (ATTR_COMPRESSED, "Compressed"),
+        (ATTR_ENCRYPTED, "Encrypted"),
+        (ATTR_REPARSE_POINT, "Link"),
+    ];
+    let set: Vec<&str> = names
+        .iter()
+        .filter(|(bit, _)| entry.attrs & bit != 0)
+        .map(|(_, n)| *n)
+        .collect();
+    if set.is_empty() {
+        "None".into()
+    } else {
+        set.join(", ")
+    }
+}
+
+fn details(ui: &mut Ui, app: &mut App, t: &Theme, entry: &Entry, path: &Path) {
+    egui::ScrollArea::vertical()
+        .id_salt("details-scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            header(ui, app, t, entry, Some(path));
+            let mut rows = vec![("Type", kind_text(entry))];
+            rows.extend(folder_rows(&app.chrome.side));
+            rows.extend(basic_rows(entry));
+            rows.push(("Attributes", attributes(entry)));
+            if entry.is_cloud_only() {
+                rows.push(("Availability", "Only in the cloud".into()));
+            }
+            table(ui, t, &rows);
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                widgets::dim(ui, t, "Path");
+                if IconButton::new(Icon::Copy, "Copy path")
+                    .size(22.0)
+                    .show(ui, t)
+                    .clicked()
+                {
+                    ui.ctx().copy_text(path.display().to_string());
+                    app.push(Action::Toast {
+                        text: "Path copied".into(),
+                        error: false,
+                    });
+                }
+            });
+            ui.add(
+                egui::Label::new(path.display().to_string())
+                    .wrap()
+                    .selectable(true),
+            );
+            ui.add_space(10.0);
+            if widgets::plain_button(ui, "Properties", true).clicked() {
+                app.push(Action::Properties);
+            }
+        });
+}
+
+/// Caption above value: stays readable in a narrow pane.
+fn table(ui: &mut Ui, t: &Theme, rows: &[(&str, String)]) {
+    for (label, value) in rows {
+        ui.spacing_mut().item_spacing.y = 1.0;
+        ui.label(egui::RichText::new(*label).small().color(t.text_dim));
+        ui.add(egui::Label::new(value.as_str()).wrap().selectable(true));
+        ui.add_space(5.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_is_cut_and_split() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(
+            &file,
+            format!("one\n\ttwo\n{}\n", "ю".repeat(MAX_LINE + 50)),
+        )
+        .unwrap();
+        let Loaded::Text {
+            lines, truncated, ..
+        } = read_text(&file)
+        else {
+            panic!()
+        };
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[1], "    two");
+        assert_eq!(lines[2].chars().count(), MAX_LINE + 1);
+        assert!(!truncated);
+        assert!(matches!(
+            read_text(&dir.path().join("missing")),
+            Loaded::Failed(_)
+        ));
+        assert!(matches!(read_zip(&file), Loaded::Failed(_)));
+    }
+
+    #[test]
+    fn a_new_subject_drops_old_work() {
+        let subject = |n: &str| {
+            Some(Subject {
+                path: n.into(),
+                modified: 0,
+                size: 0,
+            })
+        };
+        let mut s = SideState::default();
+        s.set_subject(subject("a"));
+        s.content = Some(Loaded::Plain);
+        s.set_subject(subject("a"));
+        assert!(s.content.is_some());
+        s.set_subject(subject("b"));
+        assert!(s.content.is_none() && !s.started);
+    }
+}

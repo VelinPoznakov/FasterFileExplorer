@@ -1,0 +1,459 @@
+//! Running file operations and everything that has to happen when one is finished.
+use super::loader::Pending;
+use super::{Then, merge, rename, sync};
+use crate::Action;
+use crate::state::{App, RunningOp};
+use crossbeam_channel::TryRecvError;
+use eframe::egui;
+use fx_core::Location;
+use fx_core::ops::{OpError, OpOutcome, OpRecord, OpRequest};
+use fx_core::undo::UndoEntry;
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Kind {
+    #[default]
+    Normal,
+    Undo,
+    Redo,
+    /// A by-product (e.g. extracting a file in order to open it): no undo step, no message on success.
+    Quiet,
+}
+
+/// Bookkeeping of a running operation.
+#[derive(Default)]
+pub struct OpInner {
+    pub(super) kind: Kind,
+    /// Pane that started it; new items are selected there.
+    pub(super) pane: Option<u64>,
+    /// Start renaming the new item.
+    pub(super) rename: bool,
+    /// Paste of a cut: clear the clipboard afterwards.
+    pub(super) cut: bool,
+    pub(super) then: Option<Finish>,
+    /// What an undo or redo was asked to do.
+    pub(super) entry: Option<UndoEntry>,
+}
+
+type Finish = Box<dyn FnOnce(&mut App, &OpOutcome) + Send>;
+
+impl OpInner {
+    pub fn for_pane(id: u64) -> Self {
+        Self {
+            pane: Some(id),
+            ..Self::default()
+        }
+    }
+}
+
+pub fn start(app: &mut App, label: String, request: OpRequest, inner: OpInner) {
+    expect_renames(app, &request);
+    let wake = app.wake();
+    let handle = match request {
+        OpRequest::Compress { sources, zip } => fx_fs::archive::start_compress(sources, zip, wake),
+        OpRequest::Extract {
+            zip,
+            dest_dir,
+            entries,
+        } => fx_fs::archive::start_extract(zip, dest_dir, entries, wake),
+        request => fx_shell::ops::start(request, app.hwnd, wake),
+    };
+    app.ops.push(RunningOp {
+        label,
+        handle,
+        started: Instant::now(),
+        inner,
+    });
+}
+
+/// Renaming must not make an item lose its selection, even if the watcher notices before the operation reports back.
+fn expect_renames(app: &mut App, request: &OpRequest) {
+    let mut pairs: Vec<(&Path, OsString, OsString)> = Vec::new();
+    collect_renames(request, &mut pairs);
+    if pairs.is_empty() {
+        return;
+    }
+    for pane in app.tabs.iter_mut().flat_map(|t| &mut t.panes) {
+        let Some(dir) = pane.location().folder().map(folder_key) else {
+            continue;
+        };
+        for (parent, old, new) in &pairs {
+            if folder_key(parent) == dir {
+                rename::expect(pane, old.clone(), new.clone());
+            }
+        }
+    }
+}
+
+fn collect_renames<'a>(request: &'a OpRequest, out: &mut Vec<(&'a Path, OsString, OsString)>) {
+    match request {
+        OpRequest::Rename { renames } => {
+            for (path, name) in renames {
+                if let (Some(dir), Some(old)) = (path.parent(), path.file_name()) {
+                    out.push((dir, merge::key(old), merge::key(name.as_ref())));
+                }
+            }
+        }
+        OpRequest::MoveExact { pairs } => {
+            for (from, to) in pairs {
+                if let (Some(dir), Some(old), Some(new)) =
+                    (from.parent(), from.file_name(), to.file_name())
+                    && to
+                        .parent()
+                        .is_some_and(|d| folder_key(d) == folder_key(dir))
+                {
+                    out.push((dir, merge::key(old), merge::key(new)));
+                }
+            }
+        }
+        OpRequest::Batch(steps) => steps.iter().for_each(|s| collect_renames(s, out)),
+        _ => {}
+    }
+}
+
+fn folder_key(path: &Path) -> OsString {
+    let key = merge::key(path.as_os_str());
+    match key.to_str().and_then(|s| s.strip_suffix('\\')) {
+        Some(s) => s.into(),
+        None => key,
+    }
+}
+
+pub fn pump(ctx: &egui::Context, app: &mut App) {
+    let mut i = 0;
+    while i < app.ops.len() {
+        let outcome = match app.ops[i].handle.outcome.try_recv() {
+            Ok(outcome) => outcome,
+            Err(TryRecvError::Empty) => {
+                i += 1;
+                continue;
+            }
+            // The engine died without a report. What it did is unknown, so nothing can be undone.
+            Err(TryRecvError::Disconnected) => OpOutcome {
+                errors: vec![OpError {
+                    path: PathBuf::new(),
+                    message: "The operation was interrupted unexpectedly.".into(),
+                }],
+                ..Default::default()
+            },
+        };
+        let op = app.ops.remove(i);
+        finish(app, op, outcome);
+        ctx.request_repaint();
+    }
+}
+
+fn finish(app: &mut App, op: RunningOp, outcome: OpOutcome) {
+    let RunningOp {
+        label, mut inner, ..
+    } = op;
+    match inner.kind {
+        Kind::Normal => app.undo.push(label.clone(), &outcome),
+        // What was done can be reversed again; what was not can be tried again.
+        Kind::Undo => {
+            app.undo.undone(label.clone(), &outcome);
+            if let Some(undo) = inner.entry.take().and_then(|e| remaining(e.undo, &outcome)) {
+                app.undo.restore_undo(UndoEntry {
+                    label: label.clone(),
+                    undo,
+                    redo: OpRequest::Batch(Vec::new()),
+                });
+            }
+        }
+        Kind::Redo => {
+            app.undo.redone(label.clone(), &outcome);
+            if let Some(redo) = inner.entry.take().and_then(|e| remaining(e.redo, &outcome)) {
+                app.undo.restore_redo(UndoEntry {
+                    label: label.clone(),
+                    undo: OpRequest::Batch(Vec::new()),
+                    redo,
+                });
+            }
+        }
+        Kind::Quiet => {}
+    }
+    if inner.cut && !outcome.records.is_empty() {
+        fx_shell::clipboard::finish_cut();
+        app.panes.cut = None;
+    }
+    touch(app, &outcome);
+    let failed = !outcome.errors.is_empty() || outcome.aborted;
+    if let Some(pane) = inner
+        .pane
+        .and_then(|id| super::nav::find(app, id))
+        .filter(|_| failed)
+    {
+        // Failed renames get their old name back.
+        pane.inner.renaming.clear();
+    }
+    select_new(app, &outcome, &inner);
+    if let Some(then) = inner.then {
+        then(app, &outcome);
+    }
+    if inner.kind != Kind::Quiet || !outcome.errors.is_empty() {
+        app.push(Action::OpFinished {
+            label,
+            outcome,
+            was_undo: inner.kind == Kind::Undo,
+        });
+    }
+}
+
+/// Select what was created, in the pane that asked for it and in the panes on screen (e.g. the target of a drop).
+fn select_new(app: &mut App, outcome: &OpOutcome, inner: &OpInner) {
+    let Some(origin) = inner.pane else { return };
+    let created: Vec<&PathBuf> = outcome.records.iter().filter_map(new_item).collect();
+    if created.is_empty() {
+        return;
+    }
+    let active = app.active_tab;
+    for (t, tab) in app.tabs.iter_mut().enumerate() {
+        for pane in &mut tab.panes {
+            if pane.id != origin && t != active {
+                continue;
+            }
+            let Some(dir) = pane.location().folder().map(folder_key) else {
+                continue;
+            };
+            let here: Vec<OsString> = created
+                .iter()
+                .filter(|p| p.parent().is_some_and(|d| folder_key(d) == dir))
+                .filter_map(|p| p.file_name().map(OsString::from))
+                .collect();
+            let rename = inner.rename && pane.id == origin;
+            sync::select_when_listed(pane, here, rename);
+        }
+    }
+}
+
+/// The part of an undo or redo request that did not happen. Those consist of moves, restores and recycling only.
+fn remaining(request: OpRequest, outcome: &OpOutcome) -> Option<OpRequest> {
+    if outcome.errors.is_empty() && !outcome.aborted {
+        return None;
+    }
+    let done: HashSet<OsString> = outcome
+        .records
+        .iter()
+        .filter_map(|r| match r {
+            OpRecord::Moved { from, .. } | OpRecord::Renamed { from, .. } => Some(from),
+            OpRecord::Recycled { original, .. } => Some(original),
+            OpRecord::Restored { physical, .. } => Some(physical),
+            _ => None,
+        })
+        .map(|p| folder_key(p))
+        .collect();
+    fn strip(request: OpRequest, open: &dyn Fn(&Path) -> bool) -> Option<OpRequest> {
+        match request {
+            OpRequest::MoveExact { mut pairs } => {
+                pairs.retain(|(from, _)| open(from));
+                (!pairs.is_empty()).then_some(OpRequest::MoveExact { pairs })
+            }
+            OpRequest::Restore { mut items } => {
+                items.retain(|(physical, _)| open(physical));
+                (!items.is_empty()).then_some(OpRequest::Restore { items })
+            }
+            OpRequest::Delete {
+                mut paths,
+                permanent: false,
+            } => {
+                paths.retain(|p| open(p));
+                (!paths.is_empty()).then_some(OpRequest::Delete {
+                    paths,
+                    permanent: false,
+                })
+            }
+            OpRequest::Batch(steps) => {
+                let steps: Vec<OpRequest> =
+                    steps.into_iter().filter_map(|s| strip(s, open)).collect();
+                (!steps.is_empty()).then_some(OpRequest::Batch(steps))
+            }
+            _ => None,
+        }
+    }
+    strip(request, &|p| !done.contains(&folder_key(p)))
+}
+
+/// Item that an operation left behind and that should be selected.
+fn new_item(record: &OpRecord) -> Option<&PathBuf> {
+    match record {
+        OpRecord::Created { path } => Some(path),
+        OpRecord::Copied { to, .. } | OpRecord::Restored { to, .. } => Some(to),
+        // A rename keeps whatever is selected now.
+        OpRecord::Moved { from, to, .. } => (from.parent() != to.parent()).then_some(to),
+        OpRecord::Renamed { .. } | OpRecord::Recycled { .. } | OpRecord::DeletedForever { .. } => {
+            None
+        }
+    }
+}
+
+/// Bring every pane up to date with what an operation changed, without waiting for the folder watchers.
+fn touch(app: &mut App, outcome: &OpOutcome) {
+    let mut changes: Vec<(&Path, &Path)> = Vec::new();
+    let mut bin = outcome.records.is_empty();
+    for r in &outcome.records {
+        match r {
+            OpRecord::Created { path } | OpRecord::Copied { to: path, .. } => {
+                changes.push((path, path))
+            }
+            OpRecord::DeletedForever { path } => {
+                bin = true;
+                changes.push((path, path));
+            }
+            OpRecord::Moved { from, to, .. } | OpRecord::Renamed { from, to } => {
+                changes.push((from, to))
+            }
+            OpRecord::Recycled { original, .. } => {
+                bin = true;
+                changes.push((original, original));
+            }
+            OpRecord::Restored { to, .. } => {
+                bin = true;
+                changes.push((to, to));
+            }
+        }
+    }
+    changes.extend(
+        outcome
+            .errors
+            .iter()
+            .filter(|e| e.path.parent().is_some())
+            .map(|e| (&*e.path, &*e.path)),
+    );
+    apply(app, &changes, bin);
+}
+
+pub fn touch_paths<'a>(app: &mut App, paths: impl Iterator<Item = &'a PathBuf>) {
+    let changes: Vec<(&Path, &Path)> = paths.map(|p| (&**p, &**p)).collect();
+    apply(app, &changes, false);
+}
+
+fn apply(app: &mut App, changes: &[(&Path, &Path)], bin: bool) {
+    // Usually everything is in one or two folders: compare folders once per run of equal parents.
+    let mut names: Vec<(OsString, Vec<OsString>)> = Vec::new();
+    let mut last: Option<(&Path, usize)> = None;
+    for path in changes
+        .iter()
+        .flat_map(|(a, b)| if a == b { vec![*a] } else { vec![*a, *b] })
+    {
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+            continue;
+        };
+        let slot = match last {
+            Some((d, slot)) if d == dir => slot,
+            _ => {
+                let key = folder_key(dir);
+                names
+                    .iter()
+                    .position(|(k, _)| *k == key)
+                    .unwrap_or_else(|| {
+                        names.push((key, Vec::new()));
+                        names.len() - 1
+                    })
+            }
+        };
+        last = Some((dir, slot));
+        names[slot].1.push(name.to_owned());
+    }
+    for pane in app.tabs.iter_mut().flat_map(|t| &mut t.panes) {
+        let loc = pane.history.current();
+        let pending: &mut Pending = &mut pane.inner.pending;
+        match loc {
+            Location::Folder(dir) => {
+                let key = folder_key(dir);
+                if let Some((_, touched)) = names.iter().find(|(k, _)| *k == key) {
+                    pending.touched.extend(touched.iter().cloned());
+                }
+            }
+            Location::Search { .. } => pending.paths.extend(
+                changes
+                    .iter()
+                    .map(|(a, b)| (a.to_path_buf(), b.to_path_buf())),
+            ),
+            Location::RecycleBin => pending.relist |= bin,
+            _ => {}
+        }
+    }
+}
+
+/// Run something slow on a worker thread; its result is applied on the UI thread.
+pub fn background(app: &App, work: impl FnOnce() -> Option<Then> + Send + 'static) {
+    let (tx, wake) = (app.panes.tx.clone(), app.wake());
+    let spawned = std::thread::Builder::new()
+        .name("shell call".into())
+        .spawn(move || {
+            if let Some(then) = work() {
+                let _ = tx.send(then);
+                wake();
+            }
+        });
+    if spawned.is_err() {
+        let _ = app.panes.tx.send(Box::new(|_, app| {
+            app.push(toast("The system is out of resources."))
+        }));
+        app.ctx.request_repaint();
+    }
+}
+
+pub fn toast(text: impl Into<String>) -> Action {
+    Action::Toast {
+        text: text.into(),
+        error: true,
+    }
+}
+
+/// For calls that only need to report failures.
+pub fn try_in_background(app: &App, work: impl FnOnce() -> Result<(), String> + Send + 'static) {
+    background(app, move || {
+        work()
+            .err()
+            .map(|e| Box::new(move |_: &egui::Context, app: &mut App| app.push(toast(e))) as Then)
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unfinished_part_of_an_undo_is_kept() {
+        let p = |s: &str| PathBuf::from(s);
+        let request = OpRequest::Batch(vec![
+            OpRequest::MoveExact {
+                pairs: vec![(p(r"C:\b\1"), p(r"C:\a\1")), (p(r"C:\b\2"), p(r"C:\a\2"))],
+            },
+            OpRequest::Delete {
+                paths: vec![p(r"C:\n")],
+                permanent: false,
+            },
+        ]);
+        let mut outcome = OpOutcome {
+            records: vec![
+                OpRecord::Moved {
+                    from: p(r"C:\B\1"),
+                    to: p(r"C:\a\1"),
+                    replaced: false,
+                },
+                OpRecord::Recycled {
+                    original: p(r"C:\n"),
+                    physical: p(r"C:\r"),
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(remaining(request.clone(), &outcome), None, "complete");
+        outcome.aborted = true;
+        let rest = OpRequest::Batch(vec![OpRequest::MoveExact {
+            pairs: vec![(p(r"C:\b\2"), p(r"C:\a\2"))],
+        }]);
+        assert_eq!(remaining(request.clone(), &outcome), Some(rest));
+        outcome.records.clear();
+        assert_eq!(
+            remaining(request.clone(), &outcome),
+            Some(request),
+            "nothing happened"
+        );
+    }
+}

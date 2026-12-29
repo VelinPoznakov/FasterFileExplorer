@@ -1,0 +1,541 @@
+//! Everything around the file lists. Signatures used by `state.rs` / `lib.rs` / `panes` are fixed; everything else is private
+//! to this module tree:
+//! * `tabs`, `nav` + `address` + `search`, `toolbar`, `statusbar`: the bars;
+//! * `sidebar` + `tree`, `sidepane`, `start`: the areas around and instead of the file list;
+//! * `menu`, `dialogs` + `bulk`, `palette`, `ops_panel`, `toasts`: what floats above it;
+//! * `keys`: global shortcuts, `startup`: arguments, session and window geometry;
+//! * `theme`, `icons`, `widgets`: the look; `places`, `worker`: background work.
+mod address;
+mod bulk;
+mod dialogs;
+mod icons;
+mod keys;
+mod menu;
+mod nav;
+mod ops_panel;
+mod palette;
+mod places;
+mod search;
+mod sidebar;
+mod sidepane;
+mod start;
+mod startup;
+mod statusbar;
+mod tabs;
+mod theme;
+mod toasts;
+mod toolbar;
+mod tree;
+mod widgets;
+mod worker;
+
+pub use startup::{before_exit, initial_locations};
+pub use theme::Theme;
+
+use crate::state::{App, LoadState};
+use crate::{Action, panes};
+use dialogs::Dialog;
+use eframe::egui::{self, ViewportCommand};
+use fx_core::Location;
+use fx_core::location::{is_same_or_inside, same_path};
+use fx_core::settings::{Settings, SidePane};
+use std::path::PathBuf;
+use std::time::Duration;
+use theme::SystemLook;
+use worker::{Job, Poll, take};
+
+/// A running shell call and the message for its success.
+type Call = (Job<Result<(), String>>, Option<String>);
+
+pub struct ChromeState {
+    pub theme: Theme,
+    system: SystemLook,
+    /// Theme and title bar still have to be told to the native window.
+    title_bar: Option<bool>,
+    window_title: String,
+    tabs: tabs::TabStrip,
+    address: address::Address,
+    search: search::SearchBox,
+    children: nav::ChildMenu,
+    places: places::Places,
+    monitor: places::Monitor,
+    sidebar: sidebar::Sidebar,
+    side: sidepane::SideState,
+    menus: menu::Menus,
+    dialogs: dialogs::Dialogs,
+    palette: Option<palette::Palette>,
+    toasts: toasts::Toasts,
+    ops_panel: ops_panel::OpsPanel,
+    keys: keys::Keys,
+    geometry: startup::Geometry,
+    /// There is something to paste (checked once per frame).
+    can_paste: bool,
+    /// Shell calls whose only result is an error or a short confirmation.
+    calls: Vec<Call>,
+    pin_job: Option<Job<Vec<PathBuf>>>,
+    settings_dirty: bool,
+    save_job: Option<Job<Result<(), String>>>,
+    /// Drives, Recycle Bin and folder tree may have changed.
+    refresh_places: bool,
+    /// Last place entered into the recent folders.
+    noted: Option<(u64, Location)>,
+    seed_pins: bool,
+    open_folder_palette: bool,
+    window_focused: bool,
+    /// The keyboard belonged to the chrome at the end of the previous frame, so a key press of this frame may be meant for
+    /// something that closes during the frame.
+    captured: bool,
+}
+
+impl ChromeState {
+    pub fn new(ctx: &egui::Context, settings: &Settings) -> Self {
+        theme::install_fonts(ctx);
+        let system = SystemLook::read();
+        let theme = Theme::new(settings, system);
+        theme::apply(ctx, &theme, settings.compact);
+        let mut places = places::Places::default();
+        places.load_all(ctx);
+        Self {
+            theme,
+            system,
+            title_bar: Some(theme.dark),
+            window_title: String::new(),
+            tabs: Default::default(),
+            address: Default::default(),
+            search: Default::default(),
+            children: Default::default(),
+            places,
+            monitor: places::Monitor::start(ctx, system),
+            sidebar: Default::default(),
+            side: Default::default(),
+            menus: Default::default(),
+            dialogs: Default::default(),
+            palette: None,
+            toasts: Default::default(),
+            ops_panel: Default::default(),
+            keys: Default::default(),
+            geometry: startup::Geometry::from_settings(settings),
+            can_paste: false,
+            calls: Vec::new(),
+            pin_job: None,
+            settings_dirty: false,
+            save_job: None,
+            refresh_places: false,
+            noted: None,
+            // The window geometry is stored at the first exit, so without one this is the first start.
+            seed_pins: settings.pinned.is_empty() && settings.window.is_none(),
+            open_folder_palette: false,
+            window_focused: true,
+            captured: false,
+        }
+    }
+
+    /// A modal dialog, palette or text field owned by chrome is active: panes must ignore keyboard input.
+    pub fn captures_keyboard(&self, ctx: &egui::Context) -> bool {
+        self.captured || self.captures_now(ctx)
+    }
+
+    fn captures_now(&self, ctx: &egui::Context) -> bool {
+        let focused = ctx.memory(|m| m.focused());
+        self.dialogs.is_open()
+            || self.palette.is_some()
+            || self.menus.is_open()
+            || self.address.is_editing()
+            || focused == Some(search::field_id())
+            || egui::Popup::is_any_open(ctx)
+            || widgets::has_noted_focus(ctx)
+    }
+
+    /// Write the settings soon, on a worker.
+    pub(crate) fn save_soon(&mut self) {
+        self.settings_dirty = true;
+    }
+
+    fn finish_saving(&mut self) {
+        self.settings_dirty = false;
+        if let Some(job) = self.save_job.take() {
+            job.wait();
+        }
+    }
+
+    /// Run a shell call that might block; a failure becomes a toast.
+    fn fire(
+        &mut self,
+        ctx: &egui::Context,
+        name: &str,
+        work: impl FnOnce() -> Result<(), String> + Send + 'static,
+    ) {
+        self.calls
+            .push((Job::spawn(ctx, name, move |_| work()), None));
+    }
+
+    /// Pin those of the dropped items that are folders.
+    fn pin_when_folder(&mut self, paths: Vec<PathBuf>) {
+        let ctx = self.ctx_for_jobs();
+        self.pin_job = Some(Job::spawn(&ctx, "pin", move |_| {
+            paths
+                .into_iter()
+                .filter(|p| std::fs::metadata(fx_fs::list::verbatim(p)).is_ok_and(|m| m.is_dir()))
+                .collect()
+        }));
+    }
+
+    fn ctx_for_jobs(&self) -> egui::Context {
+        self.monitor.ctx.clone()
+    }
+
+    /// Recompute the theme after a change of the settings or of the system.
+    fn apply_look(&mut self, ctx: &egui::Context, hwnd: isize, settings: &Settings) {
+        self.theme = Theme::new(settings, self.system);
+        theme::apply(ctx, &self.theme, settings.compact);
+        if hwnd != 0 {
+            fx_shell::system::set_title_bar_dark(hwnd, self.theme.dark);
+        }
+        ctx.request_repaint();
+    }
+}
+
+pub fn pump(ctx: &egui::Context, app: &mut App) {
+    if let Some(dark) = app.chrome.title_bar.take()
+        && app.hwnd != 0
+    {
+        fx_shell::system::set_title_bar_dark(app.hwnd, dark);
+    }
+    app.chrome.geometry.update(ctx);
+    system_changes(ctx, app);
+    app.chrome.can_paste = panes::can_paste(app);
+    if app.chrome.places.pump(ctx) {
+        seed_pins(app);
+    }
+    app.chrome.sidebar.pump();
+    address::pump(ctx, app);
+    menu::pump(app);
+    finished_calls(app);
+    if let Some(folders) = take(&mut app.chrome.pin_job) {
+        pin_new(app, folders);
+    }
+    if std::mem::take(&mut app.chrome.refresh_places) {
+        app.chrome.places.refresh(ctx);
+        sidebar::reload(app);
+    }
+    if std::mem::take(&mut app.chrome.open_folder_palette) {
+        app.chrome.palette = Some(palette::Palette::new(app, true));
+    }
+    note_location(app);
+    save_when_dirty(ctx, app);
+    close_request(ctx, app);
+    update_title(ctx, app);
+}
+
+fn system_changes(ctx: &egui::Context, app: &mut App) {
+    while let Ok(change) = app.chrome.monitor.changes.try_recv() {
+        match change {
+            places::Change::Drives => app.chrome.places.refresh_drives(ctx),
+            places::Change::Look(look) => {
+                app.chrome.system = look;
+                let settings = app.settings.clone();
+                app.chrome.apply_look(ctx, app.hwnd, &settings);
+            }
+        }
+    }
+    let focused = ctx.input(|i| i.focused);
+    if focused && !std::mem::replace(&mut app.chrome.window_focused, focused) {
+        // Other programs may have changed something meanwhile.
+        app.chrome
+            .places
+            .refresh_if_old(ctx, Duration::from_secs(10));
+    }
+    app.chrome.window_focused = focused;
+}
+
+/// Very first start: take over the folders pinned in Explorer.
+fn seed_pins(app: &mut App) {
+    if !std::mem::take(&mut app.chrome.seed_pins) || !app.settings.pinned.is_empty() {
+        return;
+    }
+    let folders = &app.chrome.places.folders;
+    let source = if folders.explorer_pins.is_empty() {
+        &folders.known
+    } else {
+        &folders.explorer_pins
+    };
+    app.settings.pinned = source.iter().map(|p| p.path.clone()).collect();
+    app.chrome.save_soon();
+}
+
+fn finished_calls(app: &mut App) {
+    let mut messages = Vec::new();
+    app.chrome.calls.retain(|(job, success)| match job.poll() {
+        Poll::Pending => true,
+        Poll::Ready(Ok(())) => {
+            messages.extend(success.clone().map(|text| (text, false)));
+            false
+        }
+        Poll::Ready(Err(e)) => {
+            messages.push((e, true));
+            false
+        }
+        Poll::Lost => false,
+    });
+    for (text, error) in messages {
+        app.chrome.toasts.add(text, error, None);
+    }
+}
+
+fn pin_new(app: &mut App, folders: Vec<PathBuf>) {
+    let before = app.settings.pinned.len();
+    for f in folders {
+        if !app.settings.pinned.iter().any(|p| same_path(p, &f)) {
+            app.settings.pinned.push(f);
+        }
+    }
+    if app.settings.pinned.len() > before {
+        app.chrome.save_soon();
+    }
+}
+
+/// Enter successfully opened folders into the recent ones.
+fn note_location(app: &mut App) {
+    let pane = app.pane();
+    if pane.load != LoadState::Ready || !matches!(pane.location(), Location::Folder(_)) {
+        return;
+    }
+    let now = (pane.id, pane.location().clone());
+    if app.chrome.noted.as_ref() != Some(&now) {
+        if let Location::Folder(dir) = &now.1 {
+            app.settings.note_recent(dir);
+        }
+        app.chrome.noted = Some(now);
+    }
+}
+
+fn save_when_dirty(ctx: &egui::Context, app: &mut App) {
+    if let Some(Err(e)) = take(&mut app.chrome.save_job) {
+        app.chrome
+            .toasts
+            .add(format!("Could not save settings: {e}"), true, None);
+    }
+    if !app.chrome.settings_dirty || app.chrome.save_job.is_some() {
+        return;
+    }
+    app.chrome.settings_dirty = false;
+    if let Some(file) = app.settings_file.clone() {
+        let settings = app.settings.clone();
+        app.chrome.save_job = Some(Job::spawn(ctx, "save", move |_| {
+            settings.save(&file).map_err(|e| e.to_string())
+        }));
+    }
+}
+
+/// Closing the window while files are being processed asks first.
+fn close_request(ctx: &egui::Context, app: &mut App) {
+    if ctx.input(|i| i.viewport().close_requested())
+        && !app.ops.is_empty()
+        && !app.chrome.dialogs.close_confirmed
+    {
+        ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        app.chrome.palette = None;
+        app.chrome.dialogs.open(Dialog::Busy { cancelling: false });
+    }
+}
+
+fn update_title(ctx: &egui::Context, app: &mut App) {
+    let title = format!("{} - New File Explorer", app.pane().location().title());
+    if app.chrome.window_title != title {
+        ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
+        app.chrome.window_title = title;
+    }
+}
+
+/// Global keyboard shortcuts -> actions.
+pub fn shortcuts(ui: &mut egui::Ui, app: &mut App) {
+    keys::handle(ui, app);
+}
+
+/// Tab strip, toolbar, address bar, search box.
+pub fn top(ui: &mut egui::Ui, app: &mut App) {
+    // Seams between the panels must not show the clear colour of the window.
+    ui.painter()
+        .rect_filled(ui.max_rect(), 0.0, app.chrome.theme.bg);
+    tabs::show(ui, app);
+    nav::show(ui, app);
+    toolbar::show(ui, app);
+}
+
+pub fn status_bar(ui: &mut egui::Ui, app: &mut App) {
+    statusbar::show(ui, app);
+}
+
+pub fn sidebar(ui: &mut egui::Ui, app: &mut App) {
+    sidebar::show(ui, app);
+}
+
+/// Preview or details pane on the right.
+pub fn side_pane(ui: &mut egui::Ui, app: &mut App) {
+    sidepane::show(ui, app);
+}
+
+/// Home / This PC / Network are drawn by chrome (cards, drive bars) instead of a file list, when the active tab has one pane.
+pub fn is_start_page(app: &App) -> bool {
+    app.tab().panes.len() == 1 && is_start_location(app.pane().location())
+}
+pub fn is_start_location(loc: &Location) -> bool {
+    matches!(loc, Location::Home | Location::ThisPc | Location::Network)
+}
+/// Also called by `panes` for a pane of a dual-pane tab (inside its own `Ui`).
+pub fn start_page(ui: &mut egui::Ui, app: &mut App) {
+    let loc = app.pane().location().clone();
+    start::show(ui, app, &loc);
+}
+
+/// Context menus, dialogs, palette, operations panel, toasts.
+pub fn overlays(ui: &mut egui::Ui, app: &mut App) {
+    sidebar::intercept_drops(app);
+    menu::show(ui, app);
+    ops_panel::show(ui, app);
+    toasts::show(ui, app);
+    palette::show(ui, app);
+    dialogs::show(ui, app);
+    app.chrome.captured = app.chrome.captures_now(ui.ctx());
+}
+
+pub fn handle(ctx: &egui::Context, app: &mut App, action: Action) {
+    match action {
+        Action::NewTab => tabs::new_tab(app),
+        Action::CloseTab(i) => tabs::close(ctx, app, i),
+        Action::CloseOtherTabs(i) => tabs::close_others(ctx, app, i),
+        Action::ReopenClosedTab => tabs::reopen(app),
+        Action::ActivateTab(i) => tabs::activate(app, i),
+        Action::NextTab => tabs::cycle(app, true),
+        Action::PrevTab => tabs::cycle(app, false),
+        Action::MoveTab { from, to } => tabs::move_tab(app, from, to),
+        Action::DuplicateTab(i) => tabs::duplicate(app, i),
+        Action::NewWindow => new_window(ctx, app),
+        Action::CloseWindow => ctx.send_viewport_cmd(ViewportCommand::Close),
+        Action::FocusAddress => address::begin(app),
+        Action::FocusSearch => search::focus(app),
+        Action::ShowPalette => app.chrome.palette = Some(palette::Palette::new(app, false)),
+        Action::ShowSettings => app.chrome.dialogs.open(Dialog::Settings),
+        Action::ShowShortcuts => app.chrome.dialogs.open(Dialog::Shortcuts),
+        Action::ShowBulkRename => {
+            if let Some(bulk) = bulk::BulkRename::new(app) {
+                app.chrome.dialogs.open(Dialog::Bulk(Box::new(bulk)));
+            }
+        }
+        Action::ConfirmDelete { paths, permanent } if !paths.is_empty() => {
+            app.chrome.dialogs.open(Dialog::Delete { paths, permanent })
+        }
+        Action::ConfirmEmptyRecycleBin => {
+            app.chrome.places.refresh_bin(ctx);
+            app.chrome.dialogs.open(Dialog::EmptyBin);
+        }
+        Action::ContextMenu { pos, background } => app.chrome.menus.open(pos, background),
+        Action::NativeMenu {
+            pos,
+            background,
+            extended,
+        } => menu::native(ctx, app, pos, background, extended),
+        Action::TogglePin(path) => toggle_pin(app, path),
+        Action::MapNetworkDrive => {
+            let hwnd = app.hwnd;
+            app.chrome.fire(ctx, "map-drive", move || {
+                fx_shell::launch::map_network_drive(hwnd)
+            });
+        }
+        Action::Eject(root) => eject(ctx, app, root),
+        Action::OpenInExplorer(target) => {
+            app.chrome.fire(ctx, "explorer", move || {
+                fx_shell::launch::open_in_explorer(&target)
+            });
+        }
+        Action::Zoom(factor) => {
+            let zoom = if factor > 0.0 {
+                ctx.zoom_factor() * factor
+            } else {
+                1.0
+            };
+            ctx.set_zoom_factor(zoom.clamp(0.5, 3.0));
+        }
+        Action::Toast { text, error } => app.chrome.toasts.add(text, error, None),
+        Action::OpFinished {
+            label,
+            outcome,
+            was_undo,
+        } => {
+            app.chrome.refresh_places = true;
+            toasts::op_finished(app, &label, &outcome, was_undo);
+            ctx.request_repaint();
+        }
+        other => change_setting(app, other),
+    }
+}
+
+/// Actions that change the settings.
+fn change_setting(app: &mut App, action: Action) {
+    let before = app.settings.clone();
+    let s = &mut app.settings;
+    match action {
+        Action::SetSidePane(side) => s.side_pane = side,
+        Action::ToggleSidebar => s.sidebar_visible = !s.sidebar_visible,
+        Action::SetTheme(theme) => s.theme = theme,
+        Action::ToggleShowHidden => s.show_hidden = !s.show_hidden,
+        Action::ToggleShowExtensions => s.show_extensions = !s.show_extensions,
+        Action::ToggleCheckboxes => s.show_checkboxes = !s.show_checkboxes,
+        Action::ToggleFolderSizes => s.folder_sizes = !s.folder_sizes,
+        Action::ToggleCompact => s.compact = !s.compact,
+        _ => return,
+    }
+    // Side pane only: nothing else depends on it.
+    if app.settings.side_pane == SidePane::None {
+        app.chrome.side = Default::default();
+    }
+    dialogs::settings_changed(app, &before);
+}
+
+/// Windows refuses to eject a drive while anything on it is open, including our own folder watchers.
+fn eject(ctx: &egui::Context, app: &mut App, root: PathBuf) {
+    if app
+        .pane()
+        .location()
+        .folder()
+        .is_some_and(|p| is_same_or_inside(p, &root))
+    {
+        app.push(Action::Navigate(Location::ThisPc));
+    }
+    app.chrome.side = Default::default();
+    app.chrome.sidebar.collapse(&root);
+    panes::release_drive(app, &root);
+    let done = format!("{} can be removed now", root.display());
+    let job = Job::spawn(ctx, "eject", move |_| {
+        // The current directory of a process counts as an open folder as well.
+        if std::env::current_dir().is_ok_and(|dir| is_same_or_inside(&dir, &root)) {
+            let _ = std::env::set_current_dir(std::env::temp_dir());
+        }
+        // Let watchers and running listings close their handles.
+        std::thread::sleep(Duration::from_millis(400));
+        fx_shell::launch::eject(&root)
+    });
+    app.chrome.calls.push((job, Some(done)));
+}
+
+fn toggle_pin(app: &mut App, path: PathBuf) {
+    let before = app.settings.pinned.len();
+    app.settings.pinned.retain(|p| !same_path(p, &path));
+    if app.settings.pinned.len() == before {
+        app.settings.pinned.push(path);
+    }
+    app.chrome.save_soon();
+}
+
+/// Another process with the current place; its own settings file is the same.
+fn new_window(ctx: &egui::Context, app: &mut App) {
+    let address = app.pane().location().address();
+    app.chrome.fire(ctx, "new-window", move || {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        std::process::Command::new(exe)
+            .arg(address)
+            .spawn()
+            .map(drop)
+            .map_err(|e| format!("Could not open a new window: {e}"))
+    });
+}

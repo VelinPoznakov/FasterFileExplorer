@@ -1,0 +1,533 @@
+use crate::Location;
+use crate::location::{same_path, storage_key};
+use crate::view::{Column, GroupBy, SortSpec, ViewMode};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::collections::{HashMap, HashSet};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+const MAX_FOLDER_VIEWS: usize = 2000;
+const MAX_RECENT: usize = 50;
+const COLUMN_WIDTHS: std::ops::RangeInclusive<f32> = 24.0..=4000.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThemeChoice {
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StartWith {
+    Home,
+    ThisPc,
+    LastSession,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SidePane {
+    None,
+    Preview,
+    Details,
+}
+
+/// Per-folder view, remembered like Explorer does.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FolderView {
+    pub mode: ViewMode,
+    pub sort: SortSpec,
+    pub group: GroupBy,
+}
+
+impl Default for FolderView {
+    fn default() -> Self {
+        Self {
+            mode: ViewMode::Details,
+            sort: SortSpec {
+                column: Column::Name,
+                descending: false,
+            },
+            group: GroupBy::None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub theme: ThemeChoice,
+    pub start_with: StartWith,
+    pub show_hidden: bool,
+    pub show_system: bool,
+    pub show_extensions: bool,
+    pub show_checkboxes: bool,
+    pub folders_first: bool,
+    pub single_click_open: bool,
+    pub compact: bool,
+    pub confirm_recycle: bool,
+    pub folder_sizes: bool,
+    pub side_pane: SidePane,
+    pub sidebar_visible: bool,
+    pub default_view: FolderView,
+    /// Key: lower-cased path. Bounded (oldest dropped) to 2000.
+    pub folder_views: HashMap<String, FolderView>,
+    /// Keys of `folder_views`, least recently remembered first. Maintained by `remember_view` and `load`.
+    pub folder_view_order: Vec<String>,
+    /// Details columns in order with widths (points).
+    pub columns: Vec<(Column, f32)>,
+    /// Quick access.
+    pub pinned: Vec<PathBuf>,
+    /// Most recent first, max 50.
+    pub recent_folders: Vec<PathBuf>,
+    pub last_session: Vec<Location>,
+    /// x, y, w, h, maximized
+    pub window: Option<(f32, f32, f32, f32, bool)>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: ThemeChoice::System,
+            start_with: StartWith::Home,
+            show_hidden: false,
+            show_system: false,
+            show_extensions: true,
+            show_checkboxes: false,
+            folders_first: true,
+            single_click_open: false,
+            compact: false,
+            confirm_recycle: false,
+            folder_sizes: false,
+            side_pane: SidePane::None,
+            sidebar_visible: true,
+            default_view: FolderView::default(),
+            folder_views: HashMap::new(),
+            folder_view_order: Vec::new(),
+            columns: vec![
+                (Column::Name, 320.0),
+                (Column::Modified, 150.0),
+                (Column::Type, 160.0),
+                (Column::Size, 90.0),
+            ],
+            pinned: Vec::new(),
+            recent_folders: Vec::new(),
+            last_session: Vec::new(),
+            window: None,
+        }
+    }
+}
+
+impl Settings {
+    /// Missing file -> defaults. Corrupt file -> kept aside as `<file>.bad`, defaults returned. Unknown fields ignored;
+    /// one invalid field must not reset the others.
+    pub fn load(file: &Path) -> Self {
+        // An unreadable file (locked, access denied) is not corrupt: leave it alone.
+        let Ok(bytes) = std::fs::read(file) else {
+            return Self::default();
+        };
+        let json = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+        match serde_json::from_slice(json) {
+            Ok(Value::Object(fields)) => Self::from_fields(fields),
+            _ => {
+                // Best effort: with or without the backup, the program has to start.
+                let _ = std::fs::rename(file, with_suffix(file, ".bad"));
+                Self::default()
+            }
+        }
+    }
+
+    fn from_fields(fields: Map<String, Value>) -> Self {
+        let accepted: Map<String, Value> = fields
+            .into_iter()
+            .filter_map(|(name, value)| Some((name.clone(), salvage(&name, value)?)))
+            .collect();
+        let mut settings: Self =
+            serde_json::from_value(Value::Object(accepted)).unwrap_or_default();
+        settings.sanitize();
+        settings
+    }
+
+    /// Re-establish the documented invariants, whatever the file said.
+    fn sanitize(&mut self) {
+        let mut seen = HashSet::new();
+        self.columns.retain(|(column, _)| seen.insert(*column));
+        for (_, width) in &mut self.columns {
+            *width = width.clamp(*COLUMN_WIDTHS.start(), *COLUMN_WIDTHS.end());
+        }
+        if self.columns.is_empty() {
+            self.columns = Self::default().columns;
+        } else if !seen.contains(&Column::Name) {
+            self.columns.insert(0, (Column::Name, 320.0));
+        }
+        self.window = self.window.filter(|&(x, y, w, h, _)| {
+            [x, y, w, h].iter().all(|v| v.is_finite()) && w > 0.0 && h > 0.0
+        });
+
+        let mut recent: Vec<PathBuf> = Vec::new();
+        for folder in std::mem::take(&mut self.recent_folders) {
+            if recent.len() < MAX_RECENT && !recent.iter().any(|r| same_path(r, &folder)) {
+                recent.push(folder);
+            }
+        }
+        self.recent_folders = recent;
+
+        let mut listed = HashSet::new();
+        let views = &self.folder_views;
+        self.folder_view_order
+            .retain(|key| views.contains_key(key) && listed.insert(key.clone()));
+        let mut unlisted: Vec<String> = views
+            .keys()
+            .filter(|key| !listed.contains(*key))
+            .cloned()
+            .collect();
+        unlisted.sort_unstable();
+        self.folder_view_order.splice(0..0, unlisted);
+        self.trim_folder_views();
+    }
+
+    /// Atomic: write a temp file next to it, flush, then rename over.
+    pub fn save(&self, file: &Path) -> io::Result<()> {
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let json = serde_json::to_vec_pretty(self)
+            .or_else(|_| serde_json::to_vec_pretty(&self.without_broken_paths()))?;
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let unique = format!(
+            ".{}-{}.tmp",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        let temp = with_suffix(file, &unique);
+        let result = write_synced(&temp, &json).and_then(|()| replace_file(&temp, file));
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
+        result
+    }
+
+    /// JSON cannot hold paths that are not valid Unicode; one of those must not prevent saving everything else.
+    fn without_broken_paths(&self) -> Self {
+        let mut copy = self.clone();
+        copy.pinned.retain(|p| p.to_str().is_some());
+        copy.recent_folders.retain(|p| p.to_str().is_some());
+        copy.last_session
+            .retain(|l| serde_json::to_value(l).is_ok());
+        copy
+    }
+
+    pub fn view_for(&self, folder: &Path) -> FolderView {
+        self.folder_views
+            .get(&storage_key(folder))
+            .unwrap_or(&self.default_view)
+            .clone()
+    }
+
+    pub fn remember_view(&mut self, folder: &Path, view: FolderView) {
+        let key = storage_key(folder);
+        if self.folder_views.insert(key.clone(), view).is_some() {
+            self.folder_view_order.retain(|k| *k != key);
+        }
+        self.folder_view_order.push(key);
+        self.trim_folder_views();
+    }
+
+    fn trim_folder_views(&mut self) {
+        let excess = self
+            .folder_view_order
+            .len()
+            .saturating_sub(MAX_FOLDER_VIEWS);
+        for key in self.folder_view_order.drain(..excess) {
+            self.folder_views.remove(&key);
+        }
+    }
+
+    pub fn note_recent(&mut self, folder: &Path) {
+        self.recent_folders.retain(|r| !same_path(r, folder));
+        self.recent_folders.insert(0, folder.to_owned());
+        self.recent_folders.truncate(MAX_RECENT);
+    }
+}
+
+/// The value itself if the field accepts it; otherwise what is left after dropping invalid list or map members.
+fn salvage(field: &str, value: Value) -> Option<Value> {
+    let accepts = |value: Value| {
+        let single = Map::from_iter([(field.to_owned(), value)]);
+        serde_json::from_value::<Settings>(Value::Object(single)).is_ok()
+    };
+    if accepts(value.clone()) {
+        return Some(value);
+    }
+    let rest = match value {
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .filter(|v| accepts(Value::Array(vec![v.clone()])))
+                .collect(),
+        ),
+        Value::Object(members) => Value::Object(
+            members
+                .into_iter()
+                .filter(|(k, v)| accepts(Value::Object(Map::from_iter([(k.clone(), v.clone())]))))
+                .collect(),
+        ),
+        _ => return None,
+    };
+    accepts(rest.clone()).then_some(rest)
+}
+
+fn with_suffix(file: &Path, suffix: &str) -> PathBuf {
+    let mut name = file.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
+}
+
+fn write_synced(file: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut f = std::fs::File::create(file)?;
+    f.write_all(bytes)?;
+    f.sync_all()
+}
+
+/// Virus scanners and indexers open fresh files for a moment, which makes the rename fail; give them some time.
+fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
+    let mut attempt = 0;
+    loop {
+        match std::fs::rename(from, to) {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied && attempt < 5 => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(20 * attempt));
+            }
+            result => return result,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::{TempDir, tempdir};
+
+    fn load_text(text: &str) -> (Settings, TempDir) {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        std::fs::write(&file, text).unwrap();
+        (Settings::load(&file), dir)
+    }
+    fn files(dir: &TempDir) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+    fn view(mode: ViewMode) -> FolderView {
+        FolderView {
+            mode,
+            ..FolderView::default()
+        }
+    }
+
+    #[test]
+    fn round_trip() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("sub").join("settings.json");
+        assert_eq!(Settings::load(&file), Settings::default());
+        let mut s = Settings {
+            theme: ThemeChoice::Dark,
+            show_hidden: true,
+            window: Some((-5.0, 10.0, 800.0, 600.5, true)),
+            pinned: vec![r"C:\a".into()],
+            last_session: vec![
+                Location::Home,
+                Location::Folder(r"C:\ж".into()),
+                Location::Archive {
+                    zip: r"C:\a.zip".into(),
+                    inner: "x/y".into(),
+                },
+                Location::Search {
+                    root: None,
+                    query: "q".into(),
+                },
+            ],
+            ..Settings::default()
+        };
+        s.remember_view(Path::new(r"C:\Pics"), view(ViewMode::Large));
+        s.note_recent(Path::new(r"C:\Pics"));
+        s.save(&file).unwrap();
+        s.save(&file).unwrap();
+        assert_eq!(Settings::load(&file), s);
+        assert_eq!(
+            std::fs::read_dir(file.parent().unwrap()).unwrap().count(),
+            1,
+            "no temp files left"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_path_with_broken_unicode_does_not_prevent_saving() {
+        use std::os::windows::ffi::OsStringExt;
+        let broken = PathBuf::from(std::ffi::OsString::from_wide(&[0x43, 0x3A, 0x5C, 0xD800]));
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        let mut s = Settings {
+            compact: true,
+            last_session: vec![Location::Folder(broken.clone())],
+            ..Settings::default()
+        };
+        s.note_recent(&broken);
+        s.note_recent(Path::new(r"C:\ok"));
+        s.save(&file).unwrap();
+        let back = Settings::load(&file);
+        assert!(back.compact && back.last_session.is_empty());
+        assert_eq!(back.recent_folders, [PathBuf::from(r"C:\ok")]);
+    }
+
+    #[test]
+    fn corrupt_file_is_kept_aside() {
+        for text in ["", "{\"show_hidden\": tr", "[1,2]", "null", "\0\0\0"] {
+            let (s, dir) = load_text(text);
+            assert_eq!(s, Settings::default());
+            assert_eq!(files(&dir), ["settings.json.bad"]);
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("settings.json.bad")).unwrap(),
+                text
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_fields_do_not_reset_others() {
+        let (s, dir) = load_text(
+            "\u{feff}{\"theme\": \"Purple\", \"show_hidden\": true, \"compact\": 3, \"from_the_future\": {\"x\": 1},
+              \"side_pane\": \"Details\", \"window\": [1, 2, \"x\", 4, true],
+              \"default_view\": {\"mode\": \"Tiles\", \"group\": \"Nope\"},
+              \"columns\": [[\"Size\", 80], [\"Rating\", 100], [\"Name\", 200], [\"Type\", null], [\"Size\", 90], [\"Created\", 1e9]],
+              \"pinned\": [\"C:\\\\a\", 5, \"C:\\\\b\"],
+              \"last_session\": [\"Home\", \"Nowhere\", {\"Folder\": \"C:\\\\a\"}],
+              \"folder_views\": {\"c:\\\\a\": {\"mode\": \"List\"}, \"c:\\\\b\": {\"mode\": \"Hologram\"}}}",
+        );
+        assert_eq!(files(&dir), ["settings.json"]);
+        let expected = Settings {
+            show_hidden: true,
+            side_pane: SidePane::Details,
+            default_view: view(ViewMode::Tiles),
+            columns: vec![
+                (Column::Size, 80.0),
+                (Column::Name, 200.0),
+                (Column::Created, 4000.0),
+            ],
+            pinned: vec![r"C:\a".into(), r"C:\b".into()],
+            last_session: vec![Location::Home, Location::Folder(r"C:\a".into())],
+            folder_views: HashMap::from([(r"c:\a".into(), view(ViewMode::List))]),
+            folder_view_order: vec![r"c:\a".into()],
+            ..Settings::default()
+        };
+        assert_eq!(s, expected);
+    }
+
+    #[test]
+    fn unusable_columns_and_window_are_repaired() {
+        let (s, _dir) =
+            load_text(r#"{"columns": [["Size", 80]], "window": [0, 0, 0, 100, false]}"#);
+        assert_eq!(s.columns, [(Column::Name, 320.0), (Column::Size, 80.0)]);
+        assert_eq!(s.window, None);
+        let (s, _dir) = load_text(r#"{"columns": []}"#);
+        assert_eq!(s.columns, Settings::default().columns);
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_old_file() {
+        let dir = tempdir().unwrap();
+        // A directory in place of the file makes the final rename fail.
+        let file = dir.path().join("settings.json");
+        std::fs::create_dir_all(file.join("occupied")).unwrap();
+        assert!(Settings::default().save(&file).is_err());
+        assert_eq!(files(&dir), ["settings.json"]);
+        assert!(file.join("occupied").is_dir());
+    }
+
+    #[test]
+    fn concurrent_saves_never_leave_a_broken_file() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        Settings::default().save(&file).unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..5 {
+                        // Losing the race for the rename is acceptable, a damaged file is not.
+                        let _ = Settings {
+                            compact: true,
+                            ..Settings::default()
+                        }
+                        .save(&file);
+                    }
+                });
+            }
+        });
+        assert!(Settings::load(&file).compact);
+        assert_eq!(files(&dir), ["settings.json"]);
+    }
+
+    #[test]
+    fn folder_views_are_case_insensitive_and_bounded() {
+        let mut s = Settings::default();
+        assert_eq!(s.view_for(Path::new(r"C:\x")), s.default_view);
+        s.remember_view(Path::new(r"C:\Users\Ме"), view(ViewMode::Tiles));
+        assert_eq!(s.view_for(Path::new(r"c:\users\МЕ\")).mode, ViewMode::Tiles);
+        for i in 0..MAX_FOLDER_VIEWS - 1 {
+            s.remember_view(Path::new(&format!(r"C:\{i}")), view(ViewMode::List));
+        }
+        // Remembering again makes it the youngest.
+        s.remember_view(Path::new(r"C:\Users\Ме"), view(ViewMode::Small));
+        s.remember_view(Path::new(r"C:\new"), view(ViewMode::Large));
+        assert_eq!(s.folder_views.len(), MAX_FOLDER_VIEWS);
+        assert_eq!(s.folder_view_order.len(), MAX_FOLDER_VIEWS);
+        assert_eq!(s.view_for(Path::new(r"C:\0")), s.default_view);
+        assert_eq!(s.view_for(Path::new(r"C:\1")).mode, ViewMode::List);
+        assert_eq!(s.view_for(Path::new(r"C:\Users\Ме")).mode, ViewMode::Small);
+    }
+
+    #[test]
+    fn oversized_lists_in_the_file_are_trimmed() {
+        let views: HashMap<String, FolderView> = (0..2500)
+            .map(|i| (format!("c:\\{i}"), FolderView::default()))
+            .collect();
+        let recent: Vec<String> = (0..80)
+            .flat_map(|i| [format!("C:\\{i}\\a"), format!("c:\\{i}\\A")])
+            .collect();
+        let (s, _dir) = load_text(
+            &serde_json::json!({ "folder_views": views, "recent_folders": recent, "folder_view_order": ["c:\\7", "c:\\gone", "c:\\7"] })
+                .to_string(),
+        );
+        assert_eq!(s.folder_views.len(), MAX_FOLDER_VIEWS);
+        assert_eq!(
+            s.folder_view_order.last().map(String::as_str),
+            Some("c:\\7")
+        );
+        assert_eq!(s.recent_folders.len(), MAX_RECENT);
+        assert_eq!(s.recent_folders[1], Path::new(r"C:\1\a"));
+    }
+
+    #[test]
+    fn recent_folders() {
+        let mut s = Settings::default();
+        for i in 0..60 {
+            s.note_recent(Path::new(&format!(r"C:\{i}")));
+        }
+        s.note_recent(Path::new(r"C:\Dir"));
+        s.note_recent(Path::new(r"C:\59"));
+        s.note_recent(Path::new(r"c:\DIR\"));
+        assert_eq!(s.recent_folders.len(), MAX_RECENT);
+        assert_eq!(
+            s.recent_folders[..3],
+            [r"c:\DIR\", r"C:\59", r"C:\58"].map(PathBuf::from)
+        );
+    }
+}
