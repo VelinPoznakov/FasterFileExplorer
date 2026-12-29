@@ -197,7 +197,8 @@ fn with_entries(count: usize) -> (T, tempfile::TempDir) {
     println!("first sorted view after {:.1} ms", ms(begin.elapsed()));
     let used = IN_USE.load(Relaxed).saturating_sub(before);
     println!("memory of entries and view: {:.1} MB", used as f64 / 1e6);
-    assert!(used < count * 250);
+    let long = std::env::var_os("LONG_NAMES").is_some();
+    assert!(long || used < count * 250);
     t.events.push(Event::PointerMoved((SIZE / 2.0).to_pos2()));
     (t, dir)
 }

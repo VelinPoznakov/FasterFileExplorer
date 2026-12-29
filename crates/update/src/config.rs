@@ -8,7 +8,10 @@ use std::time::Duration;
 
 /// Public keys whose signatures are accepted: the one in use and a spare one, as printed by `sign-update keygen`.
 /// Without any key updates are switched off.
-pub const KEYS: &[(&str, &str)] = &[];
+pub const KEYS: &[(&str, &str)] = &[
+    ("2026a", "8Cut6MPUS4x6BqgRg+sgyJKrRP9h/MKMvRXolniYMg8="),
+    ("2026b", "fafD7sEgw41ttouY6ZhTo1A8YqvEGQ7T0xcfRdDfAlg="),
+];
 
 #[cfg(not(feature = "rehearsal"))]
 mod source {
