@@ -7,14 +7,18 @@ pub mod drag;
 mod host;
 pub mod images;
 pub mod launch;
+mod lifetime;
 mod monitor;
 pub mod ops;
 pub mod places;
 pub mod system;
+pub mod thumbnail;
 mod util;
 
-/// UI-THREAD, once, before the window is created: OleInitialize for clipboard and drag & drop.
+/// UI-THREAD, once, before the window is created: OleInitialize for clipboard and drag & drop. Also lets shell extensions
+/// ask for the process to stay alive (`context_menu::busy`).
 pub fn init_ui_thread() -> Result<(), String> {
+    lifetime::offer();
     // SAFETY: stays initialised for the life of the process, hence no matching OleUninitialize.
     unsafe { windows::Win32::System::Ole::OleInitialize(None) }.map_err(|e| util::message(&e))
 }

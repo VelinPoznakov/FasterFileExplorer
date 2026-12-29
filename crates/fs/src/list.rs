@@ -95,8 +95,19 @@ pub fn stat(path: &Path) -> io::Result<Entry> {
     }
     let (find, data) = match FindHandle::first(pattern, FIND_FIRST_EX_FLAGS(0)) {
         Ok(found) => found,
-        // Share roots cannot be found by name.
-        Err(e) => return stat_root(path).map_err(|_| e),
+        // The folder may not be listed, but the item itself may be readable. After any other error (above all "not
+        // found") the item must not be looked up a second time: it could have appeared meanwhile.
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            let found = stat_root(path).map_err(|_| e)?;
+            let mut entry =
+                Entry::new(name, found.attrs, found.size, found.modified, found.created);
+            entry.reparse_tag = found.reparse_tag;
+            if !entry.is_dir() && !entry.is_cloud_only() {
+                refresh_from_handle(path, &mut entry);
+            }
+            return Ok(entry);
+        }
+        Err(e) => return Err(e),
     };
     drop(find);
     let mut entry = RawEntry::from_find_data(&data).to_entry();
@@ -508,11 +519,26 @@ fn enumerate_find(
     stop: &dyn Fn() -> bool,
     on_chunk: &mut dyn FnMut(Chunk<'_>),
 ) -> io::Result<()> {
-    let mut pattern: Vec<u16> = verbatim(path).as_os_str().encode_wide().collect();
-    if pattern.last() != Some(&BACKSLASH) {
-        pattern.push(BACKSLASH);
-    }
-    pattern.push(b'*' as u16);
+    enumerate_matching(path, "*", stop, on_chunk)
+}
+
+/// Names of the items that match a pattern with wildcards. Windows also compares it with the short (8.3) names.
+pub(crate) fn find(folder: &Path, pattern: &str) -> io::Result<Vec<OsString>> {
+    let mut names = Vec::new();
+    enumerate_matching(folder, pattern, &|| false, &mut |chunk| {
+        names.extend(chunk.map(|raw| raw.os_name()));
+    })?;
+    Ok(names)
+}
+
+fn enumerate_matching(
+    folder: &Path,
+    pattern: &str,
+    stop: &dyn Fn() -> bool,
+    on_chunk: &mut dyn FnMut(Chunk<'_>),
+) -> io::Result<()> {
+    let pattern = child(&verbatim(folder), OsStr::new(pattern));
+    let pattern: Vec<u16> = pattern.as_os_str().encode_wide().collect();
     let (find, mut data) = match FindHandle::first(pattern, FIND_FIRST_EX_LARGE_FETCH) {
         Ok(found) => found,
         Err(e) if is_win32(&e, &[ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES]) => return Ok(()),
@@ -577,3 +603,33 @@ pub(crate) fn child(dir: &Path, name: &OsStr) -> PathBuf {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod race_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// The watcher asks for items at the very moment they come and go.
+    #[test]
+    fn stat_never_returns_a_path_as_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("blink.txt");
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = std::fs::write(&file, b"x");
+                    let _ = std::fs::remove_file(&file);
+                }
+            });
+            let end = Instant::now() + Duration::from_millis(700);
+            let mut wrong = None;
+            while wrong.is_none() && Instant::now() < end {
+                wrong = stat(&file).ok().filter(|e| &*e.name != "blink.txt");
+            }
+            stop.store(true, Ordering::Relaxed);
+            assert!(wrong.is_none(), "{wrong:?}");
+        });
+    }
+}

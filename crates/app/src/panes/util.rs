@@ -3,10 +3,10 @@ use crate::state::Pane;
 use eframe::egui;
 use fx_core::Entry;
 use fx_core::ops::Wake;
-use fx_core::text::{fold_search, same_name};
+use fx_core::text::fold_search;
 use fx_core::view::ViewModel;
 use fx_fs::watch::DirWatcher;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -56,23 +56,46 @@ pub fn pos_of(view: &ViewModel, idx: u32) -> Option<u32> {
     view.order.iter().position(|&i| i == idx).map(|p| p as u32)
 }
 
-/// Indices of the entries with these names (`merge::key`s).
-pub fn find_names(entries: &[Entry], keys: &HashSet<OsString>) -> Vec<u32> {
-    // For a few names, comparing beats building the key of every entry in a big folder.
-    let few: Option<Vec<&str>> = if keys.len() <= 8 {
-        keys.iter().map(|k| k.to_str()).collect()
-    } else {
-        None
-    };
-    let wanted = |e: &Entry| match &few {
-        Some(few) => few.iter().any(|k| same_name(&e.name, k)),
-        None => keys.contains(&merge::key(e.os_name())),
-    };
-    (0u32..)
+/// The entries with these names. Where the exact name is missing, one that differs only in case will do, provided that
+/// there is no other like it.
+pub fn find_names<'a>(entries: &[Entry], names: &'a HashSet<OsString>) -> Vec<(u32, &'a OsString)> {
+    let mut found: Vec<(u32, &OsString)> = (0u32..)
         .zip(entries)
-        .filter(|(_, e)| wanted(e))
-        .map(|(i, _)| i)
-        .collect()
+        .filter_map(|(i, e)| {
+            // For a few names, comparing beats hashing the names of a big folder.
+            let name = match names.len() {
+                0..=8 => names.iter().find(|n| *n == e.os_name()),
+                _ => names.get(e.os_name()),
+            };
+            Some((i, name?))
+        })
+        .collect();
+    if found.len() < names.len() {
+        let exact: HashSet<&OsString> = found.iter().map(|(_, name)| *name).collect();
+        let missing: HashMap<OsString, &OsString> = names
+            .iter()
+            .filter(|n| !exact.contains(*n))
+            .map(|n| (merge::key(n), n))
+            .collect();
+        let mut alike: HashMap<&OsString, Vec<u32>> = HashMap::new();
+        for (i, e) in (0u32..).zip(entries) {
+            // Most entries are ruled out by their length, without building a key.
+            let possible = missing.len() > 8
+                || missing
+                    .keys()
+                    .any(|k| k.len().abs_diff(e.os_name().len()) <= 4);
+            if possible && let Some(name) = missing.get(&merge::key(e.os_name())) {
+                alike.entry(name).or_default().push(i);
+            }
+        }
+        found.extend(
+            alike
+                .into_iter()
+                .filter(|(_, at)| at.len() == 1)
+                .map(|(name, at)| (at[0], name)),
+        );
+    }
+    found
 }
 
 /// Must be called after every change of `pane.selection` or `pane.entries`.
@@ -96,6 +119,30 @@ pub fn starts_with(name: &str, prefix: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_are_found_exactly_first() {
+        let entries = |names: &[&str]| -> Vec<Entry> {
+            names
+                .iter()
+                .map(|n| Entry::new(n.as_ref(), 0, 0, 0, 0))
+                .collect()
+        };
+        let find = |all: &[&str], wanted: &str| -> Vec<u32> {
+            let wanted = HashSet::from([OsString::from(wanted)]);
+            find_names(&entries(all), &wanted)
+                .into_iter()
+                .map(|(i, _)| i)
+                .collect()
+        };
+        assert_eq!(find(&["a.txt", "A.txt"], "A.txt"), [1]);
+        assert_eq!(find(&["b", "Readme"], "README"), [1], "typed by hand");
+        assert_eq!(
+            find(&["a.txt", "A.txt"], "a.TXT"),
+            Vec::<u32>::new(),
+            "which one?"
+        );
+    }
 
     #[test]
     fn prefixes_ignore_case() {

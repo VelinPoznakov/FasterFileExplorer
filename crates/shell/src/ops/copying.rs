@@ -1,0 +1,1412 @@
+//! Our own copy engine, also used for moves to another volume (copy, verify, then delete the originals).
+//!
+//! The trees are read once, all name collisions are put to the user as one question, and only then the work starts.
+//! What it never does: overwrite anything the user has not agreed to, or that has changed since they did; follow a path
+//! that has come to lead elsewhere; leave a large half-written file under its final name; or delete an original that is
+//! not safely at its new place.
+use super::crew::Crew;
+use super::disk::{self, Trouble, Volume};
+use super::held::{self, Entry, Facts, Holds, Id, Pinned, Temporary};
+use super::names::{NameSet, copy_name, free_name, taken_in};
+use super::sink::Shared;
+use super::{Engine, How, Leftover, NOT_FOUND, Shown, real};
+use crate::util::{literal, plain, pump_pending};
+use fx_core::entry::{ATTR_ARCHIVE, ATTR_HIDDEN, ATTR_READONLY, ATTR_SYSTEM};
+use fx_core::ops::{Conflict, ConflictSide, OpRecord, Resolution};
+use parking_lot::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString, c_void};
+use std::os::windows::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use windows::Win32::Storage::FileSystem::{
+    COPYFILE2_CALLBACK_CHUNK_FINISHED, COPYFILE2_CALLBACK_STREAM_FINISHED, COPYFILE2_MESSAGE,
+    COPYFILE2_MESSAGE_ACTION, COPYFILE2_PROGRESS_CANCEL, COPYFILE2_PROGRESS_CONTINUE,
+};
+
+/// From this size on a file counts as big: at most two of them are copied at the same time.
+const BIG: u64 = 8 << 20;
+/// From this size on a file gets its final name only when it is complete. For smaller ones the extra step takes about as
+/// long as the copy itself (5000 small files: 3.8 s without, 5.9 s with it).
+const LARGE: u64 = 1 << 20;
+
+/// What to do about a name that is taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Taken {
+    /// Merge folders, ask about files.
+    Ask,
+    /// Give selected items a new name right away.
+    NewName,
+    /// Report an error (exact moves).
+    Fail,
+}
+
+/// An item to copy, and the name it is to get.
+pub struct Item {
+    pub source: PathBuf,
+    pub name: OsString,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fate {
+    New,
+    Replace,
+    Skip,
+}
+
+struct Folder {
+    /// Free of links, as is `target`.
+    source: PathBuf,
+    source_id: Id,
+    /// Known once the folder it is in has been dealt with.
+    target: PathBuf,
+    target_id: Option<Id>,
+    /// Name at the destination.
+    name: OsString,
+    /// `None`: a folder that selected items are in, which stands for the destination folder.
+    parent: Option<usize>,
+    root: usize,
+    depth: usize,
+    attrs: u32,
+    /// Set only for folders that stay empty; others get a new time anyway when they are filled.
+    modified: Option<u64>,
+    is_link: bool,
+    /// The target exists and gets the contents.
+    merge: bool,
+    skip: bool,
+    /// Created by us.
+    created: bool,
+    /// Could not be read or created without more rights.
+    denied: bool,
+}
+
+impl Folder {
+    /// Ready to receive its contents.
+    fn ready(&self) -> bool {
+        self.target_id.is_some() && !self.skip && !self.denied
+    }
+}
+
+struct File {
+    folder: usize,
+    name: OsString,
+    new_name: Option<OsString>,
+    root: usize,
+    size: u64,
+    modified: u64,
+    is_link: bool,
+    fate: Fate,
+    /// The file that is in the way, as it was shown to the user.
+    shown: Option<Facts>,
+    /// Set once copied: what the original was like when it was.
+    done: OnceLock<Facts>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Node {
+    Folder(usize),
+    File(usize),
+}
+
+/// A collision, with everything needed to recognise the item in the way later on.
+struct Collision {
+    node: Node,
+    conflict: Conflict,
+    there: Facts,
+}
+
+struct Root {
+    source: PathBuf,
+    node: Node,
+    /// Something at the destination has been created or changed for it.
+    touched: AtomicBool,
+    /// Something of the original has been deleted.
+    shrunk: AtomicBool,
+}
+
+pub struct Copying<'a> {
+    shared: &'a Shared,
+    dest_dir: &'a Path,
+    dest: Shown,
+    taken: Taken,
+    /// Delete the originals afterwards.
+    moving: bool,
+    volume: Volume,
+    threads: usize,
+    roots: Vec<Root>,
+    folders: Vec<Folder>,
+    files: Vec<File>,
+}
+
+impl<'a> Copying<'a> {
+    /// `items` must have different names (except with `NewName`), exist, and not contain the destination.
+    pub fn run(
+        engine: &'a Engine,
+        items: Vec<Item>,
+        dest_dir: &'a Path,
+        taken: Taken,
+        moving: bool,
+    ) {
+        let shared = &*engine.shared;
+        // Without links in it, a path cannot be made to lead elsewhere while the folders on it are held.
+        let dest = real(dest_dir);
+        let dest_id = match held::facts(&dest, true) {
+            Ok(facts) => facts.id,
+            Err(e) => return shared.error(dest_dir, &e.text()),
+        };
+        shared.show(None, 0, 0, true);
+        let mut volume = Volume::of(&dest);
+        volume.streams &= !engine.no_streams;
+        let mut this = Self {
+            shared,
+            dest_dir,
+            dest: Shown {
+                real: dest,
+                given: dest_dir.to_owned(),
+            },
+            taken,
+            moving,
+            threads: volume.threads,
+            volume,
+            roots: Vec::new(),
+            folders: Vec::new(),
+            files: Vec::new(),
+        };
+        let collisions = this.scan(items, dest_id);
+        if !shared.checkpoint() || !this.settle(collisions) || !this.fits() {
+            return;
+        }
+        let denied = this.work();
+        if !denied.is_empty() {
+            engine.by_shell(
+                if moving { How::Move } else { How::Copy },
+                denied,
+                dest_dir,
+                taken != Taken::Ask,
+            );
+        }
+    }
+
+    // --- Reading the trees ---
+
+    fn scan(&mut self, items: Vec<Item>, dest_id: Id) -> Vec<Collision> {
+        let mut collisions = Vec::new();
+        let mut names = NameSet::default();
+        let mut parents: HashMap<PathBuf, usize> = HashMap::new();
+        // The folder the items are in is held while they are looked at.
+        let mut pinned: Option<(usize, Pinned)> = None;
+        for Item { source, mut name } in items {
+            let (Some(given), Some(leaf)) = (source.parent(), source.file_name()) else {
+                self.shared.error(
+                    &source,
+                    "A whole drive cannot be copied at once. Select its contents instead.",
+                );
+                continue;
+            };
+            let index = match parents.get(given) {
+                Some(&index) => index,
+                None => {
+                    let from = real(given);
+                    let id = match held::facts(&from, true) {
+                        Ok(facts) => facts.id,
+                        Err(e) => {
+                            self.shared.error(&source, &e.text());
+                            continue;
+                        }
+                    };
+                    self.threads = self.threads.min(disk::threads(&from));
+                    self.folders.push(Folder {
+                        source: from,
+                        source_id: id,
+                        target: self.dest.real.clone(),
+                        target_id: Some(dest_id),
+                        name: OsString::new(),
+                        parent: None,
+                        root: self.roots.len(),
+                        depth: 0,
+                        attrs: 0,
+                        modified: None,
+                        is_link: false,
+                        merge: true,
+                        skip: false,
+                        created: false,
+                        denied: false,
+                    });
+                    parents.insert(given.to_owned(), self.folders.len() - 1);
+                    self.folders.len() - 1
+                }
+            };
+            if pinned.as_ref().is_none_or(|(i, _)| *i != index) {
+                let folder = &self.folders[index];
+                // Without the right to list the folder its items can still be used.
+                pinned = held::pin_target(&folder.source, &folder.source_id)
+                    .ok()
+                    .map(|p| (index, p));
+            }
+            let facts = match held::facts(&self.folders[index].source.join(leaf), false) {
+                Ok(facts) => facts,
+                Err(e) => {
+                    let text = if e == Trouble::Denied {
+                        e.text()
+                    } else {
+                        NOT_FOUND.to_owned()
+                    };
+                    self.shared.error(&source, &text);
+                    continue;
+                }
+            };
+            if self.taken == Taken::NewName {
+                let on_disk = taken_in(&self.dest.real);
+                let taken = |n: &OsStr| names.contains(n) || on_disk(n);
+                if taken(&name) {
+                    let is_dir = facts.is_dir();
+                    name = if self.moving {
+                        free_name(&name, is_dir, &taken)
+                    } else {
+                        copy_name(&name, is_dir, &taken)
+                    };
+                }
+                names.insert(&name);
+            }
+            let root = self.roots.len();
+            let new_name = (name != leaf).then_some(name);
+            let first = self.folders.len();
+            let entry = Entry {
+                name: leaf.to_owned(),
+                facts,
+            };
+            let Some((node, collision)) = self.add(index, entry, new_name, root) else {
+                continue;
+            };
+            self.roots.push(Root {
+                source,
+                node,
+                touched: AtomicBool::new(false),
+                shrunk: AtomicBool::new(false),
+            });
+            collisions.extend(collision);
+            self.walk(first, &mut collisions);
+        }
+        collisions
+    }
+
+    /// Reads all folders from index `next` on, including those found on the way.
+    fn walk(&mut self, mut next: usize, collisions: &mut Vec<Collision>) {
+        while next < self.folders.len() {
+            let current = next;
+            next += 1;
+            if current.is_multiple_of(64) {
+                pump_pending();
+            }
+            if self.shared.control().is_cancelled() {
+                return;
+            }
+            // Never into links: they may lead out of the tree or in circles.
+            let folder = &self.folders[current];
+            if folder.is_link {
+                continue;
+            }
+            let read = held::pin(&folder.source, Some(&folder.source_id), false)
+                .and_then(|pinned| Ok((pinned.entries(&folder.source)?, pinned)));
+            let (entries, _pinned) = match read {
+                Ok(read) => read,
+                Err(trouble) => {
+                    self.give_up_folder(current, trouble);
+                    continue;
+                }
+            };
+            if !entries.is_empty() {
+                self.folders[current].modified = None;
+            }
+            let root = self.folders[current].root;
+            for entry in entries {
+                if let Some((_, Some(collision))) = self.add(current, entry, None, root) {
+                    collisions.push(collision);
+                }
+            }
+        }
+    }
+
+    fn give_up_folder(&mut self, index: usize, trouble: Trouble) {
+        if trouble == Trouble::Denied {
+            self.folders[index].denied = true;
+            return;
+        }
+        self.folders[index].skip = true;
+        if trouble != Trouble::Reported {
+            self.shared
+                .error(&self.shown_source(index), &trouble.text());
+        }
+    }
+
+    /// Path of a source folder as the user knows it.
+    fn shown_source(&self, index: usize) -> PathBuf {
+        let folder = &self.folders[index];
+        let Some(root) = self.roots.get(folder.root) else {
+            return plain(&folder.source);
+        };
+        // The selected item itself is known under the path it was given with.
+        let mut names = Vec::new();
+        let mut at = index;
+        while let Some(parent) = self.folders[at]
+            .parent
+            .filter(|p| self.folders[*p].parent.is_some())
+        {
+            names.push(self.folders[at].source.file_name().unwrap_or_default());
+            at = parent;
+        }
+        if self.folders[at].parent.is_none() {
+            return root.source.parent().unwrap_or(&root.source).to_owned();
+        }
+        names
+            .iter()
+            .rev()
+            .fold(root.source.clone(), |path, name| path.join(name))
+    }
+
+    fn shown_file(&self, file: &File) -> PathBuf {
+        if self.folders[file.folder].parent.is_none()
+            && let Some(root) = self.roots.get(file.root)
+        {
+            return root.source.clone();
+        }
+        self.shown_source(file.folder).join(&file.name)
+    }
+
+    fn side(&self, path: &Path, facts: &Facts) -> ConflictSide {
+        ConflictSide {
+            path: self.dest.path(path),
+            is_dir: facts.is_dir(),
+            size: facts.size,
+            modified: facts.modified,
+        }
+    }
+
+    /// Adds one item found in `folder`. Returns its entry and the collision it causes, if any.
+    fn add(
+        &mut self,
+        folder: usize,
+        entry: Entry,
+        new_name: Option<OsString>,
+        root: usize,
+    ) -> Option<(Node, Option<Collision>)> {
+        let Entry { name, facts } = entry;
+        let parent = &self.folders[folder];
+        let (source, target) = (
+            parent.source.join(&name),
+            parent.target.join(new_name.as_ref().unwrap_or(&name)),
+        );
+        // Below a folder that does not exist yet nothing can collide.
+        let there = if parent.merge {
+            held::facts(&target, false).ok()
+        } else {
+            None
+        };
+        let (is_link, is_dir) = (facts.is_link, facts.is_dir());
+        let (mut size, mut modified) = (facts.size, facts.modified);
+        if is_link && !self.moving {
+            // Like Explorer: a copied file link becomes a copy of the file, a folder link an empty folder.
+            match std::fs::metadata(&source) {
+                Ok(target) if !is_dir => {
+                    (size, modified) = (target.len(), target.last_write_time())
+                }
+                Ok(target) => modified = target.last_write_time(),
+                Err(_) if is_dir => {}
+                Err(e) => {
+                    self.shared.error(&plain(&source), &Trouble::from(e).text());
+                    return None;
+                }
+            }
+        }
+        let depth = parent.depth + 1;
+        // What a folder of that name leads to, if it is one (possibly through a link).
+        let into = there
+            .filter(|t| is_dir && t.is_dir() && !(is_link && self.moving))
+            .and_then(|_| Some((real(&target), held::facts(&target, true).ok()?)))
+            .filter(|(_, facts)| facts.is_dir());
+        let merge = into.is_some();
+        let there = there.filter(|_| !merge);
+        let node = if is_dir {
+            let (target, target_id) = into.map_or((target.clone(), None), |(path, facts)| {
+                (path, Some(facts.id))
+            });
+            self.folders.push(Folder {
+                source: source.clone(),
+                source_id: facts.id,
+                target,
+                target_id,
+                name: new_name.unwrap_or(name),
+                parent: Some(folder),
+                root,
+                depth,
+                attrs: facts.attrs,
+                modified: Some(modified),
+                is_link,
+                merge,
+                skip: false,
+                created: false,
+                denied: false,
+            });
+            Node::Folder(self.folders.len() - 1)
+        } else {
+            self.files.push(File {
+                folder,
+                name,
+                new_name,
+                root,
+                size,
+                modified,
+                is_link: is_link && self.moving,
+                fate: Fate::New,
+                shown: None,
+                done: OnceLock::new(),
+            });
+            Node::File(self.files.len() - 1)
+        };
+        let collision = there.map(|there| {
+            let source = ConflictSide {
+                path: plain(&source),
+                is_dir,
+                size,
+                modified,
+            };
+            Collision {
+                node,
+                conflict: Conflict {
+                    source,
+                    target: self.side(&target, &there),
+                },
+                there,
+            }
+        });
+        Some((node, collision))
+    }
+
+    // --- Collisions ---
+
+    /// Has the user decide about all of them at once. False = cancelled.
+    fn settle(&mut self, collisions: Vec<Collision>) -> bool {
+        if collisions.is_empty() {
+            return true;
+        }
+        if self.taken == Taken::Fail {
+            for Collision { node, conflict, .. } in collisions {
+                self.shared.error(&conflict.source.path, super::EXISTS);
+                self.decide(node, Resolution::Skip, &HashMap::new());
+            }
+            return true;
+        }
+        let (mut nodes, mut conflicts) = (Vec::new(), Vec::new());
+        for Collision {
+            node,
+            mut conflict,
+            there,
+        } in collisions
+        {
+            conflict.source.path = match node {
+                Node::Folder(i) => self.shown_source(i),
+                Node::File(i) => {
+                    self.files[i].shown = Some(there);
+                    self.shown_file(&self.files[i])
+                }
+            };
+            nodes.push(node);
+            conflicts.push(conflict);
+        }
+        let Some(answers) = self.shared.ask(conflicts) else {
+            return false;
+        };
+        // New names must be free on disk and not wanted by anything else that is on its way into the same folder.
+        let mut coming: HashMap<usize, NameSet> = HashMap::new();
+        for node in &nodes {
+            coming.entry(self.place(self.parent_of(*node))).or_default();
+        }
+        for folder in self.folders.iter().filter(|f| !f.skip) {
+            if let Some(names) = folder.parent.and_then(|p| coming.get_mut(&self.place(p))) {
+                names.insert(&folder.name);
+            }
+        }
+        for file in &self.files {
+            if let Some(names) = coming.get_mut(&self.place(file.folder)) {
+                names.insert(file.target_name());
+            }
+        }
+        for (node, answer) in nodes.into_iter().zip(answers) {
+            if let Some(name) = self.decide(node, answer, &coming) {
+                coming
+                    .entry(self.place(self.parent_of(node)))
+                    .or_default()
+                    .insert(&name);
+            }
+        }
+        true
+    }
+
+    fn parent_of(&self, node: Node) -> usize {
+        match node {
+            Node::Folder(i) => self.folders[i].parent.unwrap_or(i),
+            Node::File(i) => self.files[i].folder,
+        }
+    }
+
+    /// Identifies the folder at the destination that `folder` stands for: selected items from different places all go
+    /// into the same one.
+    fn place(&self, folder: usize) -> usize {
+        if self.folders[folder].parent.is_none() {
+            usize::MAX
+        } else {
+            folder
+        }
+    }
+
+    /// Applies one answer; returns the new name if there is one.
+    fn decide(
+        &mut self,
+        node: Node,
+        answer: Resolution,
+        coming: &HashMap<usize, NameSet>,
+    ) -> Option<OsString> {
+        let parent = self.parent_of(node);
+        let into = self.folders[parent].target.clone();
+        let on_disk = taken_in(&into);
+        let taken = |n: &OsStr| {
+            coming
+                .get(&self.place(parent))
+                .is_some_and(|c| c.contains(n))
+                || on_disk(n)
+        };
+        match (node, answer) {
+            (Node::Folder(i), Resolution::KeepBoth) => {
+                let name = free_name(&self.folders[i].name, true, &taken);
+                self.folders[i].name.clone_from(&name);
+                Some(name)
+            }
+            (Node::File(i), Resolution::KeepBoth) => {
+                let name = free_name(self.files[i].target_name(), false, &taken);
+                self.files[i].new_name = Some(name.clone());
+                self.files[i].fate = Fate::New;
+                Some(name)
+            }
+            (Node::File(i), Resolution::Replace) => {
+                self.files[i].fate = Fate::Replace;
+                None
+            }
+            // A folder cannot replace anything.
+            (Node::Folder(i), _) => {
+                self.folders[i].skip = true;
+                None
+            }
+            (Node::File(i), Resolution::Skip) => {
+                self.files[i].fate = Fate::Skip;
+                None
+            }
+        }
+    }
+
+    // --- Doing it ---
+
+    /// Is there room for everything? Better to know before than after half of it.
+    fn fits(&mut self) -> bool {
+        for i in 0..self.folders.len() {
+            if let Some(parent) = self.folders[i].parent
+                && self.folders[parent].skip
+            {
+                self.folders[i].skip = true;
+            }
+        }
+        let mut too_large = Vec::new();
+        for (i, file) in self.files.iter_mut().enumerate() {
+            if self.folders[file.folder].skip {
+                file.fate = Fate::Skip;
+            } else if file.size > self.volume.max_file && file.fate != Fate::Skip {
+                file.fate = Fate::Skip;
+                too_large.push(i);
+            }
+        }
+        for i in too_large {
+            let text = "The file is too large for the file system of the destination (FAT32, at most 4 GB).";
+            self.shared.error(&self.shown_file(&self.files[i]), text);
+        }
+        let bytes = self.bytes();
+        if bytes > self.volume.free {
+            let size = fx_core::format::size;
+            let text = format!(
+                "There is not enough space on the destination disk: {} needed, {} free. Nothing was copied.",
+                size(bytes),
+                size(self.volume.free)
+            );
+            self.shared.error(self.dest_dir, &text);
+            return false;
+        }
+        true
+    }
+
+    fn bytes(&self) -> u64 {
+        self.files
+            .iter()
+            .filter(|f| f.fate != Fate::Skip)
+            .map(|f| f.size)
+            .sum()
+    }
+
+    /// Returns what needs more rights than we have.
+    fn work(mut self) -> Vec<Leftover> {
+        let shared = self.shared;
+        let crew = Crew::new(shared, self.bytes(), true);
+        self.make_folders(&crew);
+        let mut waiting: Vec<usize> = (0..self.files.len())
+            .filter(|&i| self.files[i].fate != Fate::Skip)
+            .collect();
+        let mut denied = Vec::new();
+        let mut full = false;
+        let without_streams = Mutex::new(Vec::new());
+        // How often a name was taken by something that then could not be found.
+        let mut tries: HashMap<usize, u8> = HashMap::new();
+        // More than one round only if something has changed at the destination while we were working.
+        while !waiting.is_empty() && crew.go_on() {
+            let failed = Mutex::new(Vec::new());
+            let places = self.spread(&mut waiting);
+            let queue = Mutex::new(Queue::new(&self.files, &waiting));
+            let board = Board::new(&self, waiting.iter().copied());
+            crew.run(
+                self.threads.min(places.max(3)).min(waiting.len()),
+                || queue.lock().next(),
+                |i| {
+                    let file = &self.files[i];
+                    if self.folders[file.folder].ready() {
+                        crew.starting(&file.name);
+                        let result = board
+                            .hold(file.folder)
+                            .and_then(|()| self.copy_file(file, &crew, &board));
+                        match result {
+                            Ok(before) => {
+                                if !self.moving && self.loses_streams(file) {
+                                    without_streams.lock().push(i);
+                                }
+                                let _ = file.done.set(before);
+                                self.roots[file.root].touched.store(true, Ordering::Relaxed);
+                            }
+                            Err(trouble) => {
+                                if trouble == Trouble::Full {
+                                    crew.stop.store(1, Ordering::Relaxed);
+                                }
+                                failed.lock().push((i, trouble));
+                            }
+                        }
+                    }
+                    board.release(file.folder);
+                    if file.size >= BIG {
+                        queue.lock().big_active -= 1;
+                    }
+                },
+            );
+            drop(board);
+            let mut failed = failed.into_inner();
+            failed.sort_unstable_by_key(|f| f.0);
+            waiting.clear();
+            let mut collisions = Vec::new();
+            for (i, trouble) in failed {
+                match trouble {
+                    Trouble::Cancelled | Trouble::Reported => {}
+                    Trouble::Full => full = true,
+                    Trouble::Denied => denied.push(i),
+                    Trouble::Exists => {
+                        self.files[i].fate = Fate::New;
+                        let file = &self.files[i];
+                        let target = self.folders[file.folder].target.join(file.target_name());
+                        match held::occupant(&target) {
+                            Ok(Some(there)) => {
+                                let (size, modified) = (file.size, file.modified);
+                                let source = ConflictSide {
+                                    path: self.shown_file(file),
+                                    is_dir: false,
+                                    size,
+                                    modified,
+                                };
+                                let conflict = Conflict {
+                                    source,
+                                    target: self.side(&target, &there),
+                                };
+                                collisions.push(Collision {
+                                    node: Node::File(i),
+                                    conflict,
+                                    there,
+                                });
+                                waiting.push(i);
+                            }
+                            Ok(None) if held::try_again(tries.entry(i).or_default()) => {
+                                waiting.push(i)
+                            }
+                            Ok(None) => shared.error(&self.shown_file(file), super::EXISTS),
+                            Err(e) => shared.error(&self.shown_file(file), &e.text()),
+                        }
+                    }
+                    Trouble::Other(text) => shared.error(&self.shown_file(&self.files[i]), &text),
+                }
+            }
+            if full {
+                shared.error(
+                    self.dest_dir,
+                    "The destination disk is full. Not everything was copied.",
+                );
+                break;
+            }
+            if !self.settle(collisions) {
+                break;
+            }
+            waiting.retain(|&i| self.files[i].fate != Fate::Skip);
+        }
+        // Asked once, so that what is reported fits what is done.
+        let cancelled = shared.control().is_cancelled();
+        if cancelled {
+            let open = |f: &File| f.fate != Fate::Skip && f.done.get().is_none();
+            // A move that has only copied so far is not complete either: the originals stay from here on.
+            if self.moving
+                || self.files.iter().any(open)
+                || self.folders.iter().any(|f| !f.ready() && !f.skip)
+            {
+                shared.set_cancelled();
+            }
+        }
+        let without_streams = without_streams.into_inner();
+        if let Some(&first) = without_streams.first() {
+            let name = self.files[first].name.to_string_lossy();
+            let text = format!(
+                "The destination cannot store the additional data (named streams) that {} of the files have, for example \
+                 \u{201c}{name}\u{201d}. Their main contents were copied.",
+                without_streams.len()
+            );
+            shared.error(self.dest_dir, &text);
+        }
+        let cancelled = cancelled || shared.cancelled() || full;
+        let gone = if self.moving && !cancelled {
+            self.delete_sources()
+        } else {
+            Vec::new()
+        };
+        self.record(&gone);
+        super::notify_folder(self.dest_dir);
+        if cancelled || shared.cancelled() {
+            Vec::new()
+        } else {
+            self.leftovers(&denied)
+        }
+    }
+
+    fn loses_streams(&self, file: &File) -> bool {
+        !self.volume.streams
+            && !file.is_link
+            && disk::named_streams(&self.folders[file.folder].source.join(&file.name))
+                .map_or(true, |s| !s.is_empty())
+    }
+
+    /// Changes to one and the same folder have to wait for each other, so files are taken from several folders in turn
+    /// (not on slow disks, where jumping back and forth costs more). Measured gain for a tree: up to a factor of two.
+    /// Returns the number of folders.
+    fn spread(&self, waiting: &mut [usize]) -> usize {
+        /// Only so many at a time, because each of them is held open.
+        const AT_ONCE: usize = 64;
+        let mut taken: HashMap<usize, (usize, usize)> = HashMap::new();
+        let mut turns: Vec<(usize, usize, usize)> = waiting
+            .iter()
+            .map(|&i| {
+                let number = taken.len();
+                let (number, turn) = taken.entry(self.files[i].folder).or_insert((number, 0));
+                *turn += 1;
+                (*number / AT_ONCE, *turn, i)
+            })
+            .collect();
+        if self.threads > 2 {
+            turns.sort_unstable();
+            for (slot, (_, _, i)) in waiting.iter_mut().zip(turns) {
+                *slot = i;
+            }
+        }
+        waiting
+            .iter()
+            .map(|&i| self.place(self.files[i].folder))
+            .collect::<HashSet<_>>()
+            .len()
+    }
+
+    /// Creates the folders level by level, so that each finds the one it belongs into.
+    fn make_folders(&mut self, crew: &Crew) {
+        let deepest = self.folders.iter().map(|f| f.depth).max().unwrap_or(0);
+        let mut levels = vec![Vec::new(); deepest + 1];
+        for (i, folder) in self.folders.iter().enumerate() {
+            levels[folder.depth].push(i);
+        }
+        let mut tries: HashMap<usize, u8> = HashMap::new();
+        for mut level in levels.into_iter().skip(1) {
+            while !level.is_empty() && crew.go_on() {
+                for &i in &level {
+                    if let Some(parent) = self.folders[i].parent.map(|p| &self.folders[p]) {
+                        let (ready, target) =
+                            (parent.ready(), parent.target.join(&self.folders[i].name));
+                        // Where contents are added to an existing folder it is known already.
+                        if !self.folders[i].merge {
+                            self.folders[i].target = target;
+                        }
+                        // Without its parent it goes nowhere; whoever reported the parent has reported this one.
+                        self.folders[i].skip |= !ready;
+                    }
+                }
+                level.retain(|&i| !self.folders[i].skip && !self.folders[i].denied);
+                let results: Vec<_> = level.iter().map(|_| Mutex::new(None)).collect();
+                // Changes to one and the same folder have to wait for each other.
+                let places: HashSet<_> = level.iter().map(|&i| self.folders[i].parent).collect();
+                // The folder something is created in is held, so that the way to it cannot be redirected.
+                let parents = level.iter().filter_map(|&i| self.folders[i].parent);
+                let holds = Holds::new(self.folders.len(), parents);
+                crew.each(self.threads.min(places.len()), level.len(), |n| {
+                    let folder = &self.folders[level[n]];
+                    crew.starting(&folder.name);
+                    let Some(parent) = folder.parent else { return };
+                    let place = &self.folders[parent];
+                    let held = holds.hold(parent, || {
+                        held::pin_target(&place.target, &place.target_id.ok_or(Trouble::Exists)?)
+                    });
+                    *results[n].lock() = Some(held.and_then(|()| self.make_folder(folder)));
+                    holds.release(parent);
+                });
+                drop(holds);
+                let mut collisions = Vec::new();
+                let mut again = Vec::new();
+                for (&i, result) in level.iter().zip(results) {
+                    let Some(result) = result.into_inner() else {
+                        continue;
+                    };
+                    let folder = &mut self.folders[i];
+                    match result {
+                        Ok(Made {
+                            target,
+                            id,
+                            created,
+                        }) => {
+                            (folder.target, folder.target_id, folder.created) =
+                                (target, Some(id), created);
+                            if created {
+                                self.roots[folder.root]
+                                    .touched
+                                    .store(true, Ordering::Relaxed);
+                            } else {
+                                folder.merge = true;
+                            }
+                        }
+                        Err(Trouble::Exists) => {
+                            // A file or link has taken the name in the meantime.
+                            let target = folder.target.clone();
+                            match held::occupant(&target) {
+                                Ok(Some(there)) => {
+                                    let modified = folder.modified.unwrap_or_default();
+                                    let path = self.shown_source(i);
+                                    let source = ConflictSide {
+                                        path,
+                                        is_dir: true,
+                                        size: 0,
+                                        modified,
+                                    };
+                                    let conflict = Conflict {
+                                        source,
+                                        target: self.side(&target, &there),
+                                    };
+                                    collisions.push(Collision {
+                                        node: Node::Folder(i),
+                                        conflict,
+                                        there,
+                                    });
+                                    again.push(i);
+                                }
+                                Ok(None) if held::try_again(tries.entry(i).or_default()) => {
+                                    again.push(i)
+                                }
+                                Ok(None) => {
+                                    self.give_up_folder(i, Trouble::Other(super::EXISTS.into()))
+                                }
+                                Err(e) => self.give_up_folder(i, e),
+                            }
+                        }
+                        Err(trouble) => self.give_up_folder(i, trouble),
+                    }
+                }
+                if !self.settle(collisions) {
+                    return;
+                }
+                level = again;
+            }
+        }
+    }
+
+    fn make_folder(&self, folder: &Folder) -> Result<Made, Trouble> {
+        let target = &folder.target;
+        let existing = || {
+            // Also in a place where creating anything would be denied.
+            let facts = held::facts(target, true).ok().filter(Facts::is_dir)?;
+            Some(Made {
+                target: real(target),
+                id: facts.id,
+                created: false,
+            })
+        };
+        if folder.merge
+            && let Some(id) = folder.target_id
+        {
+            return Ok(Made {
+                target: target.clone(),
+                id,
+                created: false,
+            });
+        }
+        if folder.is_link && self.moving {
+            disk::clone_link(&folder.source, target, true)?;
+            return Ok(Made {
+                target: target.clone(),
+                id: held::facts(target, false)
+                    .inspect_err(|_| self.shared.unrecorded())?
+                    .id,
+                created: true,
+            });
+        }
+        if let Err(e) = disk::make_folder(target) {
+            return existing().ok_or(e);
+        }
+        // From here on the folder is ours. What follows are details whose failure is no reason to give up.
+        if let Some(modified) = folder.modified {
+            let _ = disk::set_modified(target, modified);
+        }
+        let attrs = folder.attrs & (ATTR_READONLY | ATTR_HIDDEN | ATTR_SYSTEM | ATTR_ARCHIVE);
+        if attrs != 0 {
+            let _ = disk::set_attributes(target, attrs);
+        }
+        let facts = held::facts(target, false).inspect_err(|_| self.shared.unrecorded())?;
+        if facts.is_link || !facts.is_dir() {
+            self.shared.unrecorded();
+            return Err(Trouble::Exists);
+        }
+        Ok(Made {
+            target: target.clone(),
+            id: facts.id,
+            created: true,
+        })
+    }
+
+    /// Returns what the original was like when it was copied. The caller holds both folders.
+    fn copy_file(&self, file: &File, crew: &Crew, board: &Board) -> Result<Facts, Trouble> {
+        let folder = &self.folders[file.folder];
+        let (from, to) = (
+            folder.source.join(&file.name),
+            folder.target.join(file.target_name()),
+        );
+        // Taken before the copy: whatever is written to the file from now on makes it another one.
+        let before = held::facts(&from, false)?;
+        if file.is_link {
+            self.copy_link(file, &from, &to)?;
+            return Ok(before);
+        }
+        let shown = file.shown.as_ref().filter(|_| file.fate == Fate::Replace);
+        if let Some(shown) = shown {
+            held::may_replace(&from, &to, shown)?;
+        }
+        if shown.is_none() && (file.size < LARGE || !board.allows_temporary(file.folder)) {
+            self.copy_data(file, &from, &to, crew)?;
+            if self.moving {
+                disk::flush(&to).inspect_err(|_| {
+                    // Created by us just now, and not worth anything if it may be incomplete.
+                    if let Ok(facts) = held::facts(&to, false) {
+                        let _ = held::delete(&to, &facts.id);
+                    }
+                    crew.take_back(file.size);
+                })?;
+            }
+            return Ok(before);
+        }
+        if !board.allows_temporary(file.folder) {
+            return Err(Trouble::Denied);
+        }
+        // Next to its place first; what is there stays intact until the new file is complete.
+        let temporary = folder.target.join(held::temporary_name());
+        self.copy_data(file, &from, &temporary, crew)
+            .inspect_err(|_| {
+                // Normally the system has done this already.
+                let _ = std::fs::remove_file(&temporary);
+            })?;
+        let place = || {
+            let temporary = Temporary::adopt(temporary.clone())?;
+            if self.moving {
+                disk::flush(temporary.path())?;
+            }
+            match shown {
+                None => temporary.place_new(&to),
+                Some(shown) => {
+                    // The same folder under two names, which even its identity may not reveal: then the new file has
+                    // appeared next to the original as well, and the original is what would be replaced.
+                    let own = temporary.path().file_name().unwrap_or_default();
+                    if std::fs::symlink_metadata(folder.source.join(own)).is_ok() {
+                        return Err(held::same_file());
+                    }
+                    temporary.place_over(&to, shown, !self.moving)
+                }
+            }
+        };
+        place().inspect_err(|_| crew.take_back(file.size))?;
+        Ok(before)
+    }
+
+    /// Moves of links to another volume.
+    fn copy_link(&self, file: &File, from: &Path, to: &Path) -> Result<(), Trouble> {
+        let Some(shown) = file.shown.as_ref().filter(|_| file.fate == Fate::Replace) else {
+            return disk::clone_link(from, to, false);
+        };
+        held::may_replace(from, to, shown)?;
+        let temporary = self.folders[file.folder]
+            .target
+            .join(held::temporary_name());
+        disk::clone_link(from, &temporary, false)?;
+        Temporary::adopt(temporary)?.place_over(to, shown, false)
+    }
+
+    fn copy_data(&self, file: &File, from: &Path, to: &Path, crew: &Crew) -> Result<(), Trouble> {
+        let mut current = Current { crew, counted: 0 };
+        let result = disk::copy_new(
+            from,
+            to,
+            &crew.stop,
+            Some(progress),
+            (&raw mut current).cast(),
+        );
+        match &result {
+            Ok(()) => current.count(file.size),
+            Err(_) => crew.take_back(current.counted),
+        }
+        result
+    }
+
+    // --- Afterwards ---
+
+    /// Deletes what has arrived safely at the other volume; returns which roots are gone completely.
+    fn delete_sources(&self) -> Vec<bool> {
+        let shared = self.shared;
+        let crew = Crew::new(shared, 0, false);
+        let copied: Vec<usize> = (0..self.files.len())
+            .filter(|&i| self.files[i].done.get().is_some())
+            .collect();
+        let board = Board::new(self, copied.iter().copied());
+        crew.each(self.threads, copied.len(), |n| {
+            let file = &self.files[copied[n]];
+            let Some(before) = file.done.get() else {
+                return;
+            };
+            let folder = &self.folders[file.folder];
+            let source = folder.source.join(&file.name);
+            let target = folder.target.join(file.target_name());
+            let kept = |e: Trouble| {
+                format!(
+                    "The item was copied, but the original could not be deleted: {}",
+                    e.text()
+                )
+            };
+            let problem = match board.hold(file.folder) {
+                Ok(()) => match self.arrived(file, before, &source, &target) {
+                    Ok(()) => held::delete_unchanged(&source, before)
+                        .inspect(|()| self.roots[file.root].shrunk.store(true, Ordering::Relaxed))
+                        .err()
+                        .map(kept),
+                    Err(problem) => Some(problem.to_owned()),
+                },
+                Err(Trouble::Reported) => None,
+                Err(e) => Some(kept(e)),
+            };
+            if let Some(problem) = problem {
+                shared.error(&self.shown_file(file), &problem);
+            }
+            board.release(file.folder);
+        });
+        // Those not reached because of cancelling are still held.
+        drop(board);
+        // Innermost first. Folders that still contain something refuse to go, which is what we want.
+        for (i, folder) in self
+            .folders
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, f)| f.parent.is_some() && f.ready())
+        {
+            if !crew.go_on() {
+                break;
+            }
+            // Copies leave data attached to the folder itself behind, like Explorer. A move must not lose it.
+            if !folder.is_link
+                && let Err(e) = self.carry_streams(folder)
+            {
+                let text = format!(
+                    "The folder's additional data could not be moved, so the folder was kept: {}",
+                    e.text()
+                );
+                shared.error(&self.shown_source(i), &text);
+                continue;
+            }
+            // If both were the same folder without our knowing, this would be the only copy of it.
+            if !folder.created && held::is_alias(&folder.target, &folder.source) {
+                continue;
+            }
+            if held::delete(&folder.source, &folder.source_id).is_ok() {
+                self.roots[folder.root]
+                    .shrunk
+                    .store(true, Ordering::Relaxed);
+            }
+        }
+        if shared.control().is_cancelled() {
+            shared.set_cancelled();
+        }
+        self.roots
+            .iter()
+            .map(|r| literal(&r.source).is_some_and(|p| held::is_gone(&p)))
+            .collect()
+    }
+
+    fn carry_streams(&self, folder: &Folder) -> Result<(), Trouble> {
+        let _source = held::pin(&folder.source, Some(&folder.source_id), false)?;
+        if disk::named_streams(&folder.source)?.is_empty() {
+            return Ok(());
+        }
+        if !self.volume.streams {
+            return Err(Trouble::Other("The destination cannot store it.".into()));
+        }
+        let id = folder.target_id.ok_or(Trouble::Exists)?;
+        let _target = held::pin_target(&folder.target, &id)?;
+        disk::carry_streams(&folder.source, &folder.target)
+    }
+
+    fn arrived(
+        &self,
+        file: &File,
+        before: &Facts,
+        source: &Path,
+        target: &Path,
+    ) -> Result<(), &'static str> {
+        let copy = held::facts(target, false)
+            .map_err(|_| "The copy has disappeared. The original was kept.")?;
+        if held::is_same_item(source, before, target, &copy) {
+            return Err("The source and the destination are the same file. It was kept.");
+        }
+        if file.is_link {
+            return if copy.is_link {
+                Ok(())
+            } else {
+                Err("The copy is not complete. The original was kept.")
+            };
+        }
+        if copy.size != before.size {
+            return Err("The copy is not complete. The original was kept.");
+        }
+        if !self.volume.streams && disk::named_streams(source).map_or(true, |s| !s.is_empty()) {
+            return Err(
+                "The destination cannot store the file's additional data. The original was kept.",
+            );
+        }
+        Ok(())
+    }
+
+    /// One record for each selected item for which something has happened. `gone`: for moves, whose original is gone.
+    fn record(&self, gone: &[bool]) {
+        for (i, root) in self.roots.iter().enumerate() {
+            // An empty folder merged into another has nothing to copy, but after a move it is gone all the same.
+            let shrunk = root.shrunk.load(Ordering::Relaxed);
+            if !root.touched.load(Ordering::Relaxed) && !shrunk {
+                continue;
+            }
+            let (name, exists, replaced) = match root.node {
+                Node::Folder(f) => (
+                    &*self.folders[f].name,
+                    self.folders[f].ready(),
+                    !self.folders[f].created,
+                ),
+                Node::File(f) => {
+                    let file = &self.files[f];
+                    (
+                        file.target_name(),
+                        file.done.get().is_some(),
+                        file.fate == Fate::Replace,
+                    )
+                }
+            };
+            if !exists {
+                self.shared.unrecorded();
+                continue;
+            }
+            let (from, to) = (root.source.clone(), self.dest_dir.join(name));
+            let whole = gone.get(i) == Some(&true);
+            let partly = shrunk && !whole;
+            let record = if whole || partly {
+                // Partly moved cannot be moved back in one piece, so undo must leave it alone.
+                OpRecord::Moved {
+                    from,
+                    to,
+                    replaced: replaced || partly,
+                }
+            } else {
+                OpRecord::Copied { from, to, replaced }
+            };
+            self.shared.record(record);
+        }
+    }
+
+    fn leftovers(&self, denied: &[usize]) -> Vec<Leftover> {
+        let selected = |parent: usize| self.folders[parent].parent.is_none();
+        let mut left = Vec::new();
+        for (i, folder) in self
+            .folders
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.denied && !f.skip)
+        {
+            let Some(parent) = folder.parent.filter(|p| self.folders[*p].ready()) else {
+                continue;
+            };
+            left.push(Leftover {
+                source: self.shown_source(i),
+                folder: self.folders[parent].target.clone(),
+                name: folder.name.clone(),
+                selected: selected(parent),
+            });
+        }
+        for &i in denied {
+            let file = &self.files[i];
+            left.push(Leftover {
+                source: self.shown_file(file),
+                folder: self.folders[file.folder].target.clone(),
+                name: file.target_name().to_owned(),
+                selected: selected(file.folder),
+            });
+        }
+        left
+    }
+}
+
+struct Made {
+    target: PathBuf,
+    id: Id,
+    created: bool,
+}
+
+/// The folders that are being worked in, each held from its first file to its last.
+struct Board<'a> {
+    folders: &'a [Folder],
+    /// Source and target.
+    holds: Holds<(Pinned, Pinned)>,
+    temporary: Vec<OnceLock<bool>>,
+}
+
+impl<'a> Board<'a> {
+    fn new(copying: &'a Copying, files: impl Iterator<Item = usize>) -> Self {
+        let folders = &copying.folders;
+        let holds = Holds::new(folders.len(), files.map(|i| copying.files[i].folder));
+        Self {
+            folders,
+            holds,
+            temporary: folders.iter().map(|_| OnceLock::new()).collect(),
+        }
+    }
+
+    fn hold(&self, folder: usize) -> Result<(), Trouble> {
+        self.holds.hold(folder, || {
+            let place = &self.folders[folder];
+            let id = place.target_id.ok_or(Trouble::Exists)?;
+            Ok((
+                held::pin_target(&place.source, &place.source_id)?,
+                held::pin_target(&place.target, &id)?,
+            ))
+        })
+    }
+
+    fn release(&self, folder: usize) {
+        self.holds.release(folder);
+    }
+
+    /// Whether we could remove a temporary file from the target folder again. Asked once, when unfinished files of a
+    /// process of ours that no longer exists are removed as well.
+    fn allows_temporary(&self, folder: usize) -> bool {
+        *self.temporary[folder].get_or_init(|| {
+            let target = &self.folders[folder].target;
+            held::clean_up(target);
+            held::can_undo_creation(target)
+        })
+    }
+}
+
+impl File {
+    fn target_name(&self) -> &OsStr {
+        self.new_name.as_ref().unwrap_or(&self.name)
+    }
+}
+
+/// Files still to be copied, next one last.
+struct Queue {
+    small: Vec<usize>,
+    big: Vec<usize>,
+    big_active: usize,
+}
+
+impl Queue {
+    fn new(files: &[File], waiting: &[usize]) -> Self {
+        let (big, small) = waiting.iter().rev().partition(|&&i| files[i].size >= BIG);
+        Self {
+            small,
+            big,
+            big_active: 0,
+        }
+    }
+    /// One big file runs beside the small ones from the start, so that it does not hold everybody up at the end.
+    fn next(&mut self) -> Option<usize> {
+        let limit = if self.small.is_empty() { 2 } else { 1 };
+        if self.big_active < limit
+            && let Some(i) = self.big.pop()
+        {
+            self.big_active += 1;
+            return Some(i);
+        }
+        self.small.pop()
+    }
+}
+
+/// Context of one file for the progress callback.
+struct Current<'a> {
+    crew: &'a Crew<'a>,
+    /// Bytes already reported.
+    counted: u64,
+}
+
+impl Current<'_> {
+    fn count(&mut self, transferred: u64) {
+        self.crew.add(transferred.saturating_sub(self.counted));
+        self.counted = self.counted.max(transferred);
+    }
+}
+
+unsafe extern "system" fn progress(
+    message: *const COPYFILE2_MESSAGE,
+    context: *const c_void,
+) -> COPYFILE2_MESSAGE_ACTION {
+    // SAFETY: the system passes a valid message and the context given to it, which `copy_data` keeps alive and does not
+    // touch meanwhile. The union member read is the one that belongs to the message type.
+    unsafe {
+        let Some(current) = context.cast_mut().cast::<Current>().as_mut() else {
+            return COPYFILE2_PROGRESS_CONTINUE;
+        };
+        match (*message).Type {
+            COPYFILE2_CALLBACK_CHUNK_FINISHED => {
+                current.count((*message).Info.ChunkFinished.uliTotalBytesTransferred)
+            }
+            COPYFILE2_CALLBACK_STREAM_FINISHED => {
+                current.count((*message).Info.StreamFinished.uliTotalBytesTransferred)
+            }
+            _ => {}
+        }
+        if current.crew.go_on() {
+            COPYFILE2_PROGRESS_CONTINUE
+        } else {
+            COPYFILE2_PROGRESS_CANCEL
+        }
+    }
+}

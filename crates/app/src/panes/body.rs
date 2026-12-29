@@ -5,16 +5,16 @@ use super::rows::Source;
 use super::util::pos_of;
 use super::{View, details, dnd, grid, input, rename, sync};
 use crate::Action;
-use crate::chrome::Theme;
+use crate::chrome::{self, Icon, Theme};
 use crate::state::LoadState;
 use eframe::egui::{
     self, Align, Color32, FontId, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, TextStyle, Ui,
     pos2, vec2,
 };
+use fx_core::Location;
 use fx_core::query::{Matcher, Query};
 use fx_core::text::{find_folded, search_key};
 use fx_core::view::{Column, ViewMode};
-use fx_core::{Entry, Location};
 use std::time::{Duration, Instant};
 
 /// Geometry and constants of the list in this frame.
@@ -29,6 +29,8 @@ pub struct Frame<'a> {
     pub columns: &'a [(Column, f32)],
     pub checks: bool,
     pub font: FontId,
+    /// Edge of the icons.
+    pub icon: f32,
     pub text_height: f32,
     /// Case-folded texts to emphasise in names.
     pub marks: &'a [String],
@@ -40,7 +42,7 @@ impl Frame<'_> {
     }
     /// Left edge (relative to the row) and width of the Name column.
     pub fn name_column(&self) -> (f32, f32) {
-        let mut x = if self.checks { grid::CHECK } else { 0.0 };
+        let mut x = details::INSET + if self.checks { grid::CHECK } else { 0.0 };
         for (col, w) in self.columns {
             if *col == Column::Name {
                 return (x, *w);
@@ -51,12 +53,22 @@ impl Frame<'_> {
     }
     pub fn mark(&self, name: &str, theme: &Theme) -> Option<(std::ops::Range<usize>, Color32)> {
         let range = self.marks.iter().find_map(|m| find_folded(name, m))?;
-        Some((range, theme.accent.gamma_multiply(0.35)))
+        Some((range, theme.accent_text.gamma_multiply(0.35)))
+    }
+    pub fn name_font(&self, strong: bool) -> FontId {
+        if strong {
+            chrome::medium(self.font.size)
+        } else {
+            self.font.clone()
+        }
     }
 }
 
 pub struct ItemState {
     pub selected: bool,
+    /// 0..=1 while the background fades in or out.
+    pub select_fade: f32,
+    pub hover_fade: f32,
     pub focused: bool,
     pub hovered: bool,
     /// Hidden or cut.
@@ -70,40 +82,78 @@ impl ItemState {
     pub fn opacity(&self) -> f32 {
         if self.dim { 0.5 } else { 1.0 }
     }
-    pub fn text_color(&self, t: &Theme) -> Color32 {
-        t.text.gamma_multiply(self.opacity())
+    /// Painted on the strong selection colour.
+    pub fn strong(&self) -> bool {
+        self.selected && self.active
     }
-    pub fn background(&self, p: &Painter, rect: Rect, t: &Theme) {
-        if self.selected {
-            let base = if self.active {
+    /// Colour of a text that would be `normal` on the plain background.
+    pub fn ink(&self, t: &Theme, normal: Color32) -> Color32 {
+        let color = match (self.selected, self.active) {
+            (true, true) => t.on_accent,
+            (true, false) => t.text,
+            _ => normal,
+        };
+        color.gamma_multiply(self.opacity())
+    }
+    pub fn background(&self, p: &Painter, rect: Rect, radius: u8, t: &Theme) {
+        if self.hover_fade > 0.0 {
+            p.rect_filled(rect, radius, t.hover.gamma_multiply(self.hover_fade));
+        }
+        if self.select_fade > 0.0 {
+            let fill = if self.active {
                 t.selected
             } else {
                 t.selected_inactive
             };
-            p.rect_filled(rect, t.rounding, base);
-            if self.hovered {
-                p.rect_filled(rect, t.rounding, t.hover.gamma_multiply(0.4));
-            }
-        } else if self.hovered {
-            p.rect_filled(rect, t.rounding, t.hover);
+            p.rect_filled(rect, radius, fill.gamma_multiply(self.select_fade));
         }
         if self.focused && self.active {
-            p.rect_stroke(
-                rect,
-                t.rounding,
-                Stroke::new(1.0, t.text_dim),
-                StrokeKind::Inside,
-            );
+            // On the selection a ring in its own colour would be invisible.
+            let color = if self.selected {
+                t.on_accent.gamma_multiply(0.45)
+            } else {
+                t.accent_text
+            };
+            p.rect_stroke(rect, radius, Stroke::new(1.0, color), StrokeKind::Inside);
         }
     }
 }
 
-pub fn overlays(p: &Painter, icon: Rect, e: &Entry) {
-    if e.is_link() {
-        paint::link_overlay(p, icon);
+/// Fades the hover and the selection of single items; everything else changes at once.
+#[derive(Clone, Copy, Default)]
+struct Fade {
+    now: Option<u32>,
+    before: Option<u32>,
+    since: f64,
+}
+
+impl Fade {
+    /// `on`: the item to be shown fully. Returns how far the change is, 0..=1.
+    fn turn(&mut self, ui: &Ui, on: Option<u32>) -> f32 {
+        let time = f64::from(ui.style().animation_time);
+        let now = ui.input(|i| i.time);
+        if self.now != on {
+            *self = Self {
+                now: on,
+                before: self.now,
+                since: now,
+            };
+        }
+        if time <= 0.0 || now - self.since >= time {
+            self.before = None;
+            return 1.0;
+        }
+        ui.ctx().request_repaint();
+        let left = 1.0 - ((now - self.since) / time) as f32;
+        1.0 - left * left
     }
-    if e.is_cloud_only() {
-        paint::cloud_overlay(p, icon);
+    fn of(&self, item: u32, on: bool, done: f32) -> f32 {
+        match item {
+            _ if on && self.now == Some(item) => done,
+            _ if on => 1.0,
+            _ if self.before == Some(item) => 1.0 - done,
+            _ => 0.0,
+        }
     }
 }
 
@@ -181,10 +231,12 @@ fn marks(v: &mut View) -> Vec<String> {
 
 fn list(v: &mut View, ui: &mut Ui, rect: Rect) {
     let mode = v.pane.folder_view.mode;
-    let columns = details::columns(v);
+    let columns = details::columns(v, rect.width());
     let mut view = rect;
     if mode == ViewMode::Details {
         view.min.y += details::HEADER;
+    } else {
+        view.min.y += 6.0;
     }
     if !view.is_positive() {
         return;
@@ -201,7 +253,7 @@ fn list(v: &mut View, ui: &mut Ui, rect: Rect) {
         list_width: list_width(v, ui, checks),
         details_width: columns.iter().map(|(_, w)| w).sum::<f32>()
             + if checks { grid::CHECK } else { 0.0 }
-            + 8.0,
+            + 2.0 * details::INSET,
     };
     let collapsed = &v.pane.inner.collapsed;
     let layout = Layout::new(
@@ -221,6 +273,7 @@ fn list(v: &mut View, ui: &mut Ui, rect: Rect) {
         columns: &columns,
         checks,
         font: TextStyle::Body.resolve(ui.style()),
+        icon: layout::icon_size(mode, v.theme.row_height),
         text_height,
         marks: &marks,
     };
@@ -234,7 +287,8 @@ fn list(v: &mut View, ui: &mut Ui, rect: Rect) {
     .id_salt("list")
     .auto_shrink(false)
     .content_margin(egui::Margin::ZERO);
-    if let Some((x, y)) = scroll_target(v, &f) {
+    let target = scroll_target(v, &f);
+    if let Some((x, y)) = target {
         area = area.scroll_offset(vec2(x as f32, y as f32));
     }
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(view));
@@ -258,7 +312,20 @@ fn list(v: &mut View, ui: &mut Ui, rect: Rect) {
     });
     let offset = out.state.clamped_offset();
     if v.live {
-        v.pane.inner.offset = (f64::from(offset.x), f64::from(offset.y));
+        let (x, y) = (f64::from(offset.x), f64::from(offset.y));
+        let before = v.pane.inner.offset;
+        let main = |(x, y): (f64, f64)| if layout.horizontal { x } else { y };
+        let page = if layout.horizontal {
+            view.width()
+        } else {
+            view.height()
+        };
+        // Otherwise the list has become shorter, which is not the user's doing.
+        let still_possible = main(before) <= (layout.total - f64::from(page)).max(0.0) + 1.0;
+        if target.is_none() && still_possible && (main((x, y)) - main(before)).abs() > 0.5 {
+            v.pane.inner.user_moved();
+        }
+        v.pane.inner.offset = (x, y);
         v.pane.inner.body = Some(view);
     }
     if mode == ViewMode::Details {
@@ -289,8 +356,8 @@ fn list_width(v: &mut View, ui: &Ui, checks: bool) -> f32 {
         .list_chars
         .get_or_insert_with(|| longest(&v.pane.view.order));
     let em = ui.fonts_mut(|f| f.glyph_width(&TextStyle::Body.resolve(ui.style()), 'n'));
-    let extra = if checks { 62.0 } else { 44.0 };
-    (chars as f32 * em + extra).clamp(130.0, 380.0)
+    let extra = if checks { 84.0 } else { 64.0 };
+    (chars as f32 * em + extra).clamp(150.0, 400.0)
 }
 
 /// Where to scroll before drawing: requested position, stable view after a refresh, item to reveal.
@@ -381,20 +448,30 @@ fn items(v: &mut View, ui: &mut Ui, f: &Frame) {
         }
     }
     let dir = v.dir.clone();
+    let specials = v.images.specials.clone();
     let src = Source {
         dir: dir.as_deref(),
         archive: v.archive,
         show_ext: v.settings.show_extensions,
-        px: (layout::icon_size(f.mode) * ui.pixels_per_point())
-            .round()
-            .max(1.0) as u32,
-        thumbs: layout::icon_size(f.mode) >= 32.0,
+        px: (f.icon * ui.pixels_per_point()).round().max(1.0) as u32,
+        thumbs: f.icon >= 32.0,
+        specials: &specials,
     };
     let window_active = ui.input(|i| i.focused);
     let entries = v.pane.entries.clone();
     let wanted_click = accessible_click(ui);
     let count = visible.iter().map(|r| r.len()).sum();
     v.pane.inner.rows.begin_frame(&p, count, src);
+    let hovered = hover.and_then(|pos| v.pane.view.order.get(pos as usize).copied());
+    let single = v.pane.selection.focus;
+    let single = single.filter(|_| v.live && v.pane.selection.len() == 1);
+    let count_selected = v.pane.selection.len();
+    let fades = id.with("fades");
+    let (mut hovering, mut selecting): (Fade, Fade) =
+        ui.data(|d| d.get_temp(fades)).unwrap_or_default();
+    let hover_done = hovering.turn(ui, hovered);
+    let select_done = selecting.turn(ui, single);
+    ui.data_mut(|d| d.insert_temp(fades, (hovering, selecting)));
     for pos in visible.into_iter().flatten() {
         let Some(&idx) = v.pane.view.order.get(pos as usize) else {
             break;
@@ -410,7 +487,12 @@ fn items(v: &mut View, ui: &mut Ui, f: &Frame) {
                 .is_some_and(|c| !v.archive && c.contains(&e.path(src.dir.unwrap_or("".as_ref()))));
         let st = ItemState {
             selected,
-            focused: v.live && v.pane.selection.focus == Some(idx) && !v.pane.selection.is_empty(),
+            select_fade: selecting.of(idx, selected, select_done),
+            hover_fade: hovering.of(idx, hovered == Some(idx), hover_done),
+            // A single selected item needs no ring to be found.
+            focused: v.live
+                && v.pane.selection.focus == Some(idx)
+                && (count_selected > 1 || !selected && count_selected > 0),
             hovered: hover == Some(pos),
             dim: cut || e.is_hidden(),
             renaming: v.pane.inner.rename.as_ref().is_some_and(|r| r.idx == idx),
@@ -434,6 +516,7 @@ fn items(v: &mut View, ui: &mut Ui, f: &Frame) {
             egui::WidgetInfo::selected(egui::accesskit::Role::ListItem, true, selected, &*e.name)
         });
         if v.live && wanted_click.is_some_and(|w| w == item.id.accesskit_id()) {
+            v.pane.inner.new_selection();
             v.pane.selection.select_only(idx);
             super::util::recount(v.pane);
         }
@@ -445,11 +528,11 @@ fn items(v: &mut View, ui: &mut Ui, f: &Frame) {
         dnd::pane_zones(v, ui, f);
         rename::show(v, ui, f);
         if let Some(r) = input::marquee_rect(v.pane, ui, f) {
-            let stroke = Stroke::new(1.0, v.theme.accent);
+            let stroke = Stroke::new(1.0, v.theme.accent_text);
             p.rect(
                 r,
-                0,
-                v.theme.accent.gamma_multiply(0.18),
+                4,
+                v.theme.accent_text.gamma_multiply(0.18),
                 stroke,
                 StrokeKind::Inside,
             );
@@ -483,11 +566,12 @@ fn group_header(v: &View, ui: &Ui, f: &Frame, block: usize) {
     let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     let open = !v.pane.inner.collapsed.contains(&group.label);
     if ui.rect_contains_pointer(rect) {
-        p.rect_filled(rect.shrink(2.0), v.theme.rounding, v.theme.hover);
+        let area = rect.shrink2(vec2(details::INSET, 2.0));
+        p.rect_filled(area, v.theme.rounding, v.theme.hover);
     }
     paint::chevron(
         &p,
-        pos2(left + 14.0, rect.center().y),
+        pos2(left + details::INSET + 12.0, rect.center().y),
         open,
         v.theme.text_dim,
     );
@@ -496,13 +580,13 @@ fn group_header(v: &View, ui: &Ui, f: &Frame, block: usize) {
         group.label,
         fx_core::format::count(u64::from(group.len))
     );
-    let width = (rect.right() - left - 40.0).max(20.0);
+    let width = (rect.right() - left - 60.0).max(20.0);
     let g = galley(
         &p,
         Text {
             text: &text,
-            font: f.font.clone(),
-            color: v.theme.accent,
+            font: f.name_font(true),
+            color: v.theme.text,
             width,
             rows: 1,
             align: Align::Min,
@@ -511,13 +595,13 @@ fn group_header(v: &View, ui: &Ui, f: &Frame, block: usize) {
     );
     let area = paint::text_in(
         &p,
-        Rect::from_min_max(pos2(left + 26.0, rect.top()), rect.max),
+        Rect::from_min_max(pos2(left + details::INSET + 26.0, rect.top()), rect.max),
         g,
-        v.theme.accent,
+        v.theme.text,
     );
-    let line = Stroke::new(1.0, v.theme.border);
+    let line = Stroke::new(1.0, v.theme.line);
     p.hline(
-        area.right() + 10.0..=rect.right() - 10.0,
+        area.right() + 10.0..=rect.right() - details::INSET - 10.0,
         rect.center().y,
         line,
     );
@@ -529,18 +613,18 @@ fn group_header(v: &View, ui: &Ui, f: &Frame, block: usize) {
     r.widget_info(|| egui::WidgetInfo::selected(egui::accesskit::Role::Heading, true, open, &text));
 }
 
-/// Hint in an empty list.
-fn message(v: &View, ui: &Ui, view: Rect) {
+/// Hint in an empty list, with the next useful step.
+fn message(v: &mut View, ui: &mut Ui, view: Rect) {
     if !v.pane.view.order.is_empty() {
         return;
     }
     let age = v.pane.inner.load.as_ref().map(|l| l.started.elapsed());
-    let text = match (v.pane.location(), age) {
+    let folder = matches!(v.pane.location(), Location::Folder(_));
+    let (icon, text, button) = match (v.pane.location(), age) {
         (Location::Search { .. }, Some(_)) => {
-            format!(
-                "Searching… {} items checked",
-                fx_core::format::count(v.pane.scanned)
-            )
+            let checked = fx_core::format::count(v.pane.scanned);
+            let text = format!("Searching… {checked} items checked");
+            (Icon::Search, text, None)
         }
         // Don't flash a message for folders that load at once.
         (_, Some(age)) => {
@@ -549,63 +633,91 @@ fn message(v: &View, ui: &Ui, view: Rect) {
                 ui.ctx().request_repaint_after(PATIENCE - age);
                 return;
             }
-            "Loading…".to_owned()
+            (Icon::Clock, "Loading…".to_owned(), None)
         }
         _ if v.pane.inner.job.is_some() => return,
-        _ if !v.pane.filter.is_empty() => format!("No items match “{}”.", v.pane.filter),
-        (Location::Search { .. }, _) => "No items match your search.".to_owned(),
-        (Location::RecycleBin, _) => "The Recycle Bin is empty.".to_owned(),
-        _ if !v.pane.entries.is_empty() => "All items in this folder are hidden.".to_owned(),
-        _ => "This folder is empty.".to_owned(),
+        _ if !v.pane.filter.is_empty() => (
+            Icon::Search,
+            format!("No items match “{}”.", v.pane.filter),
+            Some(("Show all items", Action::SetFilter(String::new()))),
+        ),
+        (Location::Search { .. }, _) => (
+            Icon::Search,
+            "No items match your search.".to_owned(),
+            Some(("Change the search", Action::FocusSearch)),
+        ),
+        (Location::RecycleBin, _) => (
+            Icon::Delete,
+            "The Recycle Bin is empty.".to_owned(),
+            Some(("Go to Home", Action::Navigate(Location::Home))),
+        ),
+        _ if !v.pane.entries.is_empty() => (
+            Icon::Hidden,
+            "All items in this folder are hidden.".to_owned(),
+            Some(("Show hidden items", Action::ToggleShowHidden)),
+        ),
+        _ => (
+            Icon::Folder,
+            "This folder is empty.".to_owned(),
+            folder.then_some(("New folder", Action::NewFolder)),
+        ),
     };
-    let color = v.theme.text_dim;
-    let text = Text {
-        text: &text,
-        font: TextStyle::Body.resolve(ui.style()),
-        color,
-        width: view.width() - 24.0,
-        rows: 2,
-        align: Align::Center,
-        mark: None,
-    };
-    let p = ui.painter();
-    paint::text_in(
-        p,
-        Rect::from_min_size(view.min + vec2(12.0, 24.0), vec2(view.width() - 24.0, 40.0)),
-        galley(p, text),
-        color,
-    );
+    ui.scope_builder(notice_area(view, "message"), |ui| {
+        ui.vertical_centered(|ui| {
+            notice(v, ui, icon, None, &text);
+            if let Some((label, action)) = button.filter(|_| v.live)
+                && chrome::plain_button(ui, label)
+            {
+                v.actions.push(action);
+            }
+        });
+    });
+}
+
+fn notice_area(view: Rect, salt: &str) -> egui::UiBuilder {
+    let width = (view.width() - 24.0).clamp(10.0, 460.0);
+    let height = 240.0_f32.min(view.height());
+    let top = view.top() + ((view.height() - height) * 0.38).max(8.0);
+    let min = pos2(view.center().x - width / 2.0, top);
+    let area = Rect::from_min_size(min, vec2(width, height));
+    egui::UiBuilder::new().id_salt(salt).max_rect(area)
+}
+
+/// Large faint icon and one sentence.
+fn notice(v: &View, ui: &mut Ui, icon: Icon, title: Option<&str>, text: &str) {
+    let (rect, _) = ui.allocate_exact_size(vec2(64.0, 64.0), Sense::hover());
+    let faint = v.theme.text_faint.gamma_multiply(0.7);
+    chrome::paint_glyph(ui.painter(), rect.center(), icon, 48.0, faint);
+    ui.add_space(4.0);
+    if let Some(title) = title {
+        ui.label(egui::RichText::new(title).heading().color(v.theme.text));
+    }
+    ui.label(egui::RichText::new(text).color(v.theme.text_dim));
+    ui.add_space(8.0);
 }
 
 fn failure(v: &mut View, ui: &mut Ui, rect: Rect, text: &str) {
     use super::loader::FailKind;
     let kind = v.pane.inner.fail.as_ref().map(|f| f.kind);
-    let title = match kind {
-        Some(FailKind::NotFound) => "Folder not found",
-        Some(FailKind::Denied) => "Access denied",
-        Some(FailKind::Disconnected) => "Location not available",
-        _ => "Can't show this location",
+    let (icon, title) = match kind {
+        Some(FailKind::NotFound) => (Icon::Folder, "Folder not found"),
+        Some(FailKind::Denied) => (Icon::Shield, "Access denied"),
+        Some(FailKind::Disconnected) => (Icon::Network, "Location not available"),
+        _ => (Icon::Warning, "Can't show this location"),
     };
-    let area = Rect::from_center_size(
-        pos2(rect.center().x, rect.top() + rect.height() * 0.35),
-        vec2(rect.width().min(460.0), 160.0),
-    );
-    ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+    ui.scope_builder(notice_area(rect, "failure"), |ui| {
         ui.vertical_centered(|ui| {
-            ui.label(egui::RichText::new(title).size(20.0).color(v.theme.text));
-            ui.add_space(6.0);
-            ui.label(egui::RichText::new(text).color(v.theme.text_dim));
-            ui.add_space(12.0);
-            if ui.button("Try again").clicked() {
+            notice(v, ui, icon, Some(title), text);
+            if chrome::plain_button(ui, "Try again") {
                 sync::start_load(ui.ctx(), v.settings, v.pane);
             }
             if kind != Some(FailKind::Denied)
                 && v.pane.location().parent().is_some()
-                && ui.button("Go to the nearest folder").clicked()
+                && chrome::plain_button(ui, "Go to the nearest folder")
             {
                 v.st.go_to_nearest(ui.ctx(), v.pane);
             }
-            if v.pane.history.can_back() && ui.button("Back").clicked() {
+            if v.pane.history.can_back() && chrome::plain_button(ui, "Back") {
                 v.actions.push(Action::Back);
             }
         });

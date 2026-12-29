@@ -9,6 +9,8 @@
 <meta property="og:title" content="Faster File Explorer">
 <meta property="og:description" content="Your files, without the wait. Free and open source, written in Rust.">
 <meta property="og:type" content="website">
+<meta property="og:image" content="https://velinpoznakov.github.io/FasterFileExplorer/social.png">
+<meta name="twitter:card" content="summary_large_image">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src https://api.github.com; base-uri 'none'; form-action 'none'">
 <link rel="icon" href="icon.svg">
 <link rel="stylesheet" href="style.css">
@@ -54,7 +56,7 @@
   <h2>One window for everything on your disk</h2>
   <p class="lead">Open a folder and the first files are there right away, even with 100,000 of them. Reading, searching and copying happen in the background, so the window is built to stay responsive while the disk is busy.</p>
   <p class="note" data-status><strong>Still being tested.</strong> The app is not ready to download yet. As soon as the first version has passed its tests, you can get it here: one <code>.exe</code>, no installer.</p>
-  <img class="shot" src="app.png" width="1180" height="740" alt="Faster File Explorer showing a project folder in dark mode, with folders, documents, tabs and the sidebar">
+  <img class="show" src="showcase.webp" width="1600" height="1060" alt="Two windows of Faster File Explorer: a file list in dark mode in front of large icons in light mode">
 </section>
 
 <section id="try">
@@ -91,7 +93,7 @@
     <div><h3>Rename hundreds at once</h3><p>Number, replace, use patterns or change case, with a preview before anything happens.</p></div>
     <div><h3>Preview beside the list</h3><p>See pictures, text and code without opening another program.</p></div>
     <div><h3>Folders that stay current</h3><p>Changes made by other programs appear by themselves, and your selection stays put.</p></div>
-    <div><h3>Eight ways to look</h3><p>Details, list, tiles, content and four icon sizes, in light or dark.</p></div>
+    <div><h3>Eight ways to look</h3><p>Details, list, tiles, content and four icon sizes, in light or dark, with an icon set of its own.</p></div>
   </div>
 </section>
 
@@ -124,8 +126,10 @@
   <ol>
     <li><strong>Download the .exe</strong> from this page or from the project's GitHub releases, and nowhere else.</li>
     <li><strong>Run it.</strong> There is nothing to install and no administrator rights are needed. It isn't code-signed, so Windows may show a warning first.</li>
-    <li><strong>To remove it,</strong> delete the .exe and the folder <code>%APPDATA%\NewFileExplorer</code>.</li>
+    <li><strong>To remove it,</strong> delete the .exe and the folder <code>%APPDATA%\FasterFileExplorer</code>.</li>
   </ol>
+  <h3>This is a beta</h3>
+  <p>Keep backups of important files. Copying, moving and deleting are tested thousands of times over, but not yet on USB sticks, network drives and a second disk. Please <a href="https://github.com/VelinPoznakov/FasterFileExplorer/issues">report anything odd</a>.</p>
   <h3>Prefer to build it yourself?</h3>
   <p>You need stable Rust, the Visual Studio C++ build tools and the Windows SDK.</p>
   <pre><code>git clone -b dev https://github.com/VelinPoznakov/FasterFileExplorer

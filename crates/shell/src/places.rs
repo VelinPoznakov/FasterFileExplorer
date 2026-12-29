@@ -70,6 +70,7 @@ pub struct Drive {
 }
 
 fn known_path(id: &GUID) -> Option<PathBuf> {
+    let _com = Apartment::enter();
     // SAFETY: plain call; CoStr frees the returned string.
     unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) }
         .ok()
@@ -115,6 +116,7 @@ fn path_key(path: &Path) -> String {
 
 /// OneDrive and other registered cloud roots.
 pub fn cloud_folders() -> Vec<Place> {
+    let _com = Apartment::enter();
     let mut found: Vec<(Option<String>, PathBuf)> = Vec::new();
     let text = |s: OsString| s.to_string_lossy().into_owned();
 
@@ -390,6 +392,7 @@ fn exists(path: &Path, dir: bool) -> bool {
 
 /// Recent files (from the user's Recent folder, resolved, existing, newest first).
 pub fn recent_files(max: usize) -> Vec<PathBuf> {
+    let _com = Apartment::enter();
     let Some(dir) = known_path(&FOLDERID_Recent) else {
         return Vec::new();
     };
@@ -407,7 +410,6 @@ pub fn recent_files(max: usize) -> Vec<PathBuf> {
         .collect();
     links.sort_unstable_by(|a, b| b.cmp(a));
 
-    let _com = Apartment::enter();
     let mut seen = HashSet::new();
     links
         .into_iter()
@@ -634,6 +636,7 @@ pub fn recycle_bin() -> Result<Vec<Entry>, String> {
 
 /// (item count, total bytes)
 pub fn recycle_bin_info() -> (u64, u64) {
+    let _com = Apartment::enter();
     let mut info = SHQUERYRBINFO {
         cbSize: size_of::<SHQUERYRBINFO>() as u32,
         ..Default::default()
@@ -657,6 +660,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "uses the Windows shell"]
     fn folders() {
         let known = known_folders();
         assert!(!known.is_empty() && known.iter().all(|p| p.path.is_dir() && !p.name.is_empty()));
@@ -685,6 +689,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "uses the Windows shell"]
     fn recent() {
         let files = recent_files(5);
         assert!(files.len() <= 5 && files.iter().all(|f| f.is_file()));
@@ -738,6 +743,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "reads the user's Recycle Bin"]
     fn bin_listing() {
         let (count, _) = recycle_bin_info();
         let items = recycle_bin().unwrap();

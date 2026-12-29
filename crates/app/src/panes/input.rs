@@ -385,6 +385,7 @@ fn slow_click_rename(v: &mut View, ui: &Ui, time: f64) {
         v.pane.inner.rename_wait = None;
     } else if time >= at {
         v.pane.inner.rename_wait = None;
+        v.pane.inner.user_moved();
         rename::begin(v.pane, idx);
     } else {
         ui.ctx().request_repaint_after_secs((at - time) as f32);

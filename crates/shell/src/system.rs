@@ -217,7 +217,7 @@ pub fn fatal_message(text: &str) {
         MessageBoxW(
             None,
             PCWSTR(text.as_ptr()),
-            w!("New File Explorer"),
+            w!("Faster File Explorer"),
             MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
         );
     }

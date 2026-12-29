@@ -1,24 +1,49 @@
-//! File operations through the shell's copy engine, plus plain Win32 moves where an exact target is required.
+//! File operations. The work is done by our own engine: `copying` (also moves to other volumes), `moving` (within a
+//! volume), `removing` (permanent deletion) and `exact` (rename, restore, undo). Windows' engine (IFileOperation) is only
+//! asked for what belongs to it: the Recycle Bin, registered folders such as Documents, and items that need
+//! administrator rights.
+mod copying;
+mod crew;
+mod disk;
 mod exact;
+#[cfg(test)]
+mod fidelity;
+mod guard;
+mod held;
+#[cfg(test)]
+mod model_tests;
+mod moving;
 mod names;
+mod removing;
+#[cfg(test)]
+mod safety_tests;
 mod sink;
 #[cfg(test)]
+mod speed_tests;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod transfer_tests;
 
 use crate::places::{attributes, info_file, recycle_bin_info};
-use crate::util::{Apartment, Items, Pidl, disk_path, hwnd, message, pump_pending, shell_path};
+use crate::util::{
+    Apartment, Items, Pidl, disk_path, hwnd, literal, message, plain, pump_pending, shell_path,
+};
+use copying::{Copying, Item, Taken};
 use crossbeam_channel::bounded;
 use fx_core::entry::{ATTR_DIRECTORY, ATTR_REPARSE_POINT};
 use fx_core::ops::{
     OpControl, OpError, OpHandle, OpOutcome, OpProgress, OpRecord, OpRequest, Wake,
 };
 use fx_core::rename::validate_name;
-use names::key;
+use guard::Guard;
+use moving::Moving;
+use names::{NameSet, key};
 use parking_lot::Mutex;
 use sink::{Job, Shared, engine_message, is_cancel};
-use std::cell::RefCell;
-use std::collections::HashSet;
-use std::ffi::OsStr;
+use std::cell::{OnceCell, RefCell};
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -30,8 +55,8 @@ use windows::Win32::UI::Shell::{
     FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NO_CONNECTED_ELEMENTS, FOF_NOCONFIRMATION,
     FOF_NOCONFIRMMKDIR, FOF_RENAMEONCOLLISION, FOF_SILENT, FOF_WANTNUKEWARNING,
     FOFX_RECYCLEONDELETE, FOFX_SHOWELEVATIONPROMPT, FileOperation, IFileOperation,
-    IFileOperationProgressSink, IShellItem, IShellLinkW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI,
-    SHEmptyRecycleBinW, ShellLink,
+    IFileOperationProgressSink, IShellItem, IShellLinkW, SHCNE_UPDATEDIR, SHCNF_PATHW,
+    SHChangeNotify, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHEmptyRecycleBinW, ShellLink,
 };
 use windows::core::{HSTRING, Interface, PCWSTR};
 
@@ -39,15 +64,19 @@ const NOT_FOUND: &str = "This item could not be found. It may have been moved, r
 const EXISTS: &str = "There is already an item with this name in this location.";
 const INTO_ITSELF: &str = "The destination folder is inside the folder being copied or moved.";
 
-/// Run a file operation on its own STA thread through IFileOperation, so security, alternate streams, cloud files,
-/// elevation, conflict and error dialogs behave exactly like Explorer. Our UI draws the progress (FOF_SILENT), fed by an
-/// IFileOperationProgressSink, which also implements cancel and pause and collects `OpRecord`s.
-/// `hwnd` centres system dialogs. Supports every request except Compress / Extract (report an error for those).
-/// Batch steps run in order on the same thread and share one handle.
+/// Run a file operation on its own thread. Name collisions are put to the UI through `OpControl::ask`, all at once and
+/// before anything is changed; `hwnd` is only the owner of the few dialogs Windows itself may show (administrator
+/// rights, items that do not fit into the Recycle Bin). Supports every request except Compress / Extract (reports an
+/// error for those). Batch steps run in order on the same thread and share one handle.
 ///
-/// When items with the same name already exist at the destination, the system's own operation window is allowed to
-/// appear as well: only then does Windows offer its current "Replace or Skip Files" dialog.
+/// Links (junctions, symbolic links) are never followed when moving or deleting. When copying they behave as in
+/// Explorer: a file link yields a copy of the file, a folder link an empty folder.
 pub fn start(req: OpRequest, hwnd: isize, wake: Wake) -> OpHandle {
+    start_engine(req, hwnd, wake, false)
+}
+
+/// `other_volume`: treat every move as one to another volume (for tests).
+fn start_engine(req: OpRequest, hwnd: isize, wake: Wake, other_volume: bool) -> OpHandle {
     let progress = Arc::new(Mutex::new(OpProgress::default()));
     let control = Arc::new(OpControl::default());
     let (tx, outcome) = bounded(1);
@@ -62,23 +91,9 @@ pub fn start(req: OpRequest, hwnd: isize, wake: Wake) -> OpHandle {
     let started = std::thread::Builder::new()
         .name("fx-op".into())
         .spawn(move || {
-            let ran = catch_unwind(AssertUnwindSafe(|| {
-                let _com = Apartment::ole();
-                Engine {
-                    shared: shared.clone(),
-                    hwnd,
-                    items: RefCell::default(),
-                }
-                .run(req);
-                pump_pending();
+            let _ = tx.send(outcome_of(&shared, || {
+                Engine::new(shared.clone(), hwnd, other_volume).run(req);
             }));
-            if ran.is_err() {
-                shared.error(
-                    Path::new(""),
-                    "The operation stopped because of an internal error.",
-                );
-            }
-            let _ = tx.send(shared.take_outcome());
             wake();
         });
     if started.is_err() {
@@ -94,13 +109,78 @@ pub fn start(req: OpRequest, hwnd: isize, wake: Wake) -> OpHandle {
     handle
 }
 
+/// What `work` has achieved, also if it panics.
+fn outcome_of(shared: &Shared, work: impl FnOnce()) -> OpOutcome {
+    if catch_unwind(AssertUnwindSafe(work)).is_err() {
+        // What has been recorded so far is reported, but may not be all.
+        shared.unrecorded();
+        shared.error(
+            Path::new(""),
+            "The operation stopped because of an internal error.",
+        );
+    }
+    shared.take_outcome()
+}
+
 struct Engine {
     shared: Arc<Shared>,
     hwnd: isize,
+    other_volume: bool,
+    /// Treat the destination as a file system without named streams (for tests).
+    no_streams: bool,
+    guard: OnceCell<Guard>,
     items: RefCell<Items>,
+    /// Only entered when Windows' engine is needed. Last, because COM objects must be gone before it is left.
+    com: OnceCell<Apartment>,
+}
+
+/// A folder by its path without links, and as the user knows it.
+struct Shown {
+    real: PathBuf,
+    given: PathBuf,
+}
+
+impl Shown {
+    /// `path`, which is in the folder, as the user knows it.
+    fn path(&self, path: &Path) -> PathBuf {
+        path.strip_prefix(&self.real)
+            .map_or_else(|_| plain(path), |rest| self.given.join(rest))
+    }
+}
+
+/// What Windows' engine is to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum How {
+    Copy,
+    Move,
+    Delete,
+}
+
+/// An item that is left to Windows' engine.
+#[derive(Debug)]
+struct Leftover {
+    source: PathBuf,
+    /// Where it goes, and its name there.
+    folder: PathBuf,
+    name: OsString,
+    /// One of the items of the request, so that success is worth a record. For others the outcome says that not
+    /// everything can be undone.
+    selected: bool,
 }
 
 impl Engine {
+    fn new(shared: Arc<Shared>, hwnd: isize, other_volume: bool) -> Self {
+        Self {
+            shared,
+            hwnd,
+            other_volume,
+            no_streams: false,
+            guard: OnceCell::new(),
+            items: RefCell::default(),
+            com: OnceCell::new(),
+        }
+    }
+
     fn run(&self, req: OpRequest) {
         match req {
             OpRequest::Copy {
@@ -115,12 +195,8 @@ impl Engine {
             } => self.transfer(&sources, &dest_dir, keep_both, true),
             OpRequest::Delete { paths, permanent } => self.delete(&paths, permanent),
             OpRequest::Rename { renames } => self.rename(&renames),
-            OpRequest::CreateFolder { parent, name } => {
-                self.create(&parent, &name, FILE_ATTRIBUTE_DIRECTORY.0)
-            }
-            OpRequest::CreateFile { parent, name } => {
-                self.create(&parent, &name, FILE_ATTRIBUTE_NORMAL.0)
-            }
+            OpRequest::CreateFolder { parent, name } => self.create(&parent, &name, true),
+            OpRequest::CreateFile { parent, name } => self.create(&parent, &name, false),
             OpRequest::CreateShortcuts { targets, dest_dir } => {
                 self.create_shortcuts(&targets, &dest_dir)
             }
@@ -129,7 +205,7 @@ impl Engine {
             OpRequest::EmptyRecycleBin => self.empty_recycle_bin(),
             OpRequest::Compress { zip, .. } | OpRequest::Extract { zip, .. } => {
                 self.shared
-                    .error(&zip, "Archives are not handled by the shell engine.");
+                    .error(&zip, "Archives are not handled by this engine.");
             }
             OpRequest::Batch(steps) => {
                 for step in steps {
@@ -142,13 +218,20 @@ impl Engine {
         }
     }
 
-    /// One pass of the copy engine. `queue` adds the work; it returns how many items were queued.
+    fn guard(&self) -> &Guard {
+        self.guard.get_or_init(Guard::new)
+    }
+
+    /// One pass of Windows' copy engine. `queue` adds the work; it returns how many items were queued.
     fn perform(
         &self,
         flags: FILEOPERATION_FLAGS,
         job: Job,
         queue: impl FnOnce(&IFileOperation) -> usize,
     ) {
+        #[cfg(test)]
+        tests::require_windows();
+        self.com.get_or_init(Apartment::ole);
         let first = job.any_path();
         // Files that merely belong together ("page.htm" + "page_files") stay put unless they were selected too.
         let flags =
@@ -184,6 +267,7 @@ impl Engine {
             }
         }
         self.shared.verify();
+        pump_pending();
     }
 
     /// Shell item for an existing path, or an error entry.
@@ -192,20 +276,12 @@ impl Engine {
             self.shared.error(path, NOT_FOUND);
             return None;
         }
+        self.com.get_or_init(Apartment::ole);
         self.items
             .borrow_mut()
             .get(path)
             .map_err(|e| self.shared.error(path, &message(&e)))
             .ok()
-    }
-
-    fn folder(&self, path: &Path) -> Option<IShellItem> {
-        if std::fs::metadata(disk_path(path)).is_ok_and(|m| m.is_dir()) {
-            return self.item(path);
-        }
-        self.shared
-            .error(path, "The destination folder could not be found.");
-        None
     }
 
     fn check(&self, path: &Path, queued: windows::core::Result<()>) -> usize {
@@ -218,194 +294,307 @@ impl Engine {
         }
     }
 
-    fn transfer(&self, sources: &[PathBuf], dest_dir: &Path, keep_both: bool, moving: bool) {
-        let Some(dest) = self.folder(dest_dir) else {
+    /// Single items our own engine has no right to touch: Windows can ask for permission, or wait for a folder in use.
+    /// `rename`: give an item another name if its own is taken. `dest_dir`: destination of the selected items.
+    fn by_shell(&self, how: How, left: Vec<Leftover>, dest_dir: &Path, rename: bool) {
+        if left.is_empty() || self.shared.cancelled() {
             return;
+        }
+        #[cfg(test)]
+        if !tests::windows_allowed() {
+            for left in left {
+                self.shared.error(&left.source, "Access was denied.");
+            }
+            return;
+        }
+        let mut folders = Items::default();
+        let mut work = Vec::new();
+        let mut asks = false;
+        for left in left {
+            let Some(item) = self.item(&left.source) else {
+                continue;
+            };
+            let folder = match how {
+                How::Delete => None,
+                _ => match folders.get(&left.folder) {
+                    Ok(folder) => Some(folder),
+                    Err(e) => {
+                        self.shared.error(&left.source, &message(&e));
+                        continue;
+                    }
+                },
+            };
+            asks |= folder.is_some() && attributes(&left.folder.join(&left.name)).is_some();
+            work.push((left, item, folder));
+        }
+        if work.is_empty() {
+            return;
+        }
+        let dest = if how == How::Delete {
+            None
+        } else {
+            Items::default().get(&real(dest_dir)).ok()
         };
+        let selected = work
+            .iter()
+            .filter(|w| w.0.selected)
+            .map(|w| (w.0.source.as_path(), &w.1));
+        let job = Job::new(selected, dest.as_ref().map(|d| (dest_dir, d)));
+        let flags = match how {
+            // The user has confirmed the deletion in our own UI. For everything else Windows has to ask itself, even if
+            // the user has agreed to replace a file: "yes to all" would also agree to losing encryption and the like.
+            How::Delete => FOF_NOCONFIRMATION | FOF_SILENT,
+            _ if rename => FOF_RENAMEONCOLLISION | FOF_SILENT,
+            // Only with its own window does Windows show its current "Replace or Skip Files" dialog.
+            _ if asks => FILEOPERATION_FLAGS(0),
+            _ => FOF_SILENT,
+        };
+        self.perform(flags, job, |op| {
+            let mut queued = 0;
+            for (left, item, folder) in &work {
+                let name = HSTRING::from(left.name.as_os_str());
+                // SAFETY: plain COM calls with live items and strings.
+                let result = unsafe {
+                    match (how, folder) {
+                        (How::Copy, Some(folder)) => op.CopyItem(item, folder, &name, None),
+                        (How::Move, Some(folder)) => op.MoveItem(item, folder, &name, None),
+                        _ => op.DeleteItem(item, None),
+                    }
+                };
+                queued += self.check(&left.source, result);
+            }
+            queued
+        });
+    }
+
+    fn transfer(&self, sources: &[PathBuf], dest_dir: &Path, keep_both: bool, moving: bool) {
+        if !std::fs::metadata(disk_path(dest_dir)).is_ok_and(|m| m.is_dir()) {
+            return self
+                .shared
+                .error(dest_dir, "The destination folder could not be found.");
+        }
         let dest_real = real(dest_dir);
         let sources = if moving {
             without_nested(sources)
         } else {
             without_duplicates(sources)
         };
-        // Copies next to the original always get a new name; they need their own pass with that flag set.
-        let (mut beside, mut other) = (Vec::new(), Vec::new());
-        let mut conflicts = false;
-        let mut incoming = HashSet::new();
+        let (mut beside, mut other, mut known) = (Vec::new(), Vec::new(), Vec::new());
         let mut last_parent = (PathBuf::new(), false);
         for source in sources {
             let Some(attrs) = attributes(&source) else {
                 self.shared.error(&source, NOT_FOUND);
                 continue;
             };
+            let Some(name) = source.file_name().map(OsStr::to_owned) else {
+                self.shared.error(
+                    &source,
+                    "A whole drive cannot be copied or moved. Select its contents instead.",
+                );
+                continue;
+            };
+            if let Some(refusal) = moving.then(|| self.guard().refusal(&source)).flatten() {
+                self.shared.error(&source, refusal);
+                continue;
+            }
             let is_link = attrs & ATTR_REPARSE_POINT != 0;
             // Moving a link into the folder it points to is fine; anything else would never end.
             let resolve = attrs & ATTR_DIRECTORY != 0 && !(is_link && moving);
             let inside = is_inside(dest_dir, &source, resolve);
             if let Some(parent) = source.parent().filter(|p| **p != last_parent.0) {
-                last_parent = (parent.to_owned(), real(parent) == dest_real);
+                last_parent = (
+                    parent.to_owned(),
+                    held::is_same_folder(&real(parent), &dest_real),
+                );
             }
-            let same_dir = last_parent.1 && source.parent().is_some();
             if inside {
                 self.shared.error(&source, INTO_ITSELF);
-            } else if same_dir && moving {
+            } else if last_parent.1 && moving {
                 self.shared
                     .error(&source, "The item is already in this folder.");
-            } else if same_dir {
-                beside.extend(self.item(&source).map(|item| (source, item)));
-            } else {
-                // Taken already, or wanted by two of the items.
-                conflicts |= source.file_name().is_some_and(|n| {
-                    !incoming.insert(n.to_ascii_lowercase())
-                        || attributes(&dest_dir.join(n)).is_some()
+            } else if last_parent.1 {
+                beside.push(Item { source, name });
+            } else if moving && attrs & ATTR_DIRECTORY != 0 && self.guard().is_known_folder(&source)
+            {
+                known.push(Leftover {
+                    source,
+                    folder: dest_dir.into(),
+                    name,
+                    selected: true,
                 });
-                let item = self.items.borrow_mut().get(&source);
-                match item {
-                    Ok(item) => other.push((source, item)),
-                    Err(e) => self.transfer_directly(source, dest_dir, moving, &e),
-                }
+            } else {
+                other.push(Item { source, name });
             }
         }
-        let rename = FOF_RENAMEONCOLLISION | FOF_SILENT;
-        let ask = if conflicts {
-            FILEOPERATION_FLAGS(0)
+        if !beside.is_empty() {
+            Copying::run(self, beside, dest_dir, Taken::NewName, false);
+        }
+        let taken = if keep_both {
+            Taken::NewName
         } else {
-            FOF_SILENT
+            Taken::Ask
         };
-        for (items, flags) in [
-            (beside, rename),
-            (other, if keep_both { rename } else { ask }),
-        ] {
-            if items.is_empty() || self.shared.cancelled() {
+        // Items of the same name from different folders come one after the other, so that the later ones find the
+        // earlier ones in place and the user can be asked.
+        let mut rounds: Vec<(NameSet, Vec<Item>)> = Vec::new();
+        for item in other {
+            let free = rounds
+                .iter()
+                .position(|(names, _)| keep_both || !names.contains(&item.name));
+            let round = free.unwrap_or_else(|| {
+                rounds.push(Default::default());
+                rounds.len() - 1
+            });
+            rounds[round].0.insert(&item.name);
+            rounds[round].1.push(item);
+        }
+        for (_, items) in rounds {
+            if self.shared.cancelled() {
+                return;
+            }
+            if !moving {
+                Copying::run(self, items, dest_dir, taken, false);
                 continue;
             }
-            let job = Job::new(
-                items.iter().map(|(p, i)| (p.as_path(), i)),
-                Some((dest_dir, &dest)),
-            );
-            self.perform(flags, job, |op| {
-                let mut queued = 0;
-                for (path, item) in &items {
-                    // SAFETY: plain COM calls with live items.
-                    let result = unsafe {
-                        if moving {
-                            op.MoveItem(item, &dest, None, None)
-                        } else {
-                            op.CopyItem(item, &dest, None, None)
-                        }
-                    };
-                    queued += self.check(path, result);
-                }
-                queued
-            });
+            let (near, far): (Vec<_>, Vec<_>) = items
+                .into_iter()
+                .partition(|i| self.same_volume(&i.source, dest_dir));
+            if !near.is_empty() {
+                Moving::run(self, near, dest_dir, taken);
+            }
+            if !far.is_empty() && !self.shared.cancelled() {
+                Copying::run(self, far, dest_dir, taken, true);
+            }
         }
+        self.by_shell(How::Move, known, dest_dir, keep_both);
     }
 
-    /// For a name the shell cannot address (`nul`, trailing dot): it can still be moved within its volume.
-    fn transfer_directly(
-        &self,
-        source: PathBuf,
-        dest_dir: &Path,
-        moving: bool,
-        problem: &windows::core::Error,
-    ) {
-        let to = dest_dir.join(source.file_name().unwrap_or_default());
-        if !moving {
-            return self.shared.error(&source, &message(problem));
-        }
-        match self.relocate(&source, &to) {
-            Ok(Some(to)) => self.shared.record(OpRecord::Moved {
-                from: source,
-                to,
-                replaced: false,
-            }),
-            Ok(None) => {}
-            Err(e) => self.shared.error(&source, &e),
-        }
-    }
-
-    /// The same for deleting.
-    fn delete_directly(&self, path: PathBuf) {
-        let disk = disk_path(&path);
-        let is_folder = attributes(&path)
-            .is_some_and(|a| a & (ATTR_DIRECTORY | ATTR_REPARSE_POINT) == ATTR_DIRECTORY);
-        let result = if is_folder {
-            std::fs::remove_dir_all(disk)
-        } else {
-            std::fs::remove_file(&disk).or_else(|e| std::fs::remove_dir(&disk).map_err(|_| e))
+    /// Whether `source` can be moved into `folder` just by changing its name.
+    fn same_volume(&self, source: &Path, folder: &Path) -> bool {
+        let (Some(source), Some(folder)) = (literal(source), literal(folder)) else {
+            return false;
         };
-        match result {
-            Ok(()) => self.shared.record(OpRecord::DeletedForever { path }),
-            Err(e) => self.shared.error(&path, &message(&e.into())),
-        }
+        // The copy of a drive can have the same number.
+        !self.other_volume
+            && source
+                .parent()
+                .is_some_and(|p| held::drive(&real(p)) == held::drive(&real(&folder)))
+            && match (held::facts(&source, false), held::facts(&folder, true)) {
+                (Ok(a), Ok(b)) => a.id.volume == b.id.volume,
+                _ => false,
+            }
     }
 
     fn delete(&self, paths: &[PathBuf], permanent: bool) {
-        let mut items = Vec::new();
+        let mut wanted = Vec::new();
         for path in without_nested(paths) {
-            if path.file_name().is_none() {
-                self.shared.error(&path, "A drive cannot be deleted.");
+            if let Some(refusal) = self.guard().refusal(&path) {
+                self.shared.error(&path, refusal);
             } else if !permanent && in_recycle_bin(&path) {
                 self.shared
                     .error(&path, "The item is already in the Recycle Bin.");
-            } else if attributes(&path).is_none() {
-                self.shared.error(&path, NOT_FOUND);
             } else {
-                let item = self.items.borrow_mut().get(&path);
-                match item {
-                    Ok(item) => items.push((path, item)),
-                    Err(_) if permanent => self.delete_directly(path),
-                    Err(e) => self.shared.error(&path, &message(&e)),
-                }
+                wanted.push(path);
             }
         }
+        if permanent {
+            let recycled: Vec<_> = wanted
+                .iter()
+                .filter(|p| in_recycle_bin(p))
+                .cloned()
+                .collect();
+            removing::run(self, wanted);
+            for path in recycled {
+                forget_recycled(&path);
+            }
+            return;
+        }
+        let items: Vec<_> = wanted
+            .into_iter()
+            .filter_map(|p| Some((self.item(&p)?, p)))
+            .collect();
         if items.is_empty() {
             return;
         }
-        // Recycling: whatever cannot go to the Recycle Bin is only destroyed after the system has asked.
-        // Permanent: our own UI has asked already.
-        let flags = if permanent {
-            FOF_NOCONFIRMATION
-        } else {
-            FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOF_WANTNUKEWARNING
-        };
-        let job = Job::new(items.iter().map(|(p, i)| (p.as_path(), i)), None);
-        self.perform(flags | FOF_SILENT, job, |op| {
+        let job = Job::new(items.iter().map(|(i, p)| (p.as_path(), i)), None);
+        // Whatever cannot go to the Recycle Bin is only destroyed after the system has asked.
+        let flags = FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOF_WANTNUKEWARNING | FOF_SILENT;
+        self.perform(flags, job, |op| {
             // SAFETY: plain COM calls with live items.
             items
                 .iter()
-                .map(|(path, item)| self.check(path, unsafe { op.DeleteItem(item, None) }))
+                .map(|(item, path)| self.check(path, unsafe { op.DeleteItem(item, None) }))
                 .sum()
         });
-        for (path, _) in items.iter().filter(|(p, _)| in_recycle_bin(p)) {
-            forget_recycled(path);
-        }
     }
 
-    fn create(&self, parent: &Path, name: &str, attrs: u32) {
+    /// "name (2)" if the name is taken; an existing item is never touched.
+    fn create(&self, parent: &Path, name: &str, is_dir: bool) {
         let path = parent.join(name);
         if let Err(e) = validate_name(name) {
             return self.shared.error(&path, &format!("{e}."));
         }
-        let Some(folder) = self.folder(parent) else {
+        let Some(folder) =
+            literal(parent).filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_dir()))
+        else {
+            return self.shared.error(parent, "The folder could not be found.");
+        };
+        let mut name = OsString::from(name);
+        for _ in 0..100 {
+            let path = folder.join(&name);
+            let on_disk = names::taken_in(&folder);
+            let made = if is_dir {
+                disk::make_folder(&path)
+            } else {
+                std::fs::File::create_new(&path)
+                    .map(drop)
+                    .map_err(Into::into)
+            };
+            match made {
+                Ok(()) => {
+                    notify_folder(parent);
+                    return self.shared.record(OpRecord::Created {
+                        path: parent.join(name),
+                    });
+                }
+                Err(_) if std::fs::symlink_metadata(&path).is_ok() => {
+                    name = names::free_name(&name, is_dir, &on_disk);
+                }
+                Err(disk::Trouble::Denied) => return self.create_by_shell(parent, &name, is_dir),
+                Err(e) => return self.shared.error(&parent.join(name), &e.text()),
+            }
+        }
+        self.shared.error(&path, EXISTS);
+    }
+
+    /// Asks for administrator rights.
+    fn create_by_shell(&self, parent: &Path, name: &OsStr, is_dir: bool) {
+        let Some(folder) = self.item(parent) else {
             return;
         };
-        // Without RENAMEONCOLLISION an existing file of this name could be replaced by an empty one.
+        let attrs = if is_dir {
+            FILE_ATTRIBUTE_DIRECTORY
+        } else {
+            FILE_ATTRIBUTE_NORMAL
+        };
         self.perform(
             FOF_SILENT | FOF_RENAMEONCOLLISION,
             Job::new([], Some((parent, &folder))),
             |op| {
                 // SAFETY: plain COM call with a live item and string.
-                self.check(&path, unsafe {
-                    op.NewItem(&folder, attrs, &HSTRING::from(name), None, None)
+                self.check(&parent.join(name), unsafe {
+                    op.NewItem(&folder, attrs.0, &HSTRING::from(name), None, None)
                 })
             },
         );
     }
 
     fn create_shortcuts(&self, targets: &[PathBuf], dest_dir: &Path) {
-        if self.folder(dest_dir).is_none() {
-            return;
+        self.com.get_or_init(Apartment::ole);
+        if !std::fs::metadata(disk_path(dest_dir)).is_ok_and(|m| m.is_dir()) {
+            return self
+                .shared
+                .error(dest_dir, "The destination folder could not be found.");
         }
         for target in targets {
             if !self.shared.step(target) {
@@ -422,6 +611,9 @@ impl Engine {
     }
 
     fn empty_recycle_bin(&self) {
+        #[cfg(test)]
+        tests::require_windows();
+        self.com.get_or_init(Apartment::ole);
         if recycle_bin_info().0 == 0 {
             return;
         }
@@ -435,6 +627,8 @@ impl Engine {
             )
         };
         match result {
+            // No records tell about it, and nothing can bring the items back.
+            Ok(()) => self.shared.unrecorded(),
             Err(e) if is_cancel(e.code()) => self.shared.set_cancelled(),
             Err(e) if recycle_bin_info().0 != 0 => {
                 self.shared.error(Path::new("Recycle Bin"), &message(&e))
@@ -446,33 +640,88 @@ impl Engine {
 
 /// Whether `dir` is `item` or lies below it. `resolve` also looks through links and substituted drives.
 fn is_inside(dir: &Path, item: &Path, resolve: bool) -> bool {
-    let (d, i) = (key(dir), key(item));
-    d == i || d.starts_with(&(i + "\\")) || (resolve && real(dir).starts_with(real(item)))
+    let below = |dir: String, item: String| dir == item || dir.starts_with(&(item + "\\"));
+    if below(names::exact(dir), names::exact(item)) {
+        return true;
+    }
+    if below(key(dir), key(item)) {
+        // Usually the same place written differently, but in case-sensitive folders "a" and "A" are two. `dir` may not
+        // exist yet, but some folder above it does.
+        let own = dir
+            .ancestors()
+            .find_map(held::own_path)
+            .zip(held::own_path(item));
+        if own.is_none_or(|(dir, item)| dir.starts_with(item)) {
+            return true;
+        }
+    }
+    resolve && real(dir).starts_with(real(item))
+}
+
+/// Tells Explorer windows that the contents of a folder have changed.
+fn notify_folder(path: &Path) {
+    if cfg!(test) {
+        return;
+    }
+    let path = HSTRING::from(plain(path).as_path());
+    let _com = Apartment::enter();
+    // SAFETY: with SHCNF_PATHW the item is a NUL-terminated string, read during the call.
+    unsafe {
+        SHChangeNotify(
+            SHCNE_UPDATEDIR,
+            SHCNF_PATHW,
+            Some(path.as_ptr().cast()),
+            None,
+        )
+    };
 }
 
 /// Path with links, substituted drives and short names resolved, for comparing locations.
 fn real(path: &Path) -> PathBuf {
     disk_path(path)
         .canonicalize()
-        .unwrap_or_else(|_| path.to_owned())
+        .unwrap_or_else(|_| literal(path).unwrap_or_else(|| path.to_owned()))
 }
 
+/// Drops paths that certainly lead to the same item as an earlier one. Whatever is in doubt stays, and is worked on or
+/// reported.
 fn without_duplicates(paths: &[PathBuf]) -> Vec<PathBuf> {
-    let mut seen = HashSet::new();
-    paths
-        .iter()
-        .filter(|p| seen.insert(key(p)))
-        .cloned()
-        .collect()
+    let mut seen: HashMap<String, Vec<&PathBuf>> = HashMap::new();
+    let mut out = Vec::new();
+    for path in paths {
+        let alike = seen.entry(key(path)).or_default();
+        if !alike
+            .iter()
+            .any(|p| held::same_entry(p, path) == Some(true))
+        {
+            alike.push(path);
+            out.push(path.clone());
+        }
+    }
+    out
 }
 
-/// Drops duplicates and items inside other selected folders: those are taken along with the folder.
+/// Drops duplicates and items inside other selected folders: those are taken along with the folder. What is reached
+/// through a selected link is not, because only the link itself is worked on.
 fn without_nested(paths: &[PathBuf]) -> Vec<PathBuf> {
-    let keys: HashSet<String> = paths.iter().map(|p| key(p)).collect();
-    without_duplicates(paths)
-        .into_iter()
-        .filter(|p| !p.ancestors().skip(1).any(|a| keys.contains(&key(a))))
-        .collect()
+    let mut selected: HashMap<String, Vec<&PathBuf>> = HashMap::new();
+    for path in paths {
+        selected.entry(key(path)).or_default().push(path);
+    }
+    let takes_along = |folder: &Path, ancestor: &Path| {
+        held::same_entry(folder, ancestor) == Some(true)
+            && !literal(folder).is_some_and(|p| held::facts(&p, false).is_ok_and(|f| f.is_link))
+    };
+    let is_nested = |path: &Path| {
+        path.ancestors().skip(1).any(|a| {
+            selected
+                .get(&key(a))
+                .is_some_and(|s| s.iter().any(|folder| takes_along(folder, a)))
+        })
+    };
+    let mut out = without_duplicates(paths);
+    out.retain(|p| !is_nested(p));
+    out
 }
 
 /// `X:\$Recycle.Bin\<SID>\$R...`

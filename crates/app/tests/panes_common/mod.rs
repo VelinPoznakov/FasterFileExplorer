@@ -110,7 +110,9 @@ impl T {
     }
     #[track_caller]
     pub fn idle(&mut self) {
-        self.wait("operations", |a| a.ops.is_empty() && a.actions.is_empty());
+        self.wait("operations", |a| {
+            fx_app::panes::working(a) == 0 && a.actions.is_empty()
+        });
         self.h.step();
     }
 
@@ -150,7 +152,7 @@ impl T {
     #[track_caller]
     pub fn at(&self, name: &str) -> Pos2 {
         let r = self.rect(name);
-        egui::pos2(r.left() + 36.0, r.center().y)
+        egui::pos2(r.left() + 64.0, r.center().y)
     }
 
     pub fn button(

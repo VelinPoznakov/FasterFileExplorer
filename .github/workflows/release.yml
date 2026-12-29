@@ -1,0 +1,36 @@
+name: Release
+
+# Pushing a version tag builds, tests and publishes the program.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Test
+        run: cargo test --workspace --locked --no-fail-fast
+      - name: Build
+        run: cargo build --release --locked -p new_file_explorer
+      - name: Publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          Copy-Item target/release/FasterFileExplorer.exe .
+          $hash = (Get-FileHash FasterFileExplorer.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  FasterFileExplorer.exe" | Out-File -Encoding ascii FasterFileExplorer.exe.sha256
+          $notes = (Get-Content -Raw .github/release-notes.md) + "`nSHA-256: ``$hash```n"
+          Set-Content -Path notes.md -Value $notes
+          gh release create $env:TAG FasterFileExplorer.exe FasterFileExplorer.exe.sha256 --title "Faster File Explorer $env:TAG" --notes-file notes.md --verify-tag

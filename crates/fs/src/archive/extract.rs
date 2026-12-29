@@ -1,6 +1,7 @@
 use super::index::{self, Index, Item};
 use super::job::Job;
 use super::plan::{self, Plan};
+use super::temporary::{self, Temporary};
 use super::{Unfinished, create_unique, is_disk_full, message};
 use crate::list;
 use fx_core::text::name_key;
@@ -32,6 +33,7 @@ pub(super) fn run(job: &Job, zip: &Path, dest_dir: &Path, entries: Option<&[Stri
         job.error(zip, "The archive has several items of the same name; only the last one of each is extracted");
     }
     let dest = list::verbatim(dest_dir);
+    temporary::clean_up(&dest);
     let existing = match list::read_all(dest_dir) {
         Ok(entries) => entries.iter().map(|e| name_key(&e.name)).collect(),
         Err(e) if e.kind() == io::ErrorKind::NotFound => HashSet::new(),
@@ -359,12 +361,7 @@ impl Worker<'_> {
             .with_reader(archive, ZipReadOptions::new())
             .map_err(zip_error)?;
 
-        let (name, mut target) = create_unique(dir, name, false, |p| {
-            OpenOptions::new().write(true).create_new(true).open(p)
-        })
-        .map_err(write_error)?;
-        let path = list::child(dir, OsStr::new(&name));
-        let mut unfinished = Unfinished::new(&path);
+        let output = Output::create(dir, name, meta.size).map_err(write_error)?;
         let copied = (|| {
             loop {
                 let len = fill(&mut source, buffer).map_err(read_error)?;
@@ -373,9 +370,12 @@ impl Worker<'_> {
                     if *done + len as u64 > meta.size {
                         return Err(("The item is larger than the archive says".into(), false));
                     }
-                    target.write_all(&buffer[..len]).map_err(write_error)?;
+                    output
+                        .file()
+                        .write_all(&buffer[..len])
+                        .map_err(write_error)?;
                     *done += len as u64;
-                    run.job.advance(len as u64, &name);
+                    run.job.advance(len as u64, name);
                 }
                 if len < buffer.len() {
                     break;
@@ -389,19 +389,88 @@ impl Worker<'_> {
             }
             Ok(true)
         })();
-        if let Ok(true) = copied {
-            if let Some(mark) = &run.mark {
-                // Not possible on FAT, which is no reason to fail.
-                let _ = fs::write(mark_path(&path), mark);
-            }
-            // After everything else, because writing changes the time.
-            let _ = target.set_times(times(meta));
-            unfinished.keep = true;
+        if !copied? {
+            return Ok(None);
         }
+        if let Some(mark) = &run.mark {
+            // Not possible on FAT, which is no reason to fail.
+            let _ = fs::write(mark_path(output.path()), mark);
+        }
+        output
+            .finish(dir, name, times(meta))
+            .map(Some)
+            .map_err(write_error)
+    }
+}
+
+/// From this size on a file has a temporary name until it is complete. Writing the smaller ones takes a few milliseconds,
+/// and there may be very many of them.
+const LARGE: u64 = 1024 * 1024;
+
+/// A file being extracted. It is removed if it is dropped before it is finished.
+enum Output {
+    /// Under its final name.
+    Small {
         // Closed before it is possibly removed.
-        drop(target);
-        drop(unfinished);
-        copied.map(|complete| complete.then_some(name))
+        file: File,
+        unfinished: Unfinished,
+        name: String,
+    },
+    Large(Temporary),
+}
+
+impl Output {
+    fn create(dir: &Path, name: &str, size: u64) -> io::Result<Self> {
+        if size >= LARGE {
+            // In the folder where it is going to stay: renaming into another one takes 150 ms instead of 7 on NTFS while
+            // eight threads are at it, and could leave the file with the permissions of the wrong folder.
+            return Temporary::create(dir).map(Self::Large);
+        }
+        let (name, file) = create_unique(dir, name, false, |p| {
+            OpenOptions::new().write(true).create_new(true).open(p)
+        })?;
+        let unfinished = Unfinished::new(&list::child(dir, OsStr::new(&name)));
+        Ok(Self::Small {
+            file,
+            unfinished,
+            name,
+        })
+    }
+
+    fn file(&self) -> &File {
+        match self {
+            Self::Small { file, .. } => file,
+            Self::Large(temporary) => temporary.file(),
+        }
+    }
+
+    fn path(&self) -> &Path {
+        match self {
+            Self::Small { unfinished, .. } => &unfinished.path,
+            Self::Large(temporary) => temporary.path(),
+        }
+    }
+
+    /// The content is complete. Returns the final name.
+    fn finish(self, dir: &Path, name: &str, times: FileTimes) -> io::Result<String> {
+        // After everything has been written, because that changes the time.
+        let _ = self.file().set_times(times);
+        match self {
+            Self::Small {
+                mut unfinished,
+                name,
+                ..
+            } => {
+                unfinished.keep = true;
+                Ok(name)
+            }
+            Self::Large(mut temporary) => {
+                let (name, ()) = create_unique(dir, name, false, |p| temporary.place(p))?;
+                // Windows passes the creation time of a file just removed on to the next one of that name.
+                let _ = temporary.file().set_times(times);
+                Ok(name)
+            }
+        }
     }
 }
 

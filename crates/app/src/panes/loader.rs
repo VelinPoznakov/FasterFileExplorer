@@ -148,7 +148,7 @@ fn share_name(path: &Path) -> OsString {
 }
 
 pub fn build(entries: &[Entry], spec: &ViewSpec) -> ViewModel {
-    let type_name = |e: &Entry| system::type_name(e.ext(), e.is_dir());
+    let type_name = |e: &Entry| crate::kinds::name(e.ext(), e.is_dir());
     build_view(
         entries,
         spec,
@@ -437,7 +437,7 @@ impl Drop for Job {
 pub fn start_job(
     loc: Location,
     base: Arc<Vec<Entry>>,
-    todo: Pending,
+    mut todo: Pending,
     spec: ViewSpec,
     wake: Wake,
 ) -> Job {
@@ -453,7 +453,19 @@ pub fn start_job(
             _ => None,
         };
         let mut fail = None;
-        let merged = if todo.relist || todo.touched.len() > MAX_TOUCHED {
+        let touched = match &loc {
+            Location::Folder(dir) if !todo.relist && !todo.touched.is_empty() => {
+                let few = todo.touched.len() <= MAX_TOUCHED;
+                few.then(|| stat_names(dir, todo.touched))
+                    .flatten()
+                    .or_else(|| {
+                        todo.relist = true;
+                        None
+                    })
+            }
+            _ => None,
+        };
+        let merged = if todo.relist {
             let mut all = Vec::new();
             match list(&loc, &cancel, &mut |b| all.extend(b)) {
                 Ok(()) if !cancel.is_cancelled() => merge::all(&base, all),
@@ -463,16 +475,14 @@ pub fn start_job(
                     None
                 }
             }
-        } else if let (Location::Folder(dir), false) = (&loc, todo.touched.is_empty()) {
-            merge::names(&base, stat_names(dir, todo.touched))
+        } else if let Some(touched) = touched {
+            merge::names(&base, touched)
         } else if !todo.paths.is_empty() {
-            merge::paths(
-                &base,
-                todo.paths
-                    .into_iter()
-                    .map(|(old, new)| (old, stat_result(&new)))
-                    .collect(),
-            )
+            let changes = todo
+                .paths
+                .into_iter()
+                .map(|(old, new)| (old, stat_result(&new)));
+            merge::paths(&base, changes.collect())
         } else {
             None
         };
@@ -492,32 +502,48 @@ pub fn start_job(
     job
 }
 
-fn stat_names(dir: &Path, names: HashSet<OsString>) -> HashMap<OsString, Option<Entry>> {
+/// `None` if single names are not enough to tell what has happened, so that the folder has to be read as a whole.
+fn stat_names(dir: &Path, names: HashSet<OsString>) -> Option<HashMap<OsString, Option<Entry>>> {
     let mut out = HashMap::with_capacity(names.len());
     for name in names {
-        match fx_fs::list::stat(&join(dir, &name)) {
+        let path = join(dir, &name);
+        match named(|| fx_fs::list::stat(&path)) {
+            Ok(e) if e.os_name() == name => {
+                out.insert(name, Some(e));
+            }
+            // Renamed "a" to "A", or both exist (in a folder that tells them apart)?
+            Ok(e) if merge::key(e.os_name()) == merge::key(&name) => return None,
             Ok(e) => {
-                let key = merge::key(e.os_name());
-                let asked = merge::key(&name);
                 // An 8.3 alias or similar: the requested name itself is not in the folder.
-                if asked != key {
-                    out.entry(asked).or_insert(None);
-                }
-                out.insert(key, Some(e));
+                out.entry(name).or_insert(None);
+                out.insert(e.os_name().to_owned(), Some(e));
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                out.entry(merge::key(&name)).or_insert(None);
+                out.entry(name).or_insert(None);
             }
             // Locked or inaccessible at this moment: keep showing what we have.
             Err(_) => {}
         }
     }
-    out
+    Some(out)
+}
+
+/// `stat` takes what it can't find by name for the root of a share, whose name is the whole path. That also happens to an
+/// item that appears at this very moment; the next look finds it properly.
+fn named(mut stat: impl FnMut() -> io::Result<Entry>) -> io::Result<Entry> {
+    for _ in 0..5 {
+        let entry = stat()?;
+        if !entry.os_name().as_encoded_bytes().contains(&b'\\') {
+            return Ok(entry);
+        }
+    }
+    // Neither there nor missing: keep showing what we have.
+    Err(io::ErrorKind::WouldBlock.into())
 }
 
 /// Entry of a search result at its (new) place, with `parent` set.
 fn stat_result(path: &Path) -> Option<Entry> {
-    let mut e = fx_fs::list::stat(path).ok()?;
+    let mut e = named(|| fx_fs::list::stat(path)).ok()?;
     e.parent = path.parent().map(Arc::from);
     Some(e)
 }
@@ -542,4 +568,28 @@ pub fn nearest_existing(path: &Path) -> Option<PathBuf> {
 
 pub fn scanned(load: &Load) -> u64 {
     load.scanned.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_item_that_appears_while_being_looked_up_keeps_its_own_name() {
+        let entry = |name: &str| Ok(Entry::new(name.as_ref(), 0, 0, 0, 0));
+        let mut answers = [entry(r"C:\dir\new.txt"), entry("new.txt")].into_iter();
+        let found = named(|| answers.next().unwrap()).unwrap();
+        assert_eq!(found.os_name(), "new.txt");
+        assert!(named(|| entry(r"C:\dir\new.txt")).is_err());
+    }
+
+    #[test]
+    fn a_name_that_changed_its_case_needs_the_whole_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Now.txt"), "x").unwrap();
+        let ask = |name: &str| stat_names(dir.path(), HashSet::from([name.into()]));
+        assert!(ask("now.txt").is_none());
+        assert!(ask("Now.txt").unwrap()[&OsString::from("Now.txt")].is_some());
+        assert!(ask("gone").unwrap()[&OsString::from("gone")].is_none());
+    }
 }

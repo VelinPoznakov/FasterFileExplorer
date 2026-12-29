@@ -1,7 +1,7 @@
 //! Bring a listing up to date while keeping the indices of surviving entries traceable.
 use fx_core::Entry;
 use fx_core::text::name_key;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
@@ -10,7 +10,8 @@ pub const GONE: u32 = u32::MAX;
 
 pub type Merged = Option<(Vec<Entry>, Vec<u32>)>;
 
-/// Identity of a name within its folder.
+/// The same for all names that Windows usually takes for one ("a.txt", "A.TXT"). Folders can be set to tell them apart,
+/// so this only helps to find something, and never decides that two entries are the same one.
 pub fn key(name: &OsStr) -> OsString {
     match name.to_str() {
         Some(s) => name_key(s).into(),
@@ -18,10 +19,11 @@ pub fn key(name: &OsStr) -> OsString {
     }
 }
 
+/// The exact name on disk.
 fn identity(e: &Entry) -> OsString {
     match &e.recycle {
         Some(r) => r.physical.clone().into_os_string(),
-        None => key(e.os_name()),
+        None => e.os_name().to_owned(),
     }
 }
 
@@ -42,6 +44,7 @@ pub fn all(old: &[Entry], new: Vec<Entry>) -> Merged {
             order.push(k);
         }
     }
+    respell(old, &mut fresh);
     merge(
         old,
         &mut fresh,
@@ -49,6 +52,34 @@ pub fn all(old: &[Entry], new: Vec<Entry>) -> Merged {
         |fresh, k| Some(fresh.remove(k)),
         |fresh, out| out.extend(order.iter().filter_map(|k| fresh.remove(k))),
     )
+}
+
+/// An entry whose name has only changed its case is still the same one, provided there is no doubt which one it is: file
+/// the new entry under the old name.
+fn respell(old: &[Entry], fresh: &mut HashMap<OsString, Entry>) {
+    let lone: Vec<&Entry> = old
+        .iter()
+        .filter(|e| e.recycle.is_none() && !fresh.contains_key(&identity(e)))
+        .collect();
+    if lone.is_empty() {
+        return;
+    }
+    let known: HashSet<OsString> = old.iter().map(identity).collect();
+    // `None`: more than one.
+    let mut added: HashMap<OsString, Option<OsString>> = HashMap::new();
+    for name in fresh.keys().filter(|k| !known.contains(*k)) {
+        added
+            .entry(key(name))
+            .and_modify(|n| *n = None)
+            .or_insert_with(|| Some(name.clone()));
+    }
+    for e in lone {
+        if let Some(Some(name)) = added.remove(&key(e.os_name()))
+            && let Some(entry) = fresh.remove(&name)
+        {
+            fresh.insert(identity(e), entry);
+        }
+    }
 }
 
 /// Apply the current state of some names; `None` = that name does not exist any more.
@@ -77,17 +108,37 @@ pub fn names(old: &[Entry], state: HashMap<OsString, Option<Entry>>) -> Merged {
     )
 }
 
-/// Search results: replace or remove the entries at the given paths; nothing is added.
+/// Search results: replace or remove the entries at the given paths; nothing is added. A path may be spelled differently
+/// from the entry's if there is only one that can be meant.
 pub fn paths(old: &[Entry], changes: Vec<(PathBuf, Option<Entry>)>) -> Merged {
+    let dir = std::path::Path::new("");
+    let place = |e: &Entry| e.path(dir).into_os_string();
+    let mut alike: HashMap<OsString, Option<OsString>> = HashMap::new();
+    let mut exact: HashSet<OsString> = HashSet::with_capacity(old.len());
+    for e in old {
+        let path = place(e);
+        alike
+            .entry(key(&path))
+            .and_modify(|p| *p = None)
+            .or_insert_with(|| Some(path.clone()));
+        exact.insert(path);
+    }
     let mut changes: HashMap<OsString, Option<Entry>> = changes
         .into_iter()
-        .map(|(p, e)| (key(p.as_os_str()), e))
+        .map(|(p, e)| {
+            let p = p.into_os_string();
+            let other = if exact.contains(&p) {
+                None
+            } else {
+                alike.get(&key(&p)).cloned().flatten()
+            };
+            (other.unwrap_or(p), e)
+        })
         .collect();
-    let dir = std::path::Path::new("");
     merge(
         old,
         &mut changes,
-        |e| key(e.path(dir).as_os_str()),
+        place,
         |changes, k| changes.remove(k),
         |_, _| {},
     )
@@ -131,7 +182,7 @@ mod tests {
     use super::*;
 
     fn k(name: &str) -> OsString {
-        key(name.as_ref())
+        name.into()
     }
     fn e(name: &str, size: u64) -> Entry {
         Entry::new(OsStr::new(name), 0, size, 1, 1)
@@ -156,23 +207,41 @@ mod tests {
     }
 
     #[test]
+    fn names_that_differ_in_case_are_different_items() {
+        let both = || vec![e("a.txt", 1), e("A.txt", 2)];
+        let mut new = both();
+        new.push(e("new", 1));
+        let (v, map) = all(&both(), new).unwrap();
+        assert_eq!(show(&v), list(&[("a.txt", 1), ("A.txt", 2), ("new", 1)]));
+        assert_eq!(map, [0, 1]);
+        // One of them disappears: it is that one.
+        let (v, map) = all(&both(), vec![e("A.txt", 2)]).unwrap();
+        assert_eq!((show(&v), map), (list(&[("A.txt", 2)]), vec![GONE, 0]));
+        let (v, map) = names(&both(), [(k("a.txt"), None)].into()).unwrap();
+        assert_eq!((show(&v), map), (list(&[("A.txt", 2)]), vec![GONE, 0]));
+        let mut found = both();
+        for e in &mut found {
+            e.parent = Some(std::path::Path::new(r"C:\x").into());
+        }
+        let (v, _) = paths(&found, vec![(r"C:\x\A.txt".into(), None)]).unwrap();
+        assert_eq!(show(&v), list(&[("a.txt", 1)]));
+    }
+
+    #[test]
     fn single_names() {
         let old = [e("a", 1), e("B", 1), e("c", 1)];
         let state = [
-            ("b", Some(e("b", 1))),
+            ("B", Some(e("B", 1))),
             ("a", None),
             ("x", Some(e("x", 9))),
             ("gone", None),
         ];
         let (v, map) = names(
             &old,
-            state
-                .into_iter()
-                .map(|(k, v)| (key(k.as_ref()), v))
-                .collect(),
+            state.into_iter().map(|(name, v)| (k(name), v)).collect(),
         )
         .unwrap();
-        assert_eq!(show(&v), list(&[("b", 1), ("c", 1), ("x", 9)]));
+        assert_eq!(show(&v), list(&[("B", 1), ("c", 1), ("x", 9)]));
         assert_eq!(map, [GONE, 0, 1]);
         assert!(names(&old, [(k("a"), Some(e("a", 1)))].into()).is_none());
         assert!(names(&old, [(k("zzz"), None)].into()).is_none());

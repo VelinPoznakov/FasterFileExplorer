@@ -62,6 +62,7 @@ impl Host {
 
 fn thread_main(jobs: Receiver<Job>, hook: Hook, ready: &Sender<Option<isize>>) {
     let _com = Apartment::ole();
+    crate::lifetime::offer();
     LOCAL.with(|l| {
         let _ = l.set(Local {
             jobs,
@@ -72,7 +73,7 @@ fn thread_main(jobs: Receiver<Job>, hook: Hook, ready: &Sender<Option<isize>>) {
     // Menus and dialogs have to be sharp on every monitor, and positions are in physical pixels.
     // SAFETY: only affects windows created by this thread from now on.
     unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-    let class = w!("NewFileExplorerShellHost");
+    let class = w!("FasterFileExplorerShellHost");
     // SAFETY: the class outlives the process' windows (static name, static procedure); registering it again from
     // another host thread merely fails. The window is created, used and pumped on this thread only.
     unsafe {

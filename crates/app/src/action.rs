@@ -30,6 +30,8 @@ pub enum Action {
     OpenTerminal,
     Properties,
     Cut,
+    /// After `ConfirmPartial`.
+    CutConfirmed(Vec<PathBuf>),
     Copy,
     /// Paste into the current folder.
     Paste,
@@ -69,6 +71,12 @@ pub enum Action {
     /// After confirmation.
     EmptyRecycleBinConfirmed,
     Undo,
+    /// Undo this operation (`UndoEntry::id`), but only if it is still the newest one.
+    UndoOperation(u64),
+    /// Answer to `ConfirmUndo`.
+    UndoConfirmed(bool),
+    /// Show a temporary folder in which the user has left files.
+    ShowKept(PathBuf),
     Redo,
     /// Start a raw request with an undo label.
     RunOp {
@@ -99,6 +107,8 @@ pub enum Action {
         label: String,
         outcome: OpOutcome,
         was_undo: bool,
+        /// Id for `UndoOperation`, if this can be undone.
+        undo: Option<u64>,
     },
 
     // ---- handled by `chrome` ----
@@ -127,6 +137,24 @@ pub enum Action {
         permanent: bool,
     },
     ConfirmEmptyRecycleBin,
+    /// Everything was selected while the list was still growing: may `then` be done with the `count` items found so far?
+    ConfirmPartial {
+        verb: String,
+        count: usize,
+        then: Box<Action>,
+    },
+    /// A message with a button.
+    Offer {
+        text: String,
+        button: String,
+        action: Box<Action>,
+    },
+    /// Items have changed since the operation that is to be undone (or redone). Answer with `UndoConfirmed`.
+    ConfirmUndo {
+        label: String,
+        redo: bool,
+        changed: Vec<PathBuf>,
+    },
     /// Our instant context menu at the pointer, for the current selection or the folder background.
     ContextMenu {
         pos: eframe::egui::Pos2,

@@ -17,7 +17,9 @@ mod rename;
 mod rows;
 mod sizes;
 mod sync;
+mod temps;
 mod transfer;
+mod undoing;
 mod util;
 
 #[cfg(test)]
@@ -36,6 +38,7 @@ mod fake {
 mod races;
 
 pub use ops::{Engine, OpInner};
+pub(crate) use paint::thumbnail;
 
 use crate::state::{App, ImageCache, Pane};
 use crate::{Action, chrome};
@@ -119,10 +122,11 @@ pub struct PaneInner {
     /// New name of an item while the shell is still renaming it.
     renaming: Vec<(u32, String)>,
     select_after: Option<SelectAfter>,
+    /// Counts what the user does to selection, focus, scroll position and location. A finishing operation selects its
+    /// items only if nothing of that has happened since it was started.
+    moves: u64,
     /// "Select all" was chosen while the listing is still coming in: applies to what is yet to come as well.
     all: bool,
-    /// Actions waiting for that selection to be complete.
-    deferred: Vec<Action>,
     places: Vec<(Location, Place)>,
     restore: Option<Place>,
 
@@ -158,11 +162,15 @@ pub struct PaneInner {
 impl PaneInner {
     /// The user selects something else: nothing that is still on its way may change that.
     fn new_selection(&mut self) {
-        self.select_after = None;
+        self.user_moved();
         self.orphans.clear();
         self.all = false;
-        self.deferred.clear();
         self.rename_wait = None;
+    }
+    /// The user is working with what is selected and visible now: leave it alone.
+    fn user_moved(&mut self) {
+        self.moves += 1;
+        self.select_after = None;
     }
     fn source(&self) -> (Option<PathBuf>, bool) {
         self.shown.clone().unwrap_or_default()
@@ -180,6 +188,8 @@ pub struct PanesState {
     cut: Option<transfer::Cut>,
     archive_clip: Option<transfer::ArchiveClip>,
     engine: ops::Engine,
+    undoing: undoing::Undoing,
+    temps: temps::Temps,
     sizes: sizes::Sizes,
     /// Share of the left pane in dual-pane mode.
     split: f32,
@@ -188,9 +198,46 @@ pub struct PanesState {
     deleted_width: f32,
 }
 
+/// Remove what is left of earlier sessions, and tell the user about files of theirs among it.
+fn tidy_temporary_files(ctx: &egui::Context, tx: Sender<Then>) {
+    let ctx = ctx.clone();
+    pool::run(move || {
+        for dir in temps::clean_up(&temps::base()).into_iter().take(3) {
+            let text =
+                "Files you saved while looking at something from a .zip are still in a temporary \
+                        folder. Move them to a safe place."
+                    .to_owned();
+            let action = Box::new(Action::ShowKept(dir));
+            let offer = Action::Offer {
+                text,
+                button: "Open folder".into(),
+                action,
+            };
+            let _ = tx.send(Box::new(move |_, app| app.push(offer)));
+            ctx.request_repaint();
+        }
+    });
+}
+
+/// Number of file operations that have not ended, including those that are about to start.
+pub fn working(app: &App) -> usize {
+    app.ops.len() + undoing::held(app)
+}
+
+/// Stop all file operations; they still need a moment to end.
+pub fn cancel_all(app: &mut App) {
+    undoing::drop_held(app);
+    for op in &app.ops {
+        op.handle.control.cancel();
+    }
+}
+
 impl PanesState {
     pub fn new(ctx: &egui::Context, hwnd: isize) -> Self {
         let (tx, rx) = unbounded();
+        if hwnd != 0 {
+            tidy_temporary_files(ctx, tx.clone());
+        }
         Self {
             tx,
             rx,
@@ -198,6 +245,8 @@ impl PanesState {
             cut: None,
             archive_clip: None,
             engine: ops::Engine::default(),
+            undoing: Default::default(),
+            temps: Default::default(),
             sizes: sizes::Sizes::default(),
             split: 0.5,
             folder_width: 260.0,
@@ -293,13 +342,46 @@ pub fn rebuild_all(app: &mut App) {
     }
 }
 
+/// The user has just pressed something that may act on the selection. What it acts on is what was on screen at that moment,
+/// so results of background work have to wait for the next frame.
+fn acting(ctx: &egui::Context) -> bool {
+    use egui::{Event, Key};
+    let moves_only = |key: &Key| {
+        matches!(
+            key,
+            Key::ArrowUp
+                | Key::ArrowDown
+                | Key::ArrowLeft
+                | Key::ArrowRight
+                | Key::PageUp
+                | Key::PageDown
+                | Key::Home
+                | Key::End
+        )
+    };
+    ctx.input(|i| {
+        i.events.iter().any(|e| match e {
+            Event::Key { key, pressed, .. } => *pressed && !moves_only(key),
+            Event::Copy | Event::Cut | Event::Paste(_) | Event::PasteImage(_) => true,
+            Event::PointerButton { .. } | Event::AccessKitActionRequest(_) => true,
+            _ => false,
+        })
+    })
+}
+
 pub fn pump(ctx: &egui::Context, app: &mut App) {
-    run_continuations(ctx, app);
-    ops::pump(ctx, app);
+    let hold = acting(ctx);
+    if hold {
+        ctx.request_repaint();
+    } else {
+        run_continuations(ctx, app);
+        ops::pump(ctx, app);
+        undoing::pump(app);
+    }
     dnd::begin_frame(ctx, app);
     transfer::pump(app);
     app.panes.sizes.poll();
-    sync::pump(ctx, app);
+    sync::pump(ctx, app, hold);
 }
 
 fn run_continuations(ctx: &egui::Context, app: &mut App) {
@@ -404,7 +486,9 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             app.panes.split = 0.5;
         }
     }
-    run_continuations(&ctx, app);
+    if !acting(&ctx) {
+        run_continuations(&ctx, app);
+    }
 }
 
 /// Any button pressed over a pane makes it the active one before the click is processed.
@@ -430,7 +514,7 @@ fn show_pane(ui: &mut egui::Ui, app: &mut App, index: usize, rect: Rect, keys: b
         return;
     };
     let (id, loc) = (pane.id, pane.location().clone());
-    ui.painter().rect_filled(rect, 0, theme.surface);
+    ui.painter().rect_filled(rect, 0, theme.bg);
     let mut rect = rect;
     if dual {
         let title = rect.with_max_y(rect.top() + 26.0);
@@ -454,7 +538,7 @@ fn pane_title(ui: &egui::Ui, app: &App, index: usize, rect: Rect, loc: &Location
     let active = app.tab().active == index;
     let p = ui.painter().with_clip_rect(rect);
     p.rect_filled(rect, 0, theme.bg);
-    let line = if active { theme.accent } else { theme.border };
+    let line = if active { theme.accent } else { theme.line };
     p.rect_filled(rect.with_max_y(rect.top() + 2.0), 0, line);
     let text = paint::Text {
         text: &loc.address(),

@@ -54,6 +54,8 @@ pub(super) fn start(
         .spawn(move || {
             if catch_unwind(AssertUnwindSafe(|| work(&job))).is_err() {
                 job.error(subject, "Internal error: the operation was stopped");
+                // Something may have been written without a record.
+                job.outcome.lock().not_undoable = true;
             }
             let outcome = std::mem::take(&mut *job.outcome.lock());
             // The receiver may be gone, then nobody is interested.

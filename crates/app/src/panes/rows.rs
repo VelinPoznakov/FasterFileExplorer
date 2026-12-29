@@ -1,10 +1,13 @@
 //! Formatted texts and image keys of the rows on screen, computed once per item.
 use super::paint::{self, Text};
-use crate::state::ImageCache;
-use eframe::egui::{Align, Color32, FontId, Galley, Painter, Rect, pos2, vec2};
+use crate::chrome::Theme;
+use crate::kinds;
+use crate::pictures::{Pic, outline_width};
+use crate::state::{ImageCache, Specials, special_key};
+use eframe::egui::{Align, Color32, FontId, Galley, Painter, Rect};
 use fx_core::view::Column;
-use fx_core::{Entry, FileKind, format};
-use fx_shell::images::{ImageKey, has_own_icon};
+use fx_core::{Entry, format};
+use fx_shell::images::ImageKey;
 use fx_shell::system;
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
@@ -24,15 +27,18 @@ pub struct Source<'a> {
     pub px: u32,
     /// The view is large enough for content thumbnails.
     pub thumbs: bool,
+    /// Folders with pictures of their own.
+    pub specials: &'a Specials,
 }
 
 pub struct Row {
     pub name: String,
-    pub dir: bool,
     cells: [OnceCell<String>; 8],
     thumb: Option<ImageKey>,
     own: Option<ImageKey>,
-    generic: ImageKey,
+    /// Ours, always there.
+    pic: Pic,
+    px: u32,
     laid_out: RefCell<[Option<LaidOut>; 8]>,
 }
 
@@ -46,7 +52,8 @@ struct LaidOut {
 #[derive(Default)]
 pub struct RowCache {
     rows: HashMap<u32, Rc<Row>>,
-    stamp: (bool, u32, bool),
+    /// Settings the rows depend on; the special folders by address.
+    stamp: (bool, u32, bool, usize),
     /// Galley of a constant text. egui hands out the same one until its glyph atlas is rebuilt; then ours are void as well.
     probe: Option<Arc<Galley>>,
 }
@@ -66,7 +73,8 @@ impl RowCache {
             .probe
             .as_ref()
             .is_some_and(|old| Arc::ptr_eq(old, &probe));
-        let stamp = (src.show_ext, src.px, src.thumbs);
+        let specials = std::ptr::from_ref(src.specials).addr();
+        let stamp = (src.show_ext, src.px, src.thumbs, specials);
         // Rows that were scrolled past are kept for a while, but not forever.
         if !valid || self.stamp != stamp || self.rows.len() > 2 * visible + 300 {
             self.rows.clear();
@@ -100,24 +108,15 @@ impl Row {
             })
         };
         let on_disk = !src.archive;
-        // Folders with a customised icon carry one of these attributes.
-        let special = e.is_dir()
-            && e.attrs & (fx_core::entry::ATTR_READONLY | fx_core::entry::ATTR_SYSTEM) != 0;
-        let own = on_disk && !e.is_cloud_only() && (special || (!e.is_dir() && has_own_icon(&ext)));
+        // Folders are always drawn with our pictures, whatever their desktop.ini says.
+        let own = on_disk && !e.is_cloud_only() && !e.is_dir() && kinds::has_own_icon(&ext);
         let own = if own {
             path().map(|path| ImageKey::Item { path, px })
         } else {
             None
         };
-        let visual = matches!(
-            FileKind::of(e),
-            FileKind::Image
-                | FileKind::Video
-                | FileKind::Audio
-                | FileKind::Document
-                | FileKind::Other
-        );
-        let thumb = if src.thumbs && on_disk && visual && !e.is_dir() && !ext.is_empty() {
+        let visual = fx_shell::thumbnail::is_supported(&ext);
+        let thumb = if src.thumbs && on_disk && visual && !e.is_dir() {
             path().map(|path| ImageKey::Thumb {
                 path,
                 px,
@@ -127,19 +126,20 @@ impl Row {
         } else {
             None
         };
-        let generic = if e.is_dir() {
-            ImageKey::Folder { px }
+        let pic = if e.is_dir() {
+            let special = path().and_then(|p| src.specials.get(&special_key(&p)));
+            special.copied().unwrap_or(Pic::Folder)
         } else {
-            ImageKey::Ext { ext, px }
+            kinds::picture(&ext)
         };
         let name = display_name(e, src.show_ext).to_owned();
         Self {
             name,
-            dir: e.is_dir(),
             cells: Default::default(),
             thumb,
             own,
-            generic,
+            pic,
+            px,
             laid_out: RefCell::default(),
         }
     }
@@ -192,9 +192,9 @@ impl Row {
                 .as_ref()
                 .map(|r| system::format_time(r.deleted))
                 .unwrap_or_default(),
-            Column::Type => system::type_name(e.ext(), e.is_dir()),
+            Column::Type => kinds::name(e.ext(), e.is_dir()),
             Column::Size if e.is_dir() => String::new(),
-            Column::Size => format::size_kb(e.size),
+            Column::Size => format::size(e.size),
             Column::Folder => match &e.recycle {
                 Some(r) => r.original_dir.display().to_string(),
                 None => e
@@ -207,28 +207,36 @@ impl Row {
         })
     }
 
-    /// The best image that is ready; requests better ones.
-    pub fn paint_icon(&self, p: &Painter, images: &mut ImageCache, rect: Rect, opacity: f32) {
-        let ready = [&self.thumb, &self.own]
-            .into_iter()
-            .flatten()
-            .chain([&self.generic])
-            .find_map(|key| images.get(key).flatten());
-        let Some(tex) = ready else {
-            paint::stand_in(p, rect, self.dir, opacity);
-            return;
-        };
-        let size = tex.resolution_vec2();
-        // Never blown up: an icon of the requested size is then painted pixel by pixel.
-        let ppp = p.pixels_per_point();
-        let scale = (rect.width() / size.x.max(1.0))
-            .min(rect.height() / size.y.max(1.0))
-            .min(1.0 / ppp);
-        let min = rect.center() - size * scale / 2.0;
-        let snap = |v: f32| (v * ppp).round() / ppp;
-        let r = Rect::from_min_size(pos2(snap(min.x), snap(min.y)), size * scale);
-        let uv = Rect::from_min_size(pos2(0.0, 0.0), vec2(1.0, 1.0));
-        p.image(tex.id(), r, uv, Color32::WHITE.gamma_multiply(opacity));
+    /// The best image that is ready; requests better ones. `on_selection`: painted on the strong selection colour.
+    pub fn paint_icon(
+        &self,
+        p: &Painter,
+        images: &mut ImageCache,
+        rect: Rect,
+        opacity: f32,
+        on_selection: bool,
+        theme: &Theme,
+    ) {
+        let thumb = self.thumb.as_ref().and_then(|key| {
+            let tex = images.get(key).flatten()?;
+            Some((tex, images.fade_in(key, p.ctx())))
+        });
+        if thumb.as_ref().is_none_or(|(_, shown)| *shown < 1.0) {
+            let own = self.own.as_ref().and_then(|key| images.get(key).flatten());
+            if let Some(tex) = own {
+                paint::picture(p, &tex, rect, opacity);
+            } else if on_selection {
+                if let Some(tex) = images.picture_on_selection(self.pic, self.px) {
+                    let more = outline_width(self.px) as f32 / p.pixels_per_point();
+                    paint::picture(p, &tex, rect.expand(more), opacity);
+                }
+            } else if let Some(tex) = images.picture(self.pic, self.px) {
+                paint::picture(p, &tex, rect, opacity);
+            }
+        }
+        if let Some((tex, shown)) = thumb {
+            paint::thumbnail(p, &tex, rect, opacity * shown, theme);
+        }
     }
 }
 

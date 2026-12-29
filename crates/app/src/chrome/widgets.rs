@@ -1,10 +1,11 @@
 //! Small building blocks shared by all parts of the chrome.
 use super::icons::{self, Icon};
 use super::theme::Theme;
-use crate::state::{App, ImageCache};
+use crate::pictures::{Pic, outline_width};
+use crate::state::ImageCache;
 use eframe::egui::{
-    self, Align2, Color32, FontId, Galley, Id, Rect, Response, Sense, Stroke, StrokeKind,
-    TextStyle, Ui, WidgetInfo, accesskit::Role, pos2, vec2,
+    self, Align2, Color32, CornerRadius, FontId, Galley, Id, Rect, Response, Sense, Stroke,
+    StrokeKind, TextStyle, Ui, WidgetInfo, accesskit::Role, pos2, vec2,
 };
 use fx_shell::images::ImageKey;
 use std::sync::Arc;
@@ -82,35 +83,57 @@ pub fn line(
     size.x
 }
 
-/// Background of flat buttons and rows.
-pub fn paint_state(ui: &Ui, t: &Theme, rect: Rect, resp: &Response, selected: bool) {
-    let fill = if selected {
-        Some(if resp.hovered() {
-            t.selected.gamma_multiply(1.15)
-        } else {
-            t.selected
-        })
-    } else if resp.is_pointer_button_down_on() {
-        Some(t.selected_inactive)
-    } else if resp.hovered() {
-        Some(t.hover_strong())
-    } else {
-        None
-    };
-    if let Some(fill) = fill {
-        ui.painter().rect_filled(rect, t.radius(), fill);
-    }
+/// 0..=1 for something that fades in and out with `on`; instant when animations are switched off.
+pub fn fade(ui: &Ui, id: Id, on: bool) -> f32 {
+    let time = ui.style().animation_time;
+    let ease = egui::emath::easing::quadratic_out;
+    ui.ctx()
+        .animate_bool_with_time_and_easing(id.with("fade"), on, time, ease)
+}
+
+fn focus_ring(ui: &Ui, t: &Theme, rect: Rect, resp: &Response, radius: CornerRadius) {
     if resp.has_focus() {
-        ui.painter().rect_stroke(
-            rect,
-            t.radius(),
-            Stroke::new(1.5, t.accent),
-            StrokeKind::Inside,
-        );
+        let ring = Stroke::new(1.5, t.accent_text);
+        ui.painter()
+            .rect_stroke(rect, radius, ring, StrokeKind::Inside);
     }
 }
 
-/// Flat square button with a glyph.
+/// Background of rows and tabs: `selected`, or a hover colour that fades.
+pub fn paint_state(ui: &Ui, t: &Theme, rect: Rect, resp: &Response, selected: bool) {
+    let hover = fade(ui, resp.id, resp.hovered() && !selected);
+    if hover > 0.0 {
+        ui.painter()
+            .rect_filled(rect, t.radius(), t.tint().gamma_multiply(hover));
+    }
+    let on = fade(ui, resp.id.with("on"), selected);
+    if on > 0.0 {
+        ui.painter()
+            .rect_filled(rect, t.radius(), t.selected.gamma_multiply(on));
+    }
+    focus_ring(ui, t, rect, resp, t.radius());
+}
+
+/// Background of round buttons.
+pub fn paint_round(ui: &Ui, t: &Theme, rect: Rect, resp: &Response, selected: bool) {
+    let hover = fade(ui, resp.id, resp.hovered() || selected);
+    let radius = CornerRadius::same(PILL);
+    if hover > 0.0 {
+        let down = if resp.is_pointer_button_down_on() || selected {
+            1.5
+        } else {
+            1.0
+        };
+        ui.painter()
+            .rect_filled(rect, radius, t.tint().gamma_multiply(hover * down));
+    }
+    focus_ring(ui, t, rect, resp, radius);
+}
+
+/// Large enough to make every bar and button fully round.
+pub const PILL: u8 = 100;
+
+/// Round button with a glyph.
 pub struct IconButton<'a> {
     pub icon: Icon,
     pub label: &'a str,
@@ -118,6 +141,8 @@ pub struct IconButton<'a> {
     pub enabled: bool,
     pub selected: bool,
     pub size: f32,
+    /// Tooltip that says more than the label.
+    pub tip: Option<&'a str>,
 }
 
 impl<'a> IconButton<'a> {
@@ -128,6 +153,7 @@ impl<'a> IconButton<'a> {
             shortcut: "",
             enabled: true,
             selected: false,
+            tip: None,
             size: 32.0,
         }
     }
@@ -143,23 +169,96 @@ impl<'a> IconButton<'a> {
         self.selected = on;
         self
     }
+    pub fn tip(mut self, text: Option<&'a str>) -> Self {
+        self.tip = text;
+        self
+    }
     pub fn size(mut self, size: f32) -> Self {
         self.size = size;
         self
     }
     pub fn show(self, ui: &mut Ui, t: &Theme) -> Response {
-        let glyph = (self.size * 0.5).clamp(9.0, 16.0);
+        let glyph = (self.size * 0.46).clamp(9.0, 16.0);
         ui.add_enabled_ui(self.enabled, |ui| {
             let (rect, resp) = stable(ui, egui::Vec2::splat(self.size), self.label);
             if ui.is_rect_visible(rect) {
-                paint_state(ui, t, rect, &resp, self.selected);
-                icons::paint(ui.painter(), rect.center(), self.icon, glyph, t.text);
+                paint_round(ui, t, rect, &resp, self.selected);
+                icons::paint(ui.painter(), rect.center(), self.icon, glyph, t.accent_text);
             }
             describe(&resp, Role::Button, self.label);
-            tooltip(resp, self.label, self.shortcut)
+            tooltip(resp, self.tip.unwrap_or(self.label), self.shortcut)
         })
         .inner
     }
+}
+
+/// Round background behind neighbouring buttons.
+pub fn group<R>(ui: &mut Ui, t: &Theme, width: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let height = ui.available_height().min(34.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(PILL), t.field);
+    let inner = rect.shrink2(vec2(GROUP_PAD, 0.0));
+    let builder = egui::UiBuilder::new()
+        .id_salt("group")
+        .max_rect(inner)
+        .layout(egui::Layout::left_to_right(egui::Align::Center));
+    let mut child = ui.new_child(builder);
+    child.spacing_mut().item_spacing.x = 0.0;
+    add(&mut child)
+}
+
+pub const GROUP_PAD: f32 = 5.0;
+
+const SEGMENT: f32 = 40.0;
+
+pub fn segments_width(n: usize) -> f32 {
+    n as f32 * SEGMENT + 6.0
+}
+
+/// One of several choices next to each other, for example the view. Returns the one that was clicked.
+pub fn segments(
+    ui: &mut Ui,
+    t: &Theme,
+    items: &[(Icon, &str, &str)],
+    current: Option<usize>,
+    enabled: bool,
+) -> Option<usize> {
+    const WIDTH: f32 = SEGMENT;
+    let mut clicked = None;
+    let width = segments_width(items.len());
+    let (rect, _) =
+        ui.allocate_exact_size(vec2(width, ui.available_height().min(34.0)), Sense::hover());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(PILL), t.field);
+    ui.add_enabled_ui(enabled, |ui| {
+        for (n, (icon, label, keys)) in items.iter().enumerate() {
+            let min = rect.min + vec2(3.0 + n as f32 * WIDTH, 3.0);
+            let r = Rect::from_min_size(min, vec2(WIDTH, rect.height() - 6.0));
+            let id = ui.make_persistent_id(("segment", label));
+            let resp = ui.interact(r, id, Sense::click());
+            let on = fade(ui, id.with("on"), enabled && current == Some(n));
+            if on > 0.0 {
+                let fill = t.accent_text.gamma_multiply(on);
+                ui.painter().rect_filled(r, CornerRadius::same(PILL), fill);
+            } else {
+                paint_round(ui, t, r, &resp, false);
+            }
+            focus_ring(ui, t, r, &resp, CornerRadius::same(PILL));
+            let ink = if on > 0.5 {
+                t.on_accent_text
+            } else {
+                t.text_dim
+            };
+            icons::paint(ui.painter(), r.center(), *icon, 14.0, ink);
+            describe_selected(&resp, Role::RadioButton, current == Some(n), label);
+            if resp.clicked() {
+                clicked = Some(n);
+            }
+            tooltip(resp, label, keys);
+        }
+    });
+    clicked
 }
 
 /// A button whose identity depends on its label only, not on how many widgets come before it: an open menu or the keyboard
@@ -193,7 +292,7 @@ pub fn spinner(ui: &mut Ui, t: &Theme) -> Response {
         let points = (0..=16)
             .map(|n| rect.center() + egui::Vec2::angled(start + n as f32 * 0.28) * 7.0)
             .collect();
-        ui.painter().line(points, Stroke::new(2.0, t.accent));
+        ui.painter().line(points, Stroke::new(2.0, t.accent_text));
         animate(ui.ctx());
     }
     resp.widget_info(|| WidgetInfo::labeled(Role::ProgressIndicator, true, "Loading"));
@@ -203,8 +302,8 @@ pub fn spinner(ui: &mut Ui, t: &Theme) -> Response {
 /// Thin progress bar; a wandering block while the share is unknown.
 pub fn progress(ui: &mut Ui, t: &Theme, share: Option<f32>, moving: bool) {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
-    let r = egui::CornerRadius::same(3);
-    ui.painter().rect_filled(rect, r, track(t));
+    let r = CornerRadius::same(3);
+    ui.painter().rect_filled(rect, r, t.track());
     let (from, width) = match share {
         Some(s) => (0.0, rect.width() * s.clamp(0.0, 1.0)),
         None => {
@@ -226,7 +325,7 @@ pub fn progress(ui: &mut Ui, t: &Theme, share: Option<f32>, moving: bool) {
     if width > 0.0 {
         let fill = Rect::from_min_size(rect.min + vec2(from, 0.0), vec2(width, rect.height()));
         ui.painter()
-            .rect_filled(fill, r, if moving { t.accent } else { t.text_dim });
+            .rect_filled(fill, r, if moving { t.accent_text } else { t.text_dim });
     }
     let value = f64::from(share.unwrap_or(0.0)) * 100.0;
     resp.widget_info(|| {
@@ -234,10 +333,6 @@ pub fn progress(ui: &mut Ui, t: &Theme, share: Option<f32>, moving: bool) {
         info.value = Some(value);
         info
     });
-}
-
-fn track(t: &Theme) -> Color32 {
-    Color32::from_gray(if t.dark { 72 } else { 208 })
 }
 
 pub fn tooltip(resp: Response, label: &str, shortcut: &str) -> Response {
@@ -251,7 +346,7 @@ pub fn tooltip(resp: Response, label: &str, shortcut: &str) -> Response {
         .on_hover_text(text)
 }
 
-/// Flat button with a glyph and a caption, optionally with a drop-down arrow.
+/// Round button with a glyph and a caption, optionally with a drop-down arrow.
 pub struct TextButton<'a> {
     pub icon: Option<Icon>,
     pub text: &'a str,
@@ -259,59 +354,72 @@ pub struct TextButton<'a> {
     pub shortcut: &'a str,
     pub enabled: bool,
     pub arrow: bool,
+    /// Filled with the accent colour.
+    pub primary: bool,
 }
 
 impl TextButton<'_> {
+    fn font(&self, ui: &Ui) -> FontId {
+        if self.primary {
+            super::fonts::medium(13.5)
+        } else {
+            body(ui)
+        }
+    }
     pub fn width(&self, ui: &Ui) -> f32 {
-        let icon = if self.icon.is_some() { 24.0 } else { 0.0 };
+        let icon = if self.icon.is_some() { 23.0 } else { 0.0 };
         let arrow = if self.arrow { 16.0 } else { 0.0 };
-        18.0 + icon + text_width(ui, self.text, body(ui)) + arrow
+        34.0 + icon + text_width(ui, self.text, self.font(ui)) + arrow
     }
     pub fn show(self, ui: &mut Ui, t: &Theme, height: f32) -> Response {
         let width = self.width(ui);
+        let font = self.font(ui);
         ui.add_enabled_ui(self.enabled, |ui| {
             let (rect, resp) = stable(ui, vec2(width, height), self.text);
             if ui.is_rect_visible(rect) {
-                paint_state(ui, t, rect, &resp, false);
-                let mut x = rect.left() + 9.0;
-                if let Some(icon) = self.icon {
-                    icons::paint(
-                        ui.painter(),
-                        pos2(x + 8.0, rect.center().y),
-                        icon,
-                        15.0,
-                        t.text,
-                    );
-                    x += 24.0;
+                let radius = CornerRadius::same(PILL);
+                let (fill, ink, mark) = if self.primary {
+                    (t.accent, t.on_accent, t.on_accent)
+                } else {
+                    (t.field, t.text, t.accent_text)
+                };
+                ui.painter().rect_filled(rect, radius, fill);
+                if self.primary {
+                    // Slightly lighter under the pointer.
+                    let hover = fade(ui, resp.id, resp.hovered());
+                    let light = t.on_accent.gamma_multiply(0.12 * hover);
+                    ui.painter().rect_filled(rect, radius, light);
+                    if resp.has_focus() {
+                        let ring = Stroke::new(1.5, t.accent_text);
+                        ui.painter().rect_stroke(
+                            rect.expand(2.0),
+                            radius,
+                            ring,
+                            StrokeKind::Inside,
+                        );
+                    }
+                } else {
+                    paint_round(ui, t, rect, &resp, false);
                 }
-                line(
-                    ui,
-                    pos2(x, rect.center().y),
-                    self.text,
-                    body(ui),
-                    t.text,
-                    f32::INFINITY,
-                );
+                let y = rect.center().y;
+                let mut x = rect.left() + 17.0;
+                if let Some(icon) = self.icon {
+                    icons::paint(ui.painter(), pos2(x + 7.0, y), icon, 14.0, mark);
+                    x += 23.0;
+                }
+                line(ui, pos2(x, y), self.text, font, ink, f32::INFINITY);
                 if self.arrow {
-                    icons::paint(
-                        ui.painter(),
-                        pos2(rect.right() - 12.0, rect.center().y),
-                        Icon::ChevronDown,
-                        8.0,
-                        t.text_dim,
-                    );
+                    let at = pos2(rect.right() - 18.0, y);
+                    icons::paint(ui.painter(), at, Icon::ChevronDown, 8.0, ink);
                 }
             }
             describe(&resp, Role::Button, self.text);
-            tooltip(
-                resp,
-                if self.tip.is_empty() {
-                    self.text
-                } else {
-                    self.tip
-                },
-                self.shortcut,
-            )
+            let tip = if self.tip.is_empty() {
+                self.text
+            } else {
+                self.tip
+            };
+            tooltip(resp, tip, self.shortcut)
         })
         .inner
     }
@@ -323,6 +431,9 @@ pub enum Mark {
     Check(bool),
     Radio(bool),
 }
+
+/// Height of a menu entry.
+pub const MENU_ROW: f32 = 32.0;
 
 /// A row of a menu: glyph, caption, shortcut or sub-menu arrow.
 pub struct MenuItem<'a> {
@@ -372,60 +483,55 @@ impl<'a> MenuItem<'a> {
             text_width(ui, self.shortcut, small(ui)) + 24.0
         };
         let arrow_w = if self.arrow { 20.0 } else { 0.0 };
-        let wanted = (34.0 + text_w + hint_w + arrow_w + 12.0).min(420.0);
+        let wanted = (36.0 + text_w + hint_w + arrow_w + 14.0).min(440.0);
         let width = if ui.is_sizing_pass() {
             wanted
         } else {
             wanted.max(ui.available_width().min(460.0))
         };
-        let height = t.row_height.max(24.0) + 2.0;
+        let height = MENU_ROW;
         ui.add_enabled_ui(self.enabled, |ui| {
             let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
             if ui.is_rect_visible(rect) {
-                paint_state(ui, t, rect, &resp, false);
+                // The entry under the pointer or with the keyboard focus is filled, as in any menu.
+                let on = resp.hovered() || resp.has_focus();
+                if on {
+                    ui.painter().rect_filled(rect, t.radius(), t.selected);
+                }
                 let y = rect.center().y;
-                let color = if self.danger { t.danger } else { t.text };
-                let glyph = pos2(rect.left() + 16.0, y);
+                let pick = |normal| if on { t.on_accent } else { normal };
+                let color = pick(if self.danger { t.danger } else { t.text });
+                let mark = pick(if self.danger { t.danger } else { t.accent_text });
+                let glyph = pos2(rect.left() + 17.0, y);
                 match self.mark {
-                    Mark::Check(true) => {
-                        icons::paint(ui.painter(), glyph, Icon::Check, 12.0, t.accent)
-                    }
+                    Mark::Check(true) => icons::paint(ui.painter(), glyph, Icon::Check, 12.0, mark),
                     Mark::Radio(true) => {
-                        ui.painter().circle_filled(glyph, 3.0, t.accent);
+                        ui.painter().circle_filled(glyph, 3.0, mark);
                     }
                     _ => {
                         if let Some(icon) = self.icon {
-                            icons::paint(ui.painter(), glyph, icon, 15.0, color);
+                            icons::paint(ui.painter(), glyph, icon, 15.0, mark);
                         }
                     }
                 }
-                let room = rect.width() - 34.0 - hint_w - arrow_w - 8.0;
+                let room = rect.width() - 36.0 - hint_w - arrow_w - 8.0;
                 line(
                     ui,
-                    pos2(rect.left() + 34.0, y),
+                    pos2(rect.left() + 36.0, y),
                     self.text,
                     font,
                     color,
                     room,
                 );
+                let faint = pick(t.text_faint);
                 if !self.shortcut.is_empty() {
-                    let right = pos2(rect.right() - 10.0, y);
-                    ui.painter().text(
-                        right,
-                        Align2::RIGHT_CENTER,
-                        self.shortcut,
-                        small(ui),
-                        t.text_dim,
-                    );
+                    let right = pos2(rect.right() - 12.0, y);
+                    ui.painter()
+                        .text(right, Align2::RIGHT_CENTER, self.shortcut, small(ui), faint);
                 }
                 if self.arrow {
-                    icons::paint(
-                        ui.painter(),
-                        pos2(rect.right() - 12.0, y),
-                        Icon::ChevronRight,
-                        9.0,
-                        t.text_dim,
-                    );
+                    let at = pos2(rect.right() - 13.0, y);
+                    icons::paint(ui.painter(), at, Icon::ChevronRight, 9.0, faint);
                 }
             }
             match self.mark {
@@ -456,44 +562,33 @@ pub fn menu_separator(ui: &mut Ui, t: &Theme) {
     };
     let (rect, _) = ui.allocate_exact_size(vec2(width, 7.0), Sense::hover());
     ui.painter()
-        .hline(rect.x_range(), rect.center().y, Stroke::new(1.0, t.border));
+        .hline(rect.x_range(), rect.center().y, Stroke::new(1.0, t.line));
 }
 
-/// Shell image if it is ready, else a glyph in the same place.
-pub fn image(
-    ui: &Ui,
-    images: &mut ImageCache,
-    rect: Rect,
-    key: &ImageKey,
-    fallback: Icon,
-    color: Color32,
-) {
+/// One of our own pictures, exactly as large as `rect`.
+pub fn picture(ui: &Ui, images: &mut ImageCache, rect: Rect, pic: Pic) {
+    if let Some(tex) = images.picture(pic, px(ui, rect.height())) {
+        draw_texture(ui, &tex, rect);
+    }
+}
+
+/// The same on the selection colour.
+pub fn picture_on_selection(ui: &Ui, images: &mut ImageCache, rect: Rect, pic: Pic) {
+    let edge = px(ui, rect.height());
+    if let Some(tex) = images.picture_on_selection(pic, edge) {
+        let more = outline_width(edge) as f32 / ui.pixels_per_point();
+        draw_texture(ui, &tex, rect.expand(more));
+    }
+}
+
+/// Picture of a file or of what the shell has for it; ours until that is there.
+pub fn file_image(ui: &Ui, images: &mut ImageCache, rect: Rect, key: &ImageKey, ours: Pic) {
     match images.get(key) {
         Some(Some(tex)) => {
             draw_texture(ui, &tex, rect);
         }
-        Some(None) => icons::paint(
-            ui.painter(),
-            rect.center(),
-            fallback,
-            rect.height() * 0.9,
-            color,
-        ),
-        None => {}
+        _ => picture(ui, images, rect, ours),
     }
-}
-
-/// Like `image`, for icons that stay the same for days: they are remembered for the next start.
-pub fn lasting_image(
-    ui: &Ui,
-    app: &mut App,
-    rect: Rect,
-    key: &ImageKey,
-    fallback: Icon,
-    color: Color32,
-) {
-    app.images.mark_lasting(key);
-    image(ui, &mut app.images, rect, key, fallback, color);
 }
 
 /// Centred in `rect`, keeping the aspect ratio, never enlarged beyond its physical size, aligned to physical pixels.
@@ -523,18 +618,20 @@ pub fn px(ui: &Ui, points: f32) -> u32 {
         .clamp(8.0, 2048.0) as u32
 }
 
-/// Disk usage; turns red when nearly full.
-pub fn usage_bar(ui: &Ui, t: &Theme, rect: Rect, used: f32) {
+/// Disk usage; changes its colour when nearly full. `on_selection`: painted on the selection colour.
+pub fn usage_bar(ui: &Ui, t: &Theme, rect: Rect, used: f32, on_selection: bool) {
     let used = used.clamp(0.0, 1.0);
-    let r = egui::CornerRadius::same((rect.height() / 2.0) as u8);
-    ui.painter().rect_filled(rect, r, track(t));
+    let r = CornerRadius::same(PILL);
+    let (track, fill) = match (on_selection, used > 0.9) {
+        (true, _) => (t.on_accent.gamma_multiply(0.3), t.on_accent),
+        (_, true) => (t.track(), t.warning),
+        _ => (t.track(), t.accent_text),
+    };
+    ui.painter().rect_filled(rect, r, track);
     if used > 0.0 {
-        let fill = Rect::from_min_size(
-            rect.min,
-            vec2((rect.width() * used).max(rect.height()), rect.height()),
-        );
-        ui.painter()
-            .rect_filled(fill, r, if used > 0.9 { t.danger } else { t.accent });
+        let width = (rect.width() * used).max(rect.height());
+        let bar = Rect::from_min_size(rect.min, vec2(width, rect.height()));
+        ui.painter().rect_filled(bar, r, fill);
     }
 }
 
@@ -544,12 +641,7 @@ pub fn primary_button(ui: &mut Ui, t: &Theme, text: &str, enabled: bool) -> Resp
 }
 
 pub fn danger_button(ui: &mut Ui, t: &Theme, text: &str, enabled: bool) -> Response {
-    let ink = if t.dark {
-        Color32::BLACK
-    } else {
-        Color32::WHITE
-    };
-    dialog_button(ui, text, enabled, Some((t.danger, ink)))
+    dialog_button(ui, text, enabled, Some((t.danger, t.on_danger)))
 }
 
 pub fn plain_button(ui: &mut Ui, text: &str, enabled: bool) -> Response {
@@ -566,7 +658,9 @@ fn dialog_button(
     if let Some((_, ink)) = colors {
         rich = rich.color(ink);
     }
-    let mut button = egui::Button::new(rich).min_size(vec2(96.0, 30.0));
+    let mut button = egui::Button::new(rich)
+        .min_size(vec2(92.0, 34.0))
+        .corner_radius(PILL);
     if let Some((fill, _)) = colors {
         button = button.fill(fill);
     }
@@ -575,8 +669,8 @@ fn dialog_button(
         let ring = resp.rect.expand(2.0);
         ui.painter().rect_stroke(
             ring,
-            egui::CornerRadius::same(6),
-            Stroke::new(1.5, ui.visuals().text_color()),
+            CornerRadius::same(PILL),
+            Stroke::new(1.5, ui.visuals().selection.stroke.color),
             StrokeKind::Inside,
         );
     }
@@ -586,20 +680,11 @@ fn dialog_button(
 
 /// Clickable rounded tag.
 pub fn chip(ui: &mut Ui, t: &Theme, text: &str, tip: &str) -> Response {
-    let width = text_width(ui, text, small(ui)) + 18.0;
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, 22.0), Sense::click());
-    let fill = if resp.hovered() {
-        t.hover_strong()
-    } else {
-        t.panel
-    };
-    ui.painter().rect(
-        rect,
-        egui::CornerRadius::same(11),
-        fill,
-        Stroke::new(1.0, t.border),
-        StrokeKind::Inside,
-    );
+    let width = text_width(ui, text, small(ui)) + 22.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 26.0), Sense::click());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(PILL), t.field);
+    paint_round(ui, t, rect, &resp, false);
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
@@ -616,8 +701,8 @@ pub fn section(ui: &mut Ui, t: &Theme, text: &str) {
     ui.add_space(6.0);
     ui.label(
         egui::RichText::new(text)
-            .font(super::fonts::medium(14.0))
-            .color(t.text),
+            .font(super::fonts::medium(11.5))
+            .color(t.text_faint),
     );
     ui.add_space(2.0);
 }
@@ -638,6 +723,83 @@ pub fn short_path(path: &str, max_chars: usize) -> String {
         .skip(count - (max_chars - max_chars / 3 - 1))
         .collect();
     format!("{head}…{tail}")
+}
+
+/// Square with a tick (`round`: a dot) and a caption. Returns true when it was clicked.
+fn choice(ui: &mut Ui, t: &Theme, on: bool, mixed: bool, round: bool, text: &str) -> Response {
+    const BOX: f32 = 18.0;
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), body(ui), t.text);
+    // Some air at the end keeps neighbours in a row apart.
+    let size = vec2(BOX + 9.0 + galley.size().x + 10.0, 26.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let role = if round {
+        Role::RadioButton
+    } else {
+        Role::CheckBox
+    };
+    describe_selected(&resp, role, on, text);
+    if !ui.is_rect_visible(rect) {
+        return resp;
+    }
+    let square = Rect::from_center_size(
+        pos2(rect.left() + BOX / 2.0, rect.center().y),
+        egui::Vec2::splat(BOX),
+    );
+    let radius = CornerRadius::same(if round { PILL } else { 5 });
+    let p = ui.painter();
+    let filled = on || mixed;
+    let edge = if resp.has_focus() {
+        Stroke::new(1.5, if filled { t.text } else { t.accent_text })
+    } else if filled {
+        Stroke::NONE
+    } else if resp.hovered() {
+        Stroke::new(1.0, t.text)
+    } else {
+        Stroke::new(1.0, t.text_faint)
+    };
+    let fill = if filled { t.accent } else { t.field };
+    p.rect(square, radius, fill, edge, StrokeKind::Inside);
+    let c = square.center();
+    if mixed {
+        p.hline(c.x - 4.0..=c.x + 4.0, c.y, Stroke::new(2.0, t.on_accent));
+    } else if on && round {
+        p.circle_filled(c, 3.5, t.on_accent);
+    } else if on {
+        icons::paint(p, c, Icon::Check, 11.0, t.on_accent);
+    }
+    let at = pos2(
+        square.right() + 9.0,
+        rect.center().y - galley.size().y / 2.0,
+    );
+    p.galley(at, galley, t.text);
+    resp
+}
+
+pub fn check(ui: &mut Ui, t: &Theme, on: &mut bool, text: &str) -> Response {
+    let mut resp = choice(ui, t, *on, false, false, text);
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    resp
+}
+
+/// Check box for several things that do not agree; a click switches all of them on.
+pub fn check_mixed(ui: &mut Ui, t: &Theme, on: &mut bool, mixed: bool, text: &str) -> Response {
+    let mut resp = choice(ui, t, *on, mixed, false, text);
+    if resp.clicked() {
+        *on = mixed || !*on;
+        resp.mark_changed();
+    }
+    resp
+}
+
+pub fn radio<V: PartialEq>(ui: &mut Ui, t: &Theme, now: &mut V, value: V, text: &str) {
+    if choice(ui, t, *now == value, false, true, text).clicked() {
+        *now = value;
+    }
 }
 
 #[cfg(test)]

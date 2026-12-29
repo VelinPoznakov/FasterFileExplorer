@@ -5,12 +5,12 @@ use super::ops::{self, Kind, OpInner, background, toast, try_in_background};
 use super::pool;
 use super::transfer::{self, Transfer, archive_selection, target_folder, what};
 use super::util::{pos_of, recount};
-use super::{PanesState, Then, details, input, merge, nav, rename, sync};
+use super::{PanesState, Then, details, input, merge, nav, rename, sync, temps, undoing};
 use crate::state::{App, LoadState, Pane};
 use crate::{Action, chrome};
 use eframe::egui;
 use fx_core::Location;
-use fx_core::entry::ATTR_HIDDEN;
+use fx_core::entry::{ATTR_HIDDEN, ATTR_READONLY};
 use fx_core::ops::{OpRecord, OpRequest};
 use fx_core::rename::unique_name;
 use fx_core::settings::Settings;
@@ -24,9 +24,26 @@ const MAX_OPEN: usize = 15;
 pub fn handle(ctx: &egui::Context, app: &mut App, action: Action) -> Option<Action> {
     let id = app.pane().id;
     let pane = app.pane_mut();
-    // "Select all, then ..." in a folder that is still being read means all of it.
-    if pane.inner.all && pane.inner.load.is_some() && uses_selection(&action) {
-        pane.inner.deferred.push(action);
+    // Everything is selected, but not everything is there yet. What happens concerns the items listed at this moment.
+    let growing = pane.inner.all && pane.inner.load.is_some() && uses_selection(&action);
+    if growing && pane.selection.is_empty() {
+        app.push(Action::Toast {
+            text: "The list is still being read, and there is nothing in it yet. Try again in a moment.".into(),
+            error: false,
+        });
+        return None;
+    }
+    // What a menu, a dialog or this action is about must stay what it is.
+    let menu = matches!(
+        action,
+        Action::ContextMenu { .. } | Action::NativeMenu { .. } | Action::ShowPalette
+    );
+    if menu || uses_selection(&action) || matches!(action, Action::SetFilter(_)) {
+        pane.inner.user_moved();
+        // Used now; items that arrive later are not meant any more.
+        pane.inner.all &= !uses_selection(&action);
+    }
+    if growing && partial(app, &action) {
         return None;
     }
     match action {
@@ -46,6 +63,11 @@ pub fn handle(ctx: &egui::Context, app: &mut App, action: Action) -> Option<Acti
         Action::OpenTerminal => open_terminal(app),
         Action::Properties => properties(app),
         Action::Cut => transfer::copy(app, true),
+        Action::CutConfirmed(paths) => transfer::cut(app, &paths),
+        Action::ShowKept(dir) => {
+            temps::acknowledge(&dir);
+            new_tab(app, Location::Folder(dir), true);
+        }
         Action::Copy => transfer::copy(app, false),
         Action::Paste => transfer::paste(app),
         Action::PasteShortcut => transfer::paste_shortcut(app),
@@ -77,33 +99,22 @@ pub fn handle(ctx: &egui::Context, app: &mut App, action: Action) -> Option<Acti
         Action::RestoreSelection => restore(app, false),
         Action::RestoreAll => restore(app, true),
         Action::EmptyRecycleBinConfirmed => {
-            ops::start(
-                app,
-                "Empty Recycle Bin".into(),
-                OpRequest::EmptyRecycleBin,
-                OpInner::default(),
-            );
+            let label = "Empty Recycle Bin".to_owned();
+            let then: ops::Finish = Box::new(|app, outcome| {
+                if outcome.errors.is_empty() && !outcome.aborted {
+                    app.undo.bin_emptied("Empty Recycle Bin".into());
+                }
+            });
+            let inner = OpInner {
+                then: Some(then),
+                ..Default::default()
+            };
+            ops::start(app, label, OpRequest::EmptyRecycleBin, inner);
         }
-        Action::Undo => {
-            if let Some(e) = app.undo.pop_undo() {
-                let inner = OpInner {
-                    kind: Kind::Undo,
-                    entry: Some(e.clone()),
-                    ..OpInner::for_pane(id)
-                };
-                ops::start(app, e.label, e.undo, inner);
-            }
-        }
-        Action::Redo => {
-            if let Some(e) = app.undo.pop_redo() {
-                let inner = OpInner {
-                    kind: Kind::Redo,
-                    entry: Some(e.clone()),
-                    ..OpInner::for_pane(id)
-                };
-                ops::start(app, e.label, e.redo, inner);
-            }
-        }
+        Action::Undo => undoing::request(app, false, None),
+        Action::UndoOperation(id) => undoing::request(app, false, Some(id)),
+        Action::UndoConfirmed(yes) => undoing::answer(app, yes),
+        Action::Redo => undoing::request(app, true, None),
         Action::RunOp { label, request } => ops::start(app, label, request, OpInner::for_pane(id)),
         Action::SelectAll => {
             let pane = app.pane_mut();
@@ -253,40 +264,69 @@ fn open_path(app: &mut App, pane: u64, path: PathBuf) {
     });
 }
 
-/// Programs can't read inside a .zip: open a temporary copy, as Explorer does.
+/// Programs can't read inside a .zip: open a temporary copy. Changes to it would never get back into the archive, so it is
+/// read-only, and the user is told.
 fn open_from_archive(app: &mut App, zip: PathBuf, item: String) {
     background(app, move || {
-        let unique = format!("{}-{}", std::process::id(), fx_core::format::now_filetime());
-        let dir = std::env::temp_dir().join("FasterFileExplorer").join(unique);
-        if let Err(e) = std::fs::create_dir_all(&dir) {
-            return Some(Box::new(move |_, app| {
-                app.push(toast(format!("Could not create a temporary folder: {e}")))
-            }));
-        }
+        let temp = match temps::create(&temps::base()) {
+            Ok(temp) => temp,
+            Err(e) => {
+                let text = format!("Could not create a temporary folder: {e}");
+                return Some(Box::new(move |_, app| app.push(toast(text))));
+            }
+        };
         Some(Box::new(move |_, app| {
+            let dir = temp.dir().to_path_buf();
             let label = format!("Open {}", item.rsplit('/').next().unwrap_or(&item));
-            let then = Box::new(|app: &mut App, outcome: &fx_core::ops::OpOutcome| {
-                if let Some(OpRecord::Created { path }) = outcome.records.first() {
-                    let path = path.clone();
-                    let open = app.panes.engine.open.clone();
-                    try_in_background(app, move || open(&path));
+            let archive = what(&[&zip]);
+            let then: ops::Finish = Box::new(move |app, outcome| match outcome.records.first() {
+                Some(OpRecord::Created { path }) => {
+                    open_read_only(app, temp, path.clone(), archive)
                 }
+                _ => app.panes.temps.add(temp),
             });
             let inner = OpInner {
                 kind: Kind::Quiet,
                 then: Some(then),
                 ..Default::default()
             };
+            let entries = Some(vec![item]);
             ops::start(
                 app,
                 label,
                 OpRequest::Extract {
                     zip,
                     dest_dir: dir,
-                    entries: Some(vec![item]),
+                    entries,
                 },
                 inner,
             );
+        }))
+    });
+}
+
+fn open_read_only(app: &App, mut temp: temps::Temp, path: PathBuf, archive: String) {
+    let open = app.panes.engine.open.clone();
+    background(app, move || {
+        let ready = launch::set_attributes(&path, ATTR_READONLY, 0)
+            .and_then(|()| temp.note(&path).map_err(|e| e.to_string()));
+        if let Err(e) = ready {
+            // Better not at all than a copy in which work gets lost.
+            let text = format!("Could not open a read-only copy from {archive}: {e}");
+            return Some(Box::new(move |_, app| app.push(toast(text))));
+        }
+        let result = open(&path);
+        Some(Box::new(move |_, app| {
+            app.panes.temps.add(temp);
+            app.push(match result {
+                Ok(()) => Action::Toast {
+                    text: format!(
+                        "Opened a read-only copy from {archive}. Extract it to make changes."
+                    ),
+                    error: false,
+                },
+                Err(e) => toast(e),
+            });
         }))
     });
 }
@@ -508,6 +548,68 @@ fn delete(app: &mut App, permanent: bool) {
     }
 }
 
+/// Actions on everything in a list that is still growing. Those that take items away ask first, naming the exact number;
+/// for others a hint will do. Returns true if the action has been dealt with.
+fn partial(app: &mut App, action: &Action) -> bool {
+    let bin = *app.pane().location() == Location::RecycleBin;
+    let removes = matches!(action, Action::Delete | Action::Cut | Action::MoveTo(_)) && !bin;
+    let paths = if removes {
+        ordinary_selection(app)
+    } else {
+        Vec::new()
+    };
+    let count = app.pane().selection.len();
+    if removes && !paths.is_empty() {
+        let (verb, then) = match action {
+            Action::Delete => (
+                "Delete",
+                Action::DeleteConfirmed {
+                    paths,
+                    permanent: false,
+                },
+            ),
+            Action::Cut => ("Cut", Action::CutConfirmed(paths)),
+            Action::MoveTo(dest) => {
+                let action = DropAction::Move;
+                (
+                    "Move",
+                    Action::Drop {
+                        paths,
+                        dest: dest.clone(),
+                        action,
+                    },
+                )
+            }
+            _ => return false,
+        };
+        let verb = verb.to_owned();
+        app.push(Action::ConfirmPartial {
+            verb,
+            count,
+            then: Box::new(then),
+        });
+        return true;
+    }
+    // These show themselves what they are about.
+    let obvious = matches!(
+        action,
+        Action::InvertSelection
+            | Action::Rename
+            | Action::DeletePermanently
+            | Action::Delete
+            | Action::OpenSelection
+            | Action::OpenSelectionNewTab
+            | Action::Properties
+    );
+    if !obvious && count > 0 {
+        let count = fx_core::format::count(count as u64);
+        let text =
+            format!("The list is still growing. Only the {count} items found so far are included.");
+        app.push(Action::Toast { text, error: false });
+    }
+    false
+}
+
 fn run_delete(app: &mut App, paths: Vec<PathBuf>, permanent: bool) {
     if paths.is_empty() {
         return;
@@ -715,10 +817,10 @@ fn toggle_hidden(app: &mut App) {
         .iter()
         .filter_map(|i| pane.entries.get(i as usize))
         .all(|e| e.is_hidden());
-    let (set, clear) = if all_hidden {
-        (0, ATTR_HIDDEN)
+    let (set, clear, verb) = if all_hidden {
+        (0, ATTR_HIDDEN, "Show")
     } else {
-        (ATTR_HIDDEN, 0)
+        (ATTR_HIDDEN, 0, "Hide")
     };
     background(app, move || {
         let error = paths
@@ -727,8 +829,9 @@ fn toggle_hidden(app: &mut App) {
             .next();
         Some(Box::new(move |_, app| {
             ops::touch_paths(app, paths.iter());
-            if let Some(e) = error {
-                app.push(toast(e));
+            match error {
+                Some(e) => app.push(toast(e)),
+                None => app.undo.barrier(format!("{verb} {}", what(&paths))),
             }
         }))
     });

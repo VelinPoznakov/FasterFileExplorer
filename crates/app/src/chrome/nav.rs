@@ -1,5 +1,6 @@
 //! Navigation row: back / forward / up / refresh, breadcrumbs or address edit, search box.
 use super::address;
+use super::fonts::medium;
 use super::icons::{self, Icon};
 use super::search;
 use super::theme::Theme;
@@ -25,10 +26,11 @@ pub struct ChildMenu {
 
 pub fn show(ui: &mut Ui, app: &mut App) {
     let t = app.chrome.theme;
-    let height = if app.settings.compact { 36.0 } else { 44.0 };
+    let compact = app.settings.compact;
+    let (height, size) = if compact { (42.0, 32.0) } else { (52.0, 36.0) };
     let frame = egui::Frame::new()
-        .fill(t.panel)
-        .inner_margin(egui::Margin::symmetric(8, 0));
+        .fill(t.bg)
+        .inner_margin(egui::Margin::symmetric(14, 0));
     egui::Panel::top("chrome-nav")
         .exact_size(height)
         .resizable(false)
@@ -36,8 +38,7 @@ pub fn show(ui: &mut Ui, app: &mut App) {
         .frame(frame)
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 3.0;
-                let size = height - 12.0;
+                ui.spacing_mut().item_spacing.x = 4.0;
                 let (back, forward, up) = {
                     let h = &app.pane().history;
                     (
@@ -46,19 +47,20 @@ pub fn show(ui: &mut Ui, app: &mut App) {
                         app.pane().location().parent().is_some(),
                     )
                 };
-                let resp = IconButton::new(Icon::Back, "Back")
+                let round = size - 2.0;
+                let resp = IconButton::new(Icon::ChevronLeft, "Back")
                     .shortcut("Alt+Left")
                     .enabled(back)
-                    .size(size)
+                    .size(round)
                     .show(ui, &t);
                 history_menu(ui, app, &t, &resp, true);
                 if resp.clicked() {
                     app.push(Action::Back);
                 }
-                let resp = IconButton::new(Icon::Forward, "Forward")
+                let resp = IconButton::new(Icon::ChevronRight, "Forward")
                     .shortcut("Alt+Right")
                     .enabled(forward)
-                    .size(size)
+                    .size(round)
                     .show(ui, &t);
                 history_menu(ui, app, &t, &resp, false);
                 if resp.clicked() {
@@ -67,30 +69,23 @@ pub fn show(ui: &mut Ui, app: &mut App) {
                 if IconButton::new(Icon::Up, "Up")
                     .shortcut("Alt+Up")
                     .enabled(up)
-                    .size(size)
+                    .size(round)
                     .show(ui, &t)
                     .clicked()
                 {
                     app.push(Action::Up);
                 }
-                if IconButton::new(Icon::Refresh, "Refresh")
-                    .shortcut("F5")
-                    .size(size)
-                    .show(ui, &t)
-                    .clicked()
-                {
-                    app.push(Action::Refresh);
-                }
+                ui.add_space(4.0);
                 let room = ui.available_width();
-                let search_w = (room * 0.3).clamp(90.0, 300.0);
-                let address_w = (room - search_w - 8.0).max(60.0);
+                let search_w = (room * 0.32).clamp(96.0, 240.0);
+                let address_w = (room - search_w - 10.0).max(60.0);
                 let (rect, _) = ui.allocate_exact_size(vec2(address_w, size), Sense::hover());
                 if app.chrome.address.is_editing() {
                     address::show(ui, app, rect);
                 } else {
                     crumbs(ui, app, &t, rect);
                 }
-                ui.add_space(5.0);
+                ui.add_space(2.0);
                 let (rect, _) = ui.allocate_exact_size(
                     vec2(ui.available_width().max(60.0), size),
                     Sense::hover(),
@@ -98,6 +93,17 @@ pub fn show(ui: &mut Ui, app: &mut App) {
                 search::show(ui, app, rect);
             });
         });
+}
+
+/// Round field; the ring shows where the keyboard goes.
+pub fn paint_field(ui: &Ui, t: &Theme, rect: Rect, focused: bool) {
+    let radius = widgets::PILL;
+    ui.painter().rect_filled(rect, radius, t.field);
+    if focused {
+        let ring = Stroke::new(1.5, t.accent_text);
+        ui.painter()
+            .rect_stroke(rect, radius, ring, StrokeKind::Inside);
+    }
 }
 
 /// Right click or a long press on back/forward lists where it would lead.
@@ -150,18 +156,7 @@ const CHEVRON: f32 = 18.0;
 
 fn crumbs(ui: &mut Ui, app: &mut App, t: &Theme, rect: Rect) {
     let field = ui.interact(rect, Id::unique("address-field"), Sense::click());
-    let border = if field.hovered() {
-        t.text_dim
-    } else {
-        t.border
-    };
-    ui.painter().rect(
-        rect,
-        t.radius(),
-        t.field,
-        Stroke::new(1.0, border),
-        StrokeKind::Inside,
-    );
+    paint_field(ui, t, rect, field.has_focus());
     widgets::describe(&field, Role::Button, "Address, click to edit");
     if field.clicked() {
         app.push(Action::FocusAddress);
@@ -169,17 +164,35 @@ fn crumbs(ui: &mut Ui, app: &mut App, t: &Theme, rect: Rect) {
     let loc = app.pane().location().clone();
     address_menu(app, t, &field, &loc);
 
+    // At the end of the field, like in a browser.
+    let r = Rect::from_center_size(
+        pos2(rect.right() - 19.0, rect.center().y),
+        egui::Vec2::splat(rect.height() - 8.0),
+    );
+    let refresh = ui.interact(r, Id::unique("refresh"), Sense::click());
+    widgets::paint_round(ui, t, r, &refresh, false);
+    icons::paint(ui.painter(), r.center(), Icon::Refresh, 12.0, t.text_dim);
+    widgets::describe(&refresh, Role::Button, "Refresh");
+    if refresh.clicked() {
+        app.push(Action::Refresh);
+    }
+    widgets::tooltip(refresh, "Refresh", "F5");
+    let end = r.left();
+
     let icon = Rect::from_center_size(
-        pos2(rect.left() + 18.0, rect.center().y),
+        pos2(rect.left() + 21.0, rect.center().y),
         egui::Vec2::splat(16.0),
     );
     super::tabs::paint_location(ui, app, &loc, icon);
     let crumbs = loc.crumbs();
-    let font = widgets::body(ui);
+    let body = widgets::body(ui);
+    let font = |last: bool| if last { medium(13.5) } else { body.clone() };
+    let last = crumbs.len().saturating_sub(1);
     let cap = 260.0_f32.min(rect.width() * 0.8);
     let labels: Vec<f32> = crumbs
         .iter()
-        .map(|c| widgets::text_width(ui, &c.label, font.clone()).min(cap) + 12.0)
+        .enumerate()
+        .map(|(n, c)| widgets::text_width(ui, &c.label, font(n == last)).min(cap) + 12.0)
         .collect();
     let leaf = |n: usize| {
         if n + 1 == crumbs.len() && !has_children(&crumbs[n].location) {
@@ -195,14 +208,14 @@ fn crumbs(ui: &mut Ui, app: &mut App, t: &Theme, rect: Rect) {
         .collect();
     // Always leave a strip that can be clicked to edit the address.
     let left = icon.right() + 6.0;
-    let hidden = hidden_crumbs(&widths, rect.right() - left - 34.0 - 28.0);
+    let hidden = hidden_crumbs(&widths, end - left - 24.0 - 28.0);
     let mut x = left;
-    let row = rect.shrink2(vec2(0.0, 3.0));
+    let row = rect.shrink2(vec2(0.0, 5.0));
     if hidden > 0 {
         let r = Rect::from_min_size(pos2(x, row.top()), vec2(26.0, row.height()));
         let resp = ui.interact(r, Id::unique("crumb-hidden"), Sense::click());
         widgets::paint_state(ui, t, r, &resp, false);
-        icons::paint(ui.painter(), r.center(), Icon::More, 12.0, t.text);
+        icons::paint(ui.painter(), r.center(), Icon::More, 12.0, t.text_dim);
         widgets::describe(&resp, Role::Button, "Hidden folders");
         Popup::menu(&resp).show(|ui| {
             for c in crumbs[..hidden].iter().rev() {
@@ -217,7 +230,7 @@ fn crumbs(ui: &mut Ui, app: &mut App, t: &Theme, rect: Rect) {
         x += 28.0;
     }
     for (n, c) in crumbs.iter().enumerate().skip(hidden) {
-        let room = rect.right() - 8.0 - x;
+        let room = end - 4.0 - x;
         if room < 24.0 {
             break;
         }
@@ -228,8 +241,8 @@ fn crumbs(ui: &mut Ui, app: &mut App, t: &Theme, rect: Rect) {
             ui,
             pos2(r.left() + 6.0, r.center().y),
             &c.label,
-            font.clone(),
-            t.text,
+            font(n == last),
+            if n == last { t.text } else { t.text_dim },
             r.width() - 10.0,
         );
         widgets::describe(&resp, Role::Link, &c.label);
@@ -249,7 +262,7 @@ fn crumbs(ui: &mut Ui, app: &mut App, t: &Theme, rect: Rect) {
         }
         address_menu(app, t, &resp, &c.location);
         x = r.right();
-        if leaf(n) > 0.0 && x + CHEVRON <= rect.right() - 4.0 {
+        if leaf(n) > 0.0 && x + CHEVRON <= end {
             let r = Rect::from_min_size(pos2(x, row.top()), vec2(CHEVRON, row.height()));
             children_button(ui, app, t, r, n, &c.location);
             x = r.right();
@@ -264,10 +277,12 @@ fn crumbs(ui: &mut Ui, app: &mut App, t: &Theme, rect: Rect) {
 /// Moving accent line at the bottom of the address bar.
 fn progress_line(ui: &Ui, t: &Theme, rect: Rect) {
     let time = ui.input(|i| i.time) as f32;
+    // Inside the straight part of the outline.
+    let rect = rect.shrink2(vec2(rect.height() / 2.0, 0.0));
     let width = rect.width() * 0.25;
     let x = rect.left() + (rect.width() - width) * (0.5 - 0.5 * (time * 2.5).cos());
     let bar = Rect::from_min_size(pos2(x, rect.bottom() - 2.0), vec2(width, 2.0));
-    ui.painter().rect_filled(bar, 1.0, t.accent);
+    ui.painter().rect_filled(bar, 1.0, t.accent_text);
     widgets::animate(ui.ctx());
 }
 
@@ -325,7 +340,7 @@ fn children_button(ui: &mut Ui, app: &mut App, t: &Theme, rect: Rect, n: usize, 
     } else {
         Icon::ChevronRight
     };
-    icons::paint(ui.painter(), rect.center(), icon, 8.0, t.text_dim);
+    icons::paint(ui.painter(), rect.center(), icon, 8.0, t.text_faint);
 }
 
 fn load_children(ctx: &egui::Context, app: &mut App, loc: &Location) {

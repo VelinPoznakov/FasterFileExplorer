@@ -2,6 +2,8 @@
 use super::remember::Remembered;
 use super::theme::SystemLook;
 use super::worker::{Job, take};
+use crate::pictures::Pic;
+use crate::state::{Specials, special_key};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded, unbounded};
 use eframe::egui;
 use fx_shell::places::{self, Drive, Place};
@@ -51,6 +53,7 @@ pub struct Places {
     want_recent: bool,
     /// Something arrived since `take_changed`.
     changed: bool,
+    version: u32,
 }
 
 impl Places {
@@ -58,6 +61,7 @@ impl Places {
     pub fn new(known: Option<Remembered>, want_pins: bool) -> Self {
         let mut p = Self {
             want_pins,
+            version: 1,
             ..Self::default()
         };
         if let Some(r) = known {
@@ -128,11 +132,38 @@ impl Places {
         !busy && std::mem::take(&mut self.changed)
     }
 
-    /// Has an icon of its own that is worth asking the shell for.
-    pub fn is_special(&self, path: &std::path::Path) -> bool {
-        let same = |p: &std::path::Path| fx_core::location::same_path(p, path);
-        let folders = self.folders.known.iter().chain(&self.folders.cloud);
-        self.drives.iter().any(|d| same(&d.root)) || folders.into_iter().any(|p| same(&p.path))
+    /// Changes whenever folders or drives do.
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+
+    /// Our pictures for everything that is not a plain folder.
+    pub fn pictures(&self) -> Specials {
+        // In the order of `fx_shell::places::known_folders`, which leaves out what does not exist.
+        const KNOWN: [(Pic, &str); 6] = [
+            (Pic::Desktop, "desktop"),
+            (Pic::Downloads, "downloads"),
+            (Pic::Documents, "documents"),
+            (Pic::Pictures, "pictures"),
+            (Pic::Music, "music"),
+            (Pic::Videos, "videos"),
+        ];
+        let known = &self.folders.known;
+        let known = known.iter().enumerate().map(|(i, place)| {
+            let key = special_key(&place.path);
+            // The names on disk are English in every language, unless somebody has moved the folder.
+            let by_name = KNOWN.iter().find(|(_, name)| key.ends_with(name));
+            let by_place = KNOWN.get(i).filter(|_| known.len() == KNOWN.len());
+            let pic = by_place.or(by_name).map_or(Pic::Folder, |(pic, _)| *pic);
+            (key, pic)
+        });
+        let cloud = self.folders.cloud.iter();
+        let cloud = cloud.map(|p| (special_key(&p.path), Pic::Cloud));
+        let drives = self
+            .drives
+            .iter()
+            .map(|d| (special_key(&d.root), drive_picture(d.kind)));
+        cloud.chain(known).chain(drives).collect()
     }
 
     pub fn remembered(&self) -> Option<Remembered> {
@@ -191,6 +222,7 @@ impl Places {
         }
         if let Some(d) = take(&mut self.drives_job) {
             self.drives = keep_known(&self.drives, d);
+            self.version += 1;
             self.changed = true;
             self.drives_loaded = true;
             if std::mem::take(&mut self.drives_again) {
@@ -212,6 +244,7 @@ impl Places {
         }
         if let Some(f) = take(&mut self.folders_job) {
             self.folders = f;
+            self.version += 1;
             self.changed = true;
             self.folders_loaded = true;
             return true;
@@ -244,6 +277,16 @@ fn keep_known(old: &[Drive], mut new: Vec<Drive>) -> Vec<Drive> {
         }
     }
     new
+}
+
+fn drive_picture(kind: places::DriveKind) -> Pic {
+    use places::DriveKind::*;
+    match kind {
+        Removable => Pic::DriveUsb,
+        Network => Pic::Server,
+        Optical => Pic::Disk,
+        Fixed | RamDisk | Unknown => Pic::Drive,
+    }
 }
 
 /// Share of a drive in use, 0..=1; `None` without a medium.

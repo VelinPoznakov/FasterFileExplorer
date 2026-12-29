@@ -108,6 +108,9 @@ pub struct OpOutcome {
     pub errors: Vec<OpError>,
     /// Cancelled by the user (possibly after some items completed; see `records`).
     pub aborted: bool,
+    /// Something was done that `records` do not cover, so undoing them would not restore the state before the operation.
+    /// Also set after an internal error, when nobody knows.
+    pub not_undoable: bool,
 }
 
 #[derive(Clone, Debug, Default)]

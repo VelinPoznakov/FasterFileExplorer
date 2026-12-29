@@ -1,6 +1,7 @@
 //! Changing things: rename, create, delete, drag & drop, archives, search, live refresh. Only touches temporary folders.
 mod panes_common;
 use eframe::egui::{Key, Modifiers, PointerButton, pos2, vec2};
+use egui_kittest::kittest::Queryable;
 use fx_app::Action;
 use fx_app::state::LoadState;
 use fx_core::Location;
@@ -245,7 +246,7 @@ fn files_vanishing_at_any_moment() {
             t.act(Action::Rename);
             t.key(Key::Escape, NONE);
         }
-        let at = pos2(300.0, 100.0 + (round * 37 % 500) as f32);
+        let at = pos2(300.0, 160.0 + (round * 37 % 440) as f32);
         t.click_at(at, PointerButton::Primary, NONE);
         if round % 10 == 0 {
             t.act(Action::Refresh);
@@ -605,7 +606,7 @@ fn files_open_in_their_program() {
         *opened.lock().unwrap() == [dir.path().join("a.txt")]
     });
     assert_eq!(t.app().tabs.len(), 1);
-    // From an archive: a temporary copy.
+    // From an archive: a temporary copy that can't be changed by mistake.
     t.click("docs", NONE);
     t.act(Action::CompressToZip);
     t.idle();
@@ -614,9 +615,238 @@ fn files_open_in_their_program() {
         inner: "docs".into(),
     }));
     t.ready();
+    t.forget_actions();
     t.double_click("x.txt");
     t.wait("copy opened", |_| opened.lock().unwrap().len() == 2);
     let copy = opened.lock().unwrap()[1].clone();
     assert_eq!(fs::read_to_string(&copy).unwrap(), "docs/x.txt");
-    fs::remove_dir_all(copy.parent().unwrap()).unwrap();
+    assert!(fs::metadata(&copy).unwrap().permissions().readonly());
+    t.steps(5);
+    t.h.get_by_label("Opened a read-only copy from docs.zip. Extract it to make changes.");
+    // It goes when the app ends.
+    drop(t);
+    assert!(!copy.exists() && !copy.parent().unwrap().exists());
+}
+
+/// Copying and moving by the real engine (which leaves Windows' own out of it), the rest by the stand-in.
+fn with_real_moves(t: &mut T) {
+    use fx_core::ops::OpRequest;
+    let fake = panes_common::fake::runner();
+    let run = std::sync::Arc::new(move |request, hwnd, wake| match request {
+        OpRequest::Copy { .. } | OpRequest::Move { .. } => {
+            fx_shell::ops::start(request, hwnd, wake)
+        }
+        other => fake(other, hwnd, wake),
+    });
+    let open = std::sync::Arc::new(|_: &std::path::Path| Ok(()));
+    fx_app::panes::set_engine(t.app(), fx_app::panes::Engine { run, open });
+}
+
+/// Run a request, replacing whatever is in the way.
+fn replacing(t: &mut T, label: &str, request: fx_core::ops::OpRequest) {
+    t.act(Action::RunOp {
+        label: label.into(),
+        request,
+    });
+    t.wait("end of operation", |a| {
+        for op in &a.ops {
+            if let Some(q) = op.handle.control.question() {
+                op.handle
+                    .control
+                    .answer(vec![fx_core::ops::Resolution::Replace; q.len()]);
+            }
+        }
+        fx_app::panes::working(a) == 0
+    });
+    t.steps(3);
+}
+
+fn undo(t: &mut T) {
+    t.act(Action::Undo);
+    // The comparison with the state after the operation runs in the background.
+    for _ in 0..40 {
+        t.steps(1);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    t.idle();
+}
+
+#[test]
+fn undo_never_reaches_past_an_operation_that_is_final() {
+    use fx_core::ops::OpRequest;
+    let dir = folder(&[
+        "a/",
+        "a/F/",
+        "a/F/1.txt",
+        "b/",
+        "b/F/",
+        "b/F/2.txt",
+        "dest/",
+        "unrelated.txt",
+    ]);
+    let at = |s: &str| dir.path().join(s);
+    let mut t = T::open(dir.path());
+    with_real_moves(&mut t);
+    let renames = vec![(at("unrelated.txt"), "renamed.txt".to_owned())];
+    replacing(&mut t, "Rename", OpRequest::Rename { renames });
+    let mv = |from: &str| OpRequest::Move {
+        sources: vec![at(from)],
+        dest_dir: at("dest"),
+        keep_both: false,
+    };
+    replacing(&mut t, "Move F", mv("a/F"));
+    replacing(&mut t, "Move F", mv("b/F"));
+    assert!(at("dest/F/1.txt").exists() && at("dest/F/2.txt").exists());
+    undo(&mut t);
+    t.h.get_by_label("“Move F” can't be undone.");
+    undo(&mut t);
+    // The older "Move F" is gone; the one before has nothing to do with it.
+    assert!(at("dest/F/1.txt").exists() && at("dest/F/2.txt").exists() && !at("a/F").exists());
+    assert!(at("unrelated.txt").exists());
+    undo(&mut t);
+    assert!(at("unrelated.txt").exists() && at("dest/F/2.txt").exists());
+}
+
+#[test]
+fn undo_does_not_take_a_replaced_file_for_the_old_one() {
+    use fx_core::ops::OpRequest;
+    let dir = folder(&["a.txt", "in/"]);
+    let at = |s: &str| dir.path().join(s);
+    fs::write(at("in/x.txt"), "only copy").unwrap();
+    let mut t = T::open(dir.path());
+    with_real_moves(&mut t);
+    let renames = vec![(at("a.txt"), "x.txt".to_owned())];
+    replacing(&mut t, "Rename", OpRequest::Rename { renames });
+    let sources = vec![at("in/x.txt")];
+    let dest_dir = dir.path().to_path_buf();
+    replacing(
+        &mut t,
+        "Move x.txt",
+        OpRequest::Move {
+            sources,
+            dest_dir,
+            keep_both: false,
+        },
+    );
+    assert_eq!(fs::read_to_string(at("x.txt")).unwrap(), "only copy");
+    for _ in 0..3 {
+        undo(&mut t);
+    }
+    assert_eq!(fs::read_to_string(at("x.txt")).unwrap(), "only copy");
+    assert!(!at("a.txt").exists());
+}
+
+#[test]
+fn undo_asks_if_the_file_has_changed_since() {
+    let dir = folder(&["report.txt", "dest/"]);
+    let copy = dir.path().join("dest").join("report.txt");
+    let mut t = T::open(dir.path());
+    t.click("report.txt", NONE);
+    t.act(Action::CopyTo(dir.path().join("dest")));
+    t.idle();
+    t.wait("copy", |_| copy.exists());
+    // Give the background the time to note the state.
+    for _ in 0..20 {
+        t.steps(1);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    fs::write(&copy, "three hours of work").unwrap();
+    t.act(Action::Undo);
+    let asks = |t: &T| t.h.query_by_label("Undo anyway").is_some();
+    for _ in 0..200 {
+        t.steps(1);
+        if asks(&t) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(asks(&t));
+    // Enter goes to the harmless button.
+    t.key(Key::Enter, NONE);
+    t.steps(5);
+    assert!(!asks(&t) && t.app().ops.is_empty());
+    assert_eq!(fs::read_to_string(&copy).unwrap(), "three hours of work");
+    // The entry is still there; this time the user means it.
+    t.act(Action::Undo);
+    for _ in 0..200 {
+        t.steps(1);
+        if asks(&t) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    t.h.get_by_label("Undo anyway").click();
+    t.steps(3);
+    t.wait("recycled", |_| !copy.exists());
+    t.idle();
+    assert!(dir.path().join("report.txt").exists());
+}
+
+#[test]
+fn undo_steps_run_one_after_the_other() {
+    let dir = folder(&["a.txt"]);
+    let mut t = T::open(dir.path());
+    for (from, to) in [("a.txt", "b.txt"), ("b.txt", "c.txt"), ("c.txt", "d.txt")] {
+        let renames = vec![(dir.path().join(from), to.to_owned())];
+        let request = fx_core::ops::OpRequest::Rename { renames };
+        t.act(Action::RunOp {
+            label: "Rename".into(),
+            request,
+        });
+        t.idle();
+    }
+    for _ in 0..3 {
+        t.app().push(Action::Undo);
+    }
+    t.wait("all undone", |_| dir.path().join("a.txt").exists());
+    t.idle();
+    for _ in 0..2 {
+        t.app().push(Action::Redo);
+    }
+    t.wait("two redone", |_| dir.path().join("c.txt").exists());
+}
+
+#[test]
+fn a_hopeless_undo_does_not_block_older_ones() {
+    let dir = folder(&["a.txt", "x.txt"]);
+    let mut t = T::open(dir.path());
+    for (from, to) in [("a.txt", "b.txt"), ("x.txt", "y.txt")] {
+        let renames = vec![(dir.path().join(from), to.to_owned())];
+        let request = fx_core::ops::OpRequest::Rename { renames };
+        t.act(Action::RunOp {
+            label: format!("Rename {from}"),
+            request,
+        });
+        t.idle();
+    }
+    // Something else sits where "x.txt" would have to go.
+    fs::write(dir.path().join("x.txt"), "new").unwrap();
+    for _ in 0..3 {
+        undo(&mut t);
+        t.key(Key::Escape, NONE);
+        t.steps(3);
+    }
+    t.wait("older one undone", |_| dir.path().join("a.txt").exists());
+    assert_eq!(fs::read_to_string(dir.path().join("x.txt")).unwrap(), "new");
+    assert!(dir.path().join("y.txt").exists());
+}
+
+#[test]
+fn work_left_in_a_temporary_folder_is_one_click_away() {
+    let dir = folder(&["report edited.txt"]);
+    let mut t = T::with(Location::ThisPc, Settings::default());
+    for n in 1..3 {
+        t.act(Action::Offer {
+            text: "Files are left.".into(),
+            button: format!("Open folder {n}"),
+            action: Box::new(Action::ShowKept(dir.path().to_path_buf())),
+        });
+    }
+    t.steps(3);
+    t.h.get_by_label("Open folder 1");
+    t.h.get_by_label("Open folder 2").click();
+    t.steps(3);
+    t.ready();
+    assert_eq!(*t.pane().location(), loc(dir.path()));
+    assert_eq!(t.names(), ["report edited.txt"]);
 }

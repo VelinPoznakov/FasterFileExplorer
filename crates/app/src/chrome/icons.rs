@@ -36,6 +36,8 @@ icons! {
     Add = "\u{E710}", "+";
     Close = "\u{E711}", "x";
     ChevronRight = "\u{E76C}", ">";
+    Menu = "\u{E700}", "=";
+    ChevronLeft = "\u{E76B}", "<";
     ChevronDown = "\u{E70D}", "v";
     Cut = "\u{E8C6}", "X";
     Copy = "\u{E8C8}", "C";
@@ -45,9 +47,9 @@ icons! {
     Undo = "\u{E7A7}", "<";
     Redo = "\u{E7A6}", ">";
     Sort = "\u{E8CB}", "=";
-    View = "\u{F0E2}", "#";
+    View = "\u{E8A9}", "#";
     Details = "\u{E8FD}", "=";
-    List = "\u{E8EF}", ":";
+    List = "\u{E80A}", ":";
     Tiles = "\u{ECA5}", "#";
     Group = "\u{F168}", "G";
     More = "\u{E712}", "...";
@@ -71,7 +73,6 @@ icons! {
     Check = "\u{E73E}", "*";
     Warning = "\u{E7BA}", "!";
     Error = "\u{E783}", "!";
-    Cloud = "\u{E753}", "o";
     Keyboard = "\u{E765}", "K";
     DualPane = "\u{E89F}", "||";
     SidePane = "\u{E90D}", "|]";

@@ -4,6 +4,7 @@ mod extract;
 mod index;
 mod job;
 mod plan;
+mod temporary;
 mod time;
 
 use fx_core::Entry;
@@ -26,7 +27,8 @@ pub fn list(zip: &Path, inner: &str) -> io::Result<Vec<Entry>> {
 /// Start extracting on a new thread. `entries` = inner paths (folders recursive), `None` = all. When entries are given,
 /// their leaf names land directly in `dest_dir`. Security: refuses entries escaping `dest_dir` (absolute paths, `..`, drive
 /// letters, ADS `:`, reserved names) and reports them as errors. Never overwrites: collisions get "name (2).ext".
-/// Password-protected entries are reported as errors. Partial output files are removed on failure/cancel.
+/// Password-protected entries are reported as errors. Partial output files are removed on failure/cancel, and larger files
+/// have a temporary name until they are complete, so that not even a killed process leaves something that looks finished.
 /// Records `Created` for each top-level item created.
 ///
 /// A missing `dest_dir` is created; then the topmost created folder is the only record, as it contains all the rest.
@@ -45,6 +47,8 @@ pub fn start_extract(
 /// Start compressing files/folders (recursive, links not followed, empty folders kept, timestamps kept, zip64 when needed)
 /// into a new .zip. Written to a temp name and renamed when complete; an existing target gets a "(2)" name instead.
 /// Unreadable items and links are reported as errors while the rest is still compressed.
+/// Both operations first remove the temporary files that a killed process of ours has left in the target folder.
+/// Those in a folder that was itself being extracted go when something is next extracted or compressed into that one.
 pub fn start_compress(sources: Vec<PathBuf>, zip: PathBuf, wake: Wake) -> OpHandle {
     job::start(wake, zip.clone(), move |job| {
         compress::run(job, &sources, &zip)

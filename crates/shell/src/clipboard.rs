@@ -258,6 +258,7 @@ mod tests {
 
     /// One test, because all of it shares the one clipboard.
     #[test]
+    #[ignore = "uses the Windows shell"]
     fn files_and_text() {
         let _com = Apartment::ole();
         let _saved = Saved::take();

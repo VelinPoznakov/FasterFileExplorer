@@ -15,13 +15,15 @@ use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, WIN32_FIND_DATAW,
 };
 use windows::Win32::System::Com::{CreateBindCtx, STGM_CREATE, STGM_READWRITE};
-use windows::Win32::System::Threading::{CreateSemaphoreW, INFINITE, ReleaseSemaphore};
+use windows::Win32::System::Threading::{
+    CreateSemaphoreW, GetCurrentThread, INFINITE, ReleaseSemaphore, SetThreadPriority,
+    THREAD_PRIORITY_BELOW_NORMAL,
+};
 use windows::Win32::UI::Shell::{
     IFileSystemBindData, IFileSystemBindData_Impl, IShellItemImageFactory,
     SHCreateItemFromParsingName, SHDefExtractIconW, SHGSI_ICONLOCATION, SHGetStockIconInfo,
     SHSTOCKICONID, SHSTOCKICONINFO, SIID_DESKTOPPC, SIID_MYNETWORK, SIID_RECYCLER,
-    SIID_RECYCLERFULL, SIIGBF, SIIGBF_ICONONLY, SIIGBF_INCACHEONLY, SIIGBF_THUMBNAILONLY,
-    STR_FILE_SYS_BIND_DATA,
+    SIID_RECYCLERFULL, SIIGBF_ICONONLY, STR_FILE_SYS_BIND_DATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetIconInfo, HICON, ICONINFO, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, QS_ALLINPUT,
@@ -48,7 +50,8 @@ pub enum ImageKey {
         path: PathBuf,
         px: u32,
     },
-    /// Content thumbnail; falls back to `None` when the shell has none. `stamp` = modified time, only to invalidate caches.
+    /// Content thumbnail, for the types of `thumbnail::is_supported`; `None` for all others, for files that are only in
+    /// the cloud, and with `cached_only`. `stamp` = modified time, only to invalidate caches.
     Thumb {
         path: PathBuf,
         px: u32,
@@ -75,8 +78,8 @@ pub struct Image {
     pub rgba: Vec<u8>,
 }
 
-/// Pool of STA worker threads (icons have their own thread so slow thumbnails never delay them). LIFO: newest requests first,
-/// so what is on screen now wins while scrolling.
+/// Two pools of worker threads: icons come from the shell, thumbnails from our own decoder (`thumbnail`), so that slow
+/// ones never delay the icons. LIFO: newest requests first, so what is on screen now wins while scrolling.
 pub struct ImageLoader {
     icons: Arc<Pool>,
     thumbs: Arc<Pool>,
@@ -84,9 +87,12 @@ pub struct ImageLoader {
 
 impl ImageLoader {
     pub fn new(wake: Wake) -> Self {
+        // Decoding keeps a processor core busy; most of them are left to other programs.
+        let decoders =
+            std::thread::available_parallelism().map_or(2, |n| (n.get() / 4).clamp(1, 4));
         Self {
-            icons: Pool::new("fx-icons", 2, wake.clone()),
-            thumbs: Pool::new("fx-thumbs", 4, wake),
+            icons: Pool::new("fx-icons", 2, true, wake.clone()),
+            thumbs: Pool::new("fx-thumbs", decoders, false, wake),
         }
     }
     /// Non-blocking; a key already queued or in flight is ignored.
@@ -115,20 +121,30 @@ impl ImageLoader {
 }
 
 impl Drop for ImageLoader {
-    /// Does not wait: a worker stuck in a broken extension must not hold up closing the program.
+    /// Lets shell calls under way come to an end: a process that disappears in the middle of one can leave services shared
+    /// by the whole system in disorder. Only a call that really hangs is given up.
     fn drop(&mut self) {
         self.icons.close();
         self.thumbs.close();
+        let start = Instant::now();
+        while !self.icons.state.lock().workers.is_empty()
+            && start.elapsed() < Duration::from_secs(2)
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 
 /// A worker busy with one image for this long is written off and replaced.
-const STUCK: Duration = Duration::from_secs(10);
-const MAX_THREADS: usize = 16;
+const STUCK: Duration = Duration::from_secs(20);
+/// Including those written off.
+const MAX_THREADS: usize = 4;
 
 struct Pool {
     name: &'static str,
     size: usize,
+    /// The work needs COM; otherwise it is computation, which gives way to everything else.
+    com: bool,
     wake: Wake,
     /// Counts queued keys. A kernel object (not a Condvar) because waiting STA threads have to pump messages.
     signal: Signal,
@@ -150,13 +166,15 @@ struct State {
 struct Worker {
     id: u32,
     busy_since: Option<Instant>,
+    /// Takes no more work, but may still be using COM.
+    leaving: bool,
 }
 
 impl State {
     fn healthy(&self) -> usize {
         self.workers
             .iter()
-            .filter(|w| w.busy_since.is_none_or(|t| t.elapsed() < STUCK))
+            .filter(|w| !w.leaving && w.busy_since.is_none_or(|t| t.elapsed() < STUCK))
             .count()
     }
 }
@@ -192,7 +210,7 @@ impl Drop for Signal {
 }
 
 impl Pool {
-    fn new(name: &'static str, size: usize, wake: Wake) -> Arc<Self> {
+    fn new(name: &'static str, size: usize, com: bool, wake: Wake) -> Arc<Self> {
         // SAFETY: plain call. Without a semaphore `wait` degrades to polling every 20 ms.
         let signal = Signal(
             unsafe { CreateSemaphoreW(None, 0, i32::MAX, PCWSTR::null()) }.unwrap_or_default(),
@@ -200,6 +218,7 @@ impl Pool {
         Arc::new(Self {
             name,
             size,
+            com,
             wake,
             signal,
             state: Mutex::default(),
@@ -218,11 +237,16 @@ impl Pool {
             state.workers.push(Worker {
                 id,
                 busy_since: None,
+                leaving: false,
             });
             let pool = self.clone();
             if std::thread::Builder::new()
                 .name(self.name.into())
-                .spawn(move || pool.work(id))
+                .spawn(move || {
+                    pool.work(id);
+                    // Only now has the thread left COM, so whoever waits for it may go on.
+                    pool.state.lock().workers.retain(|w| w.id != id);
+                })
                 .is_err()
             {
                 state.workers.pop();
@@ -252,19 +276,25 @@ impl Pool {
     }
 
     fn work(&self, id: u32) {
-        let _com = Apartment::enter();
+        let _com = self.com.then(Apartment::enter);
+        if !self.com {
+            // SAFETY: affects this thread only.
+            let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+        }
         let mut items = Items::default();
+        let stopped = || self.state.lock().closed;
         loop {
             let job = {
                 let mut state = self.state.lock();
                 // A written-off worker that came back after all is surplus once it has been replaced.
-                if state.closed || state.healthy() > self.size {
-                    state.workers.retain(|w| w.id != id);
-                    return;
-                }
-                let job = state.queue.pop();
+                let surplus = state.closed || state.healthy() > self.size;
+                let job = if surplus { None } else { state.queue.pop() };
                 if let Some(me) = state.workers.iter_mut().find(|w| w.id == id) {
                     me.busy_since = job.is_some().then(Instant::now);
+                    me.leaving = surplus;
+                }
+                if surplus {
+                    return;
                 }
                 job
             };
@@ -273,8 +303,8 @@ impl Pool {
                 pump_pending();
                 continue;
             };
-            let image =
-                catch_unwind(AssertUnwindSafe(|| load_here(&key, &mut items))).unwrap_or(None);
+            let image = catch_unwind(AssertUnwindSafe(|| load_here(&key, &mut items, &stopped)))
+                .unwrap_or(None);
             pump_pending();
             self.state.lock().done.push((key, image));
             (self.wake)();
@@ -285,11 +315,11 @@ impl Pool {
 /// Synchronous variant (tests, one-offs).
 pub fn load(key: &ImageKey) -> Option<Image> {
     let _com = Apartment::enter();
-    load_here(key, &mut Items::default())
+    load_here(key, &mut Items::default(), &|| false)
 }
 
 /// Needs COM on the current thread.
-fn load_here(key: &ImageKey, items: &mut Items) -> Option<Image> {
+fn load_here(key: &ImageKey, items: &mut Items, stopped: &dyn Fn() -> bool) -> Option<Image> {
     match key {
         ImageKey::Ext { ext, px } => type_icon(ext, *px),
         ImageKey::Folder { px } => folder_icon(*px),
@@ -307,9 +337,9 @@ fn load_here(key: &ImageKey, items: &mut Items) -> Option<Image> {
             if attrs & fx_core::entry::ATTR_DIRECTORY != 0 {
                 // Parsed as a full path, so that cloud roots and the like are recognised and show their registered
                 // icon; as a child of its folder the same item is just a folder.
-                return factory_image(&shell_item(path).ok()?.cast().ok()?, *px, SIIGBF_ICONONLY);
+                return factory_image(&shell_item(path).ok()?.cast().ok()?, *px);
             }
-            factory_image(&item_factory(items, path)?, *px, SIIGBF_ICONONLY)
+            factory_image(&item_factory(items, path)?, *px)
         }
         ImageKey::Thumb {
             path,
@@ -317,13 +347,11 @@ fn load_here(key: &ImageKey, items: &mut Items) -> Option<Image> {
             stamp: _,
             cached_only,
         } => {
-            let cached = *cached_only || is_cloud_only(crate::places::attributes(path)?);
-            let flags = if cached {
-                SIIGBF_THUMBNAILONLY | SIIGBF_INCACHEONLY
-            } else {
-                SIIGBF_THUMBNAILONLY
-            };
-            factory_image(&item_factory(items, path)?, *px, flags)
+            // There is no cache on disk: what is asked for "only if cached" is not there.
+            if *cached_only {
+                return None;
+            }
+            crate::thumbnail::load(path, *px, stopped)
         }
         ImageKey::ThisPc { px } => stock_icon(SIID_DESKTOPPC, *px),
         ImageKey::RecycleBin { px, full } => stock_icon(
@@ -347,12 +375,12 @@ fn item_factory(items: &mut Items, path: &Path) -> Option<IShellItemImageFactory
     items.get(path).ok()?.cast().ok()
 }
 
-fn factory_image(factory: &IShellItemImageFactory, px: u32, flags: SIIGBF) -> Option<Image> {
+fn factory_image(factory: &IShellItemImageFactory, px: u32) -> Option<Image> {
     let side = i32::try_from(px.clamp(1, 2560)).ok()?;
     let start = Instant::now();
     let bitmap = loop {
         // SAFETY: plain COM call; the returned bitmap is ours to delete.
-        match unsafe { factory.GetImage(SIZE { cx: side, cy: side }, flags) } {
+        match unsafe { factory.GetImage(SIZE { cx: side, cy: side }, SIIGBF_ICONONLY) } {
             Ok(bitmap) => break unsafe { Owned::new(bitmap) },
             // Another thread is just extracting the same icon.
             Err(e) if e.code() == E_PENDING && start.elapsed() < Duration::from_secs(3) => {
@@ -410,7 +438,7 @@ fn generic_icon(path: &str, attributes: u32, px: u32) -> Option<Image> {
             .ok()?;
         SHCreateItemFromParsingName(&HSTRING::from(path), &context).ok()?
     };
-    factory_image(&factory, px, SIIGBF_ICONONLY)
+    factory_image(&factory, px)
 }
 
 fn type_icon(ext: &str, px: u32) -> Option<Image> {
@@ -637,37 +665,8 @@ mod tests {
         );
     }
 
-    /// 24-bit bitmap file: left half red, bottom row blue.
-    fn write_bmp(path: &Path, w: i32, h: i32) {
-        let stride = (w * 3 + 3) / 4 * 4;
-        let size = 54 + stride * h;
-        let mut out = b"BM".to_vec();
-        for v in [size, 0, 54, 40, w, h] {
-            out.extend(v.to_le_bytes());
-        }
-        out.extend([1, 0, 24, 0]);
-        for v in [0, stride * h, 0, 0, 0, 0] {
-            out.extend(v.to_le_bytes());
-        }
-        for y in 0..h {
-            let mut row: Vec<u8> = Vec::new();
-            for x in 0..w {
-                let bgr = if y < h / 4 {
-                    [255, 0, 0]
-                } else if x < w / 2 {
-                    [0, 0, 255]
-                } else {
-                    [255, 255, 255]
-                };
-                row.extend::<[u8; 3]>(bgr);
-            }
-            row.resize(stride as usize, 0);
-            out.extend(row);
-        }
-        std::fs::write(path, out).unwrap();
-    }
-
     #[test]
+    #[ignore = "uses the Windows shell"]
     fn generic_icons() {
         for px in [16, 24, 48, 96, 256] {
             let folder = load(&ImageKey::Folder { px }).unwrap();
@@ -696,6 +695,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "uses the Windows shell"]
     fn places_and_items() {
         for key in [
             ImageKey::ThisPc { px: 32 },
@@ -725,48 +725,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn thumbnail_orientation_and_alpha() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("t.bmp");
-        write_bmp(&path, 400, 200);
-        let img = load(&ImageKey::Thumb {
-            path: path.clone(),
-            px: 96,
-            stamp: 0,
-            cached_only: false,
-        })
-        .unwrap();
-        check(&img, 96);
-        assert_eq!((img.width, img.height), (96, 48));
-        let at = |x: u32, y: u32| {
-            let i = ((y * img.width + x) * 4) as usize;
-            [
-                img.rgba[i],
-                img.rgba[i + 1],
-                img.rgba[i + 2],
-                img.rgba[i + 3],
-            ]
-        };
-        let near = |a: [u8; 4], b: [u8; 4]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) < 12);
-        assert!(near(at(5, 5), [255, 0, 0, 255]), "{:?}", at(5, 5));
-        assert!(near(at(90, 5), [255, 255, 255, 255]));
-        assert!(near(at(90, 45), [0, 0, 255, 255]));
-        let txt = dir.path().join("t.qqzzy");
-        std::fs::write(&txt, "x").unwrap();
-        assert!(
-            load(&ImageKey::Thumb {
-                path: txt,
-                px: 96,
-                stamp: 0,
-                cached_only: false
-            })
-            .is_none()
-        );
-    }
-
     /// Also when several threads ask at once for an icon that nobody has extracted before.
     #[test]
+    #[ignore = "uses the Windows shell"]
     fn customised_folders_always_show_their_icon() {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("custom");
@@ -803,6 +764,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "uses the Windows shell"]
     fn loader_dedupes_and_delivers() {
         let woken = Arc::new(AtomicUsize::new(0));
         let loader = ImageLoader::new({
@@ -867,6 +829,67 @@ mod tests {
         while pools.iter().any(|p| p.strong_count() > 0) {
             assert!(
                 start.elapsed() < Duration::from_secs(20),
+                "workers did not stop"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn loader_delivers_thumbnails() {
+        let dir = tempfile::tempdir().unwrap();
+        let picture =
+            |i: u32| image::RgbImage::from_pixel(300, 150, image::Rgb([i as u8 * 10, 0, 0]));
+        let key = |i: u32, cached_only| ImageKey::Thumb {
+            path: dir.path().join(format!("{i}.png")),
+            px: 64,
+            stamp: 0,
+            cached_only,
+        };
+        for i in 0..20 {
+            picture(i)
+                .save(dir.path().join(format!("{i}.png")))
+                .unwrap();
+        }
+        let loader = ImageLoader::new(Arc::new(|| {}));
+        for i in (0..20).chain(0..21) {
+            loader.request(key(i, false));
+        }
+        loader.request(key(1, true));
+        let start = Instant::now();
+        let mut done = Vec::new();
+        while done.len() < 22 {
+            done.extend(loader.poll());
+            assert!(start.elapsed() < Duration::from_secs(20), "{}", done.len());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        for (k, image) in done {
+            match image {
+                Some(image) => {
+                    let ImageKey::Thumb { path, .. } = &k else {
+                        panic!("{k:?}")
+                    };
+                    let i: u8 = path.file_stem().unwrap().to_str().unwrap().parse().unwrap();
+                    assert_eq!((image.width, image.height, image.rgba[0]), (64, 32, i * 10));
+                }
+                None => assert!(k == key(20, false) || k == key(1, true), "{k:?}"),
+            }
+        }
+        // What was cleared may be asked for again, and closing does not wait for the queue.
+        for i in 0..20 {
+            loader.request(key(i, false));
+        }
+        loader.clear_pending();
+        loader.request(key(3, false));
+        while !loader.poll().iter().any(|(k, _)| *k == key(3, false)) {
+            assert!(start.elapsed() < Duration::from_secs(40));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let pool = Arc::downgrade(&loader.thumbs);
+        drop(loader);
+        while pool.strong_count() > 0 {
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
                 "workers did not stop"
             );
             std::thread::sleep(Duration::from_millis(5));

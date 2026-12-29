@@ -7,6 +7,8 @@ use super::theme::Theme;
 use super::widgets::{self, IconButton, plain_button, primary_button};
 use super::worker::{Job, take};
 use crate::Action;
+use crate::kinds;
+use crate::pictures::Pic;
 use crate::state::App;
 use eframe::egui::{self, Key, Modifiers, Rect, Sense, TextEdit, Ui, accesskit::Role, vec2};
 use fx_core::entry::{ATTR_HIDDEN, ATTR_READONLY};
@@ -15,7 +17,7 @@ use fx_core::rename::validate_name;
 use fx_core::{CancelToken, Entry, Location, format};
 use fx_fs::size::DirSize;
 use fx_shell::places::Drive;
-use fx_shell::system::{format_time, type_name};
+use fx_shell::system::format_time;
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
 
@@ -284,9 +286,9 @@ impl Properties {
             return "Unknown".into();
         };
         if types.all(|t| t == first) {
-            type_name(&first.0, first.1)
+            kinds::name(&first.0, first.1)
         } else {
-            "Different types".into()
+            "Different kinds".into()
         }
     }
 
@@ -306,7 +308,7 @@ impl Properties {
     /// Always the same rows for the same selection, so that nothing moves while the values arrive.
     fn rows(&self) -> Vec<(&'static str, String)> {
         let mut rows = vec![
-            ("Type", self.type_text()),
+            ("Kind", self.type_text()),
             ("Location", self.location_text()),
         ];
         if let Some(d) = &self.drive {
@@ -370,8 +372,8 @@ impl Properties {
         self.pump();
         // Before the name field sees it: that would drop the focus, also when the name is refused.
         let enter = !self.elsewhere && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
-        title(ui, t, Icon::Info, t.accent, "Properties");
-        self.name_field(ui, app, t);
+        title(ui, t, Icon::Info, t.accent_text, "Properties");
+        self.name_field(ui, app);
         // A line for problems that is always there.
         let problem = self.problem();
         let line = egui::RichText::new(problem.as_deref().unwrap_or(" ")).color(t.danger);
@@ -392,12 +394,12 @@ impl Properties {
                     let size = vec2(ui.available_width(), 10.0);
                     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
                     let bar = Rect::from_center_size(rect.center(), vec2(rect.width(), 6.0));
-                    widgets::usage_bar(ui, t, bar, used);
+                    widgets::usage_bar(ui, t, bar, used, false);
                 }
                 self.target_row(ui, app, t)
             })
             .inner;
-        self.attribute_boxes(ui);
+        self.attribute_boxes(ui, t);
 
         let changed = self.renamed() || self.attributes.iter().any(|a| a.now != a.was);
         let ok = problem.is_none() || !changed;
@@ -428,15 +430,16 @@ impl Properties {
         cancel.clicked() || left
     }
 
-    fn name_field(&mut self, ui: &mut Ui, app: &mut App, t: &Theme) {
+    fn name_field(&mut self, ui: &mut Ui, app: &mut App) {
         ui.horizontal(|ui| {
-            let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(32.0), Sense::hover());
+            let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(40.0), Sense::hover());
             if let [path] = self.paths.as_slice() {
                 let key = fx_shell::images::ImageKey::Item {
                     path: path.clone(),
-                    px: widgets::px(ui, 32.0),
+                    px: widgets::px(ui, 40.0),
                 };
-                widgets::image(ui, &mut app.images, rect, &key, Icon::Document, t.text_dim);
+                let ours = self.picture(app, path);
+                widgets::file_image(ui, &mut app.images, rect, &key, ours);
             }
             let field = TextEdit::singleline(&mut self.name)
                 .id_salt("name")
@@ -445,6 +448,14 @@ impl Properties {
             let enabled = self.can_rename;
             resp.widget_info(|| egui::WidgetInfo::labeled(Role::TextInput, enabled, "Name"));
         });
+    }
+
+    /// Known folders and drives have pictures of their own; a folder may have a dot in its name.
+    fn picture(&self, app: &App, path: &Path) -> Pic {
+        match self.entry() {
+            Some(e) if !e.is_dir() => kinds::picture(e.ext()),
+            _ => super::tabs::folder_pic(app, path),
+        }
     }
 
     /// Returns true when the user went to the target of the shortcut.
@@ -471,7 +482,7 @@ impl Properties {
         .inner
     }
 
-    fn attribute_boxes(&mut self, ui: &mut Ui) {
+    fn attribute_boxes(&mut self, ui: &mut Ui, t: &Theme) {
         ui.add_space(6.0);
         let known = self.facts.as_ref().is_some_and(|f| !f.entries.is_empty());
         let enabled = known && self.recycled.is_none() && self.drive.is_none();
@@ -479,10 +490,11 @@ impl Properties {
             for a in &mut self.attributes {
                 let mut on = a.now == Attr::On;
                 let mixed = a.now == Attr::Mixed;
-                let check = egui::Checkbox::new(&mut on, a.label).indeterminate(mixed);
-                if ui.add_enabled(enabled, check).changed() {
-                    a.now = if on { Attr::On } else { Attr::Off };
-                }
+                ui.add_enabled_ui(enabled, |ui| {
+                    if widgets::check_mixed(ui, t, &mut on, mixed, a.label).changed() {
+                        a.now = if on { Attr::On } else { Attr::Off };
+                    }
+                });
             }
         });
     }
@@ -505,6 +517,11 @@ impl Properties {
             return;
         }
         let paths = std::mem::take(&mut self.paths);
+        let what = match paths.as_slice() {
+            [_] => self.old_name.clone(),
+            many => super::statusbar::plural(many.len(), "item", "items"),
+        };
+        app.undo.barrier(format!("Change attributes of {what}"));
         let job = Job::spawn(ctx, "attributes", move |_| {
             let change = |p: &PathBuf| fx_shell::launch::set_attributes(p, set, clear).err();
             let errors: Vec<String> = paths.iter().filter_map(change).collect();
