@@ -10,6 +10,7 @@ mod exact;
 mod fidelity;
 mod guard;
 mod held;
+mod large;
 #[cfg(test)]
 mod model_tests;
 mod moving;
