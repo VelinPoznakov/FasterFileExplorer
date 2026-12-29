@@ -5,6 +5,7 @@
 //! ever deleted, and only unchanged; whatever else turns up stays, and the user is told where it is.
 use fx_core::entry::{ATTR_HIDDEN, ATTR_REPARSE_POINT, ATTR_SYSTEM};
 use fx_core::format::now_filetime;
+use fx_core::i18n::tr;
 use fx_shell::launch::set_attributes;
 use serde_json::{Value, json};
 use std::ffi::OsStr;
@@ -56,7 +57,9 @@ pub fn create(base: &Path) -> io::Result<Temp> {
     let dir = base.join(format!("{process}-{}-{next}", now_filetime()));
     fs::create_dir_all(base)?;
     if !is_real_folder(base) {
-        return Err(io::Error::other("the folder for temporary files is a link"));
+        return Err(io::Error::other(tr(
+            "the folder for temporary files is a link",
+        )));
     }
     fs::create_dir(&dir)?;
     let mut temp = Temp { dir, lock: None };
@@ -72,7 +75,7 @@ impl Temp {
     /// Note a file that we have put there, in its final state. Without this it would never be deleted.
     pub fn note(&mut self, file: &Path) -> io::Result<()> {
         let name = file.file_name().and_then(OsStr::to_str);
-        let name = name.ok_or_else(|| io::Error::other("the name can't be noted"))?;
+        let name = name.ok_or_else(|| io::Error::other(tr("the name can't be noted")))?;
         let (size, modified) = state(&fs::symlink_metadata(file)?);
         self.write_list(&[json!({ "name": name, "size": size, "modified": modified })])
     }

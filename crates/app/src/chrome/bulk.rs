@@ -7,6 +7,7 @@ use super::worker::{Job, Poll};
 use crate::Action;
 use crate::state::App;
 use eframe::egui::{self, Key, Modifiers, TextEdit, Ui, vec2};
+use fx_core::i18n::{tr, trf, trn};
 use fx_core::ops::OpRequest;
 use fx_core::rename::{BulkItem, BulkPreview, BulkRule, CaseMode, plan_bulk, sequence};
 use fx_core::text::name_key;
@@ -59,8 +60,12 @@ fn read_taken(items: &[BulkItem]) -> Result<Taken, String> {
     }
     own.into_iter()
         .map(|(dir, own)| {
-            let list = fx_fs::list::read_all(dir)
-                .map_err(|e| format!("Cannot check {}: {e}", dir.display()))?;
+            let list = fx_fs::list::read_all(dir).map_err(|e| {
+                trf(
+                    "Cannot check {folder}: {error}",
+                    &[("folder", &dir.display()), ("error", &e)],
+                )
+            })?;
             let names = list
                 .into_iter()
                 .map(|e| name_key(&e.name))
@@ -146,7 +151,7 @@ impl BulkRename {
                 self.taken_job = None;
             }
             Some(Poll::Lost) => {
-                self.taken = Some(Arc::new(Err("The folder could not be checked.".into())));
+                self.taken = Some(Arc::new(Err(tr("The folder could not be checked.").into())));
                 self.taken_job = None;
             }
             _ => {}
@@ -213,14 +218,14 @@ impl BulkRename {
             t,
             Icon::Rename,
             t.accent_text,
-            &format!("Rename {}", super::statusbar::plural(n, "item", "items")),
+            &trn(n as u64, "Rename {n} item", "Rename {n} items", &[]),
         );
         ui.horizontal_wrapped(|ui| {
             for (text, mode) in [
-                ("Name and number", Mode::Numbered),
-                ("Find and replace", Mode::Replace),
-                ("Pattern", Mode::Template),
-                ("Upper/lower case", Mode::Case),
+                (tr("Name and number"), Mode::Numbered),
+                (tr("Find and replace"), Mode::Replace),
+                (tr("Pattern"), Mode::Template),
+                (tr("Upper/lower case"), Mode::Case),
             ] {
                 ui.selectable_value(&mut self.mode, mode, text);
             }
@@ -233,15 +238,17 @@ impl BulkRename {
         let renames = self.renames();
         let ready = !renames.is_empty();
         let (ok, cancel) = buttons(ui, |ui| {
-            let cancel = plain_button(ui, "Cancel", true);
-            (primary_button(ui, t, "Rename", ready), cancel)
+            let cancel = plain_button(ui, tr("Cancel"), true);
+            (primary_button(ui, t, tr("Rename"), ready), cancel)
         });
         let enter =
             !cancel.has_focus() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
         if ready && (ok.clicked() || enter) {
-            let label = format!(
-                "Rename {}",
-                super::statusbar::plural(renames.len(), "item", "items")
+            let label = trn(
+                renames.len() as u64,
+                "Rename {n} item",
+                "Rename {n} items",
+                &[],
             );
             app.push(Action::RunOp {
                 label,
@@ -272,7 +279,7 @@ impl BulkRename {
         };
         match self.mode {
             Mode::Numbered => {
-                let resp = field(ui, "New name", &mut self.base, "Holiday");
+                let resp = field(ui, tr("New name"), &mut self.base, tr("Holiday"));
                 if fresh {
                     resp.request_focus();
                     let all = egui::text::CCursorRange::select_all_str(&self.base);
@@ -280,29 +287,34 @@ impl BulkRename {
                     state.cursor.set_char_range(Some(all));
                     TextEdit::store_state(ui.ctx(), resp.id, state);
                 }
-                widgets::dim(ui, t, "Numbers are added: name (1), name (2)...");
+                widgets::dim(ui, t, tr("Numbers are added: name (1), name (2)..."));
             }
             Mode::Replace => {
-                field(ui, "Find", &mut self.find, "Text to look for");
-                field(ui, "Replace with", &mut self.replace, "Nothing: remove it");
+                field(ui, tr("Find"), &mut self.find, tr("Text to look for"));
+                field(
+                    ui,
+                    tr("Replace with"),
+                    &mut self.replace,
+                    tr("Nothing: remove it"),
+                );
                 ui.horizontal_wrapped(|ui| {
-                    widgets::check(ui, t, &mut self.case_sensitive, "Match case");
-                    widgets::check(ui, t, &mut self.include_ext, "Include the extension");
+                    widgets::check(ui, t, &mut self.case_sensitive, tr("Match case"));
+                    widgets::check(ui, t, &mut self.include_ext, tr("Include the extension"));
                 });
             }
             Mode::Template => {
-                field(ui, "Pattern", &mut self.template, "{name} {n:3}");
+                field(ui, tr("Pattern"), &mut self.template, "{name} {n:3}");
                 ui.horizontal(|ui| {
-                    ui.add_sized(vec2(80.0, 24.0), egui::Label::new("Start at"));
+                    ui.add_sized(vec2(80.0, 24.0), egui::Label::new(tr("Start at")));
                     ui.add(egui::DragValue::new(&mut self.start).range(0..=999_999));
                 });
                 ui.horizontal_wrapped(|ui| {
                     for (token, tip) in [
-                        ("{name}", "Current name without extension"),
-                        ("{n}", "Number"),
-                        ("{n:3}", "Number with three digits"),
-                        ("{date}", "Date modified"),
-                        ("{ext}", "Extension"),
+                        ("{name}", tr("Current name without extension")),
+                        ("{n}", tr("Number")),
+                        ("{n:3}", tr("Number with three digits")),
+                        ("{date}", tr("Date modified")),
+                        ("{ext}", tr("Extension")),
                     ] {
                         if widgets::chip(ui, t, token, tip).clicked() {
                             self.template.push_str(token);
@@ -313,9 +325,9 @@ impl BulkRename {
             Mode::Case => {
                 ui.horizontal_wrapped(|ui| {
                     for (text, mode) in [
-                        ("lower case", CaseMode::Lower),
-                        ("UPPER CASE", CaseMode::Upper),
-                        ("Title Case", CaseMode::Title),
+                        (tr("lower case"), CaseMode::Lower),
+                        (tr("UPPER CASE"), CaseMode::Upper),
+                        (tr("Title Case"), CaseMode::Title),
                     ] {
                         widgets::radio(ui, t, &mut self.case, mode, text);
                     }
@@ -334,7 +346,7 @@ impl BulkRename {
         let row = 22.0;
         let Some(plan) = &self.plan else {
             // Same size as the finished list, so that nothing moves under the pointer when it arrives.
-            widgets::dim(ui, t, "Checking names...");
+            widgets::dim(ui, t, tr("Checking names..."));
             egui::Frame::new()
                 .fill(t.field)
                 .corner_radius(t.radius())
@@ -356,16 +368,22 @@ impl BulkRename {
             })
             .count();
         if problems > 0 {
-            let text =
-                super::statusbar::plural(problems, "name has a problem", "names have problems");
+            let text = trn(
+                problems as u64,
+                "{n} name has a problem",
+                "{n} names have problems",
+                &[],
+            );
             ui.label(egui::RichText::new(text).color(t.danger));
         } else {
             widgets::dim(
                 ui,
                 t,
-                format!(
-                    "{} will change",
-                    super::statusbar::plural(changed, "name", "names")
+                trn(
+                    changed as u64,
+                    "{n} name will change",
+                    "{n} names will change",
+                    &[],
                 ),
             );
         }
@@ -420,7 +438,7 @@ impl BulkRename {
                             widgets::describe(
                                 &resp,
                                 egui::accesskit::Role::Label,
-                                &format!("{old} becomes {text}"),
+                                &trf("{old} becomes {new}", &[("old", &old), ("new", &text)]),
                             );
                         }
                     });

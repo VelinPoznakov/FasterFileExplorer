@@ -10,6 +10,7 @@ use eframe::egui::{
     accesskit::Role, pos2, vec2,
 };
 use fx_core::format;
+use fx_core::i18n::{msg, tr, trc, trf, trn};
 use fx_core::ops::{Conflict, ConflictSide, OpControl, Resolution};
 use fx_shell::system::format_time;
 use std::path::{Path, PathBuf};
@@ -112,20 +113,20 @@ impl Conflicts {
         }
         let n = self.list.len();
         let folder = super::sidebar::folder_label(&self.folder);
-        let files = super::statusbar::plural(n, "file already exists", "files already exist");
-        title(
-            ui,
-            t,
-            Icon::Warning,
-            t.accent_text,
-            &format!("{files} in {folder}"),
+        let heading = trn(
+            n as u64,
+            "{n} file already exists in {folder}",
+            "{n} files already exist in {folder}",
+            &[("folder", &folder)],
         );
+        title(ui, t, Icon::Warning, t.accent_text, &heading);
         let note = match self.mismatches {
-            0 => "What should happen to the files that are there already?".to_owned(),
-            1 => "One of them meets a folder of the same name and cannot be replaced.".to_owned(),
-            m => format!(
-                "{} of them meet a folder of the same name and cannot be replaced.",
-                format::count(m as u64)
+            0 => tr("What should happen to the files that are there already?").to_owned(),
+            m => trn(
+                m as u64,
+                "One of them meets a folder of the same name and cannot be replaced.",
+                "{n} of them meet a folder of the same name and cannot be replaced.",
+                &[],
             ),
         };
         widgets::dim(ui, t, note);
@@ -141,21 +142,21 @@ impl Conflicts {
     /// Decisions for all files at once. "Skip all" changes nothing and is the default.
     fn quick(&self, ui: &mut Ui, t: &Theme, fresh: bool) -> bool {
         ui.horizontal_wrapped(|ui| {
-            let skip = primary_button(ui, t, "Skip all", true);
+            let skip = primary_button(ui, t, tr("Skip all"), true);
             if fresh {
                 skip.request_focus();
             }
             if skip.clicked() {
                 return self.answer(|_| Resolution::Skip);
             }
-            if plain_button(ui, "Keep both", true).clicked() {
+            if plain_button(ui, tr("Keep both"), true).clicked() {
                 return self.answer(|_| Resolution::KeepBoth);
             }
             let possible = self.mismatches < self.list.len();
-            if plain_button(ui, "Only replace older ones", possible).clicked() {
+            if plain_button(ui, tr("Only replace older ones"), possible).clicked() {
                 return self.answer(replace_older);
             }
-            danger_button(ui, t, "Replace all", possible).clicked()
+            danger_button(ui, t, tr("Replace all"), possible).clicked()
                 && self.answer(|_| Resolution::Replace)
         })
         .inner
@@ -169,17 +170,19 @@ impl Conflicts {
         widgets::dim(
             ui,
             t,
-            format!(
-                "Chosen: {} replace, {} skip, {} keep both",
-                format::count(replace),
-                format::count(skip),
-                format::count(both)
+            trf(
+                "Chosen: {replace} replace, {skip} skip, {both} keep both",
+                &[
+                    ("replace", &format::count(replace)),
+                    ("skip", &format::count(skip)),
+                    ("both", &format::count(both)),
+                ],
             ),
         );
         let (apply, cancel) = super::dialogs::buttons(ui, |ui| {
-            let cancel = plain_button(ui, "Cancel operation", true);
+            let cancel = plain_button(ui, tr("Cancel operation"), true);
             (
-                primary_button(ui, t, "Use these choices", replace + both > 0),
+                primary_button(ui, t, tr("Use these choices"), replace + both > 0),
                 cancel,
             )
         });
@@ -241,7 +244,7 @@ fn row(
     rect: Rect,
 ) -> Option<Resolution> {
     let left = rect.left() + 8.0;
-    let choices_w = 210.0_f32.min(rect.width() * 0.5);
+    let choices_w = 246.0_f32.min(rect.width() * 0.5);
     let room = rect.width() - choices_w - 20.0;
     let shown = c.target.path.strip_prefix(folder).unwrap_or(&c.target.path);
     let name = shown.to_string_lossy();
@@ -257,7 +260,7 @@ fn row(
         ui,
         t,
         pos2(left, rect.top() + 31.0),
-        "New",
+        trc("New", "conflict"),
         &c.source,
         &c.target,
         room,
@@ -266,7 +269,7 @@ fn row(
         ui,
         t,
         pos2(left, rect.top() + 47.0),
-        "Existing",
+        trc("Existing", "conflict"),
         &c.target,
         &c.source,
         room,
@@ -277,9 +280,9 @@ fn row(
     let mut picked = None;
     let width = choices_w / 3.0;
     for (i, (r, short, long)) in [
-        (Resolution::Skip, "Skip", "Skip"),
-        (Resolution::KeepBoth, "Both", "Keep both of"),
-        (Resolution::Replace, "Replace", "Replace"),
+        (Resolution::Skip, tr("Skip"), msg("Skip {name}")),
+        (Resolution::KeepBoth, tr("Both"), msg("Keep both of {name}")),
+        (Resolution::Replace, tr("Replace"), msg("Replace {name}")),
     ]
     .into_iter()
     .enumerate()
@@ -297,7 +300,7 @@ fn row(
         };
         let resp = ui.interact(r_rect, Id::unique(("conflict", n, i)), sense);
         segment(ui, t, r_rect, &resp, short, choice == r, enabled);
-        let label = format!("{long} {name}");
+        let label = trf(long, &[("name", &name)]);
         resp.widget_info(|| {
             egui::WidgetInfo::selected(Role::RadioButton, enabled, choice == r, &label)
         });
@@ -363,9 +366,9 @@ fn side(
     );
     x += 18.0;
     widgets::line(ui, pos2(x, at.y), label, font.clone(), t.text_dim, 60.0);
-    x += 54.0;
+    x += 60.0;
     let facts = if this.is_dir {
-        format!("Folder, {}", format_time(this.modified))
+        trf("Folder, {time}", &[("time", &format_time(this.modified))])
     } else {
         format!(
             "{}, {}",
@@ -376,10 +379,10 @@ fn side(
     x += widgets::line(ui, pos2(x, at.y), &facts, font.clone(), t.text, end - x) + 10.0;
     let mut marks = Vec::new();
     if is_newer(this, other) {
-        marks.push("newer");
+        marks.push(tr("newer"));
     }
     if !this.is_dir && !other.is_dir && this.size > other.size {
-        marks.push("larger");
+        marks.push(tr("larger"));
     }
     if !marks.is_empty() && x < end {
         widgets::line(

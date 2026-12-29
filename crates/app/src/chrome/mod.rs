@@ -9,9 +9,11 @@ mod address;
 mod bulk;
 mod conflicts;
 mod dialogs;
+mod explorer_entry;
 mod fonts;
 mod icons;
 mod keys;
+mod language;
 mod menu;
 mod motion;
 mod nav;
@@ -21,6 +23,7 @@ mod places;
 mod properties;
 mod remember;
 mod search;
+mod settings_page;
 mod sidebar;
 mod sidepane;
 mod start;
@@ -31,10 +34,13 @@ mod theme;
 mod toasts;
 mod toolbar;
 mod tree;
+mod updates;
 mod widgets;
 mod worker;
 
-pub use startup::{before_exit, initial_locations};
+pub use language::apply as set_language;
+pub(crate) use sidebar::drop_name;
+pub use startup::{before_exit, initial_locations, initial_selection, initial_tab};
 pub use theme::Theme;
 // Also used by the file panes.
 pub(crate) use fonts::medium;
@@ -46,8 +52,9 @@ use crate::{Action, panes};
 use dialogs::Dialog;
 use eframe::egui::{self, ViewportCommand};
 use fx_core::Location;
+use fx_core::i18n::{tr_msg, trf};
 use fx_core::location::{is_same_or_inside, same_path};
-use fx_core::settings::{Settings, SidePane};
+use fx_core::settings::{Settings, SidePane, ZOOM};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use theme::SystemLook;
@@ -88,6 +95,7 @@ pub struct ChromeState {
     ops_panel: ops_panel::OpsPanel,
     keys: keys::Keys,
     geometry: startup::Geometry,
+    updates: updates::Updates,
     /// There is something to paste (checked once per frame).
     can_paste: bool,
     /// Shell calls whose only result is an error or a short confirmation.
@@ -120,6 +128,9 @@ impl ChromeState {
         let system = SystemLook::read();
         let theme = Theme::new(settings, system);
         theme::apply(ctx, &theme, settings.compact, system.animations);
+        if settings.zoom != 1.0 {
+            ctx.set_zoom_factor(settings.zoom);
+        }
         // The window geometry is stored at the first exit, so without one this is the first start.
         let seed_pins =
             settings.pinned.is_empty() && settings.window.is_none() && !settings.origin.is_unread();
@@ -146,6 +157,7 @@ impl ChromeState {
             ops_panel: Default::default(),
             keys: Default::default(),
             geometry: startup::Geometry::from_settings(settings),
+            updates: Default::default(),
             can_paste: false,
             calls: Vec::new(),
             pin_job: None,
@@ -238,6 +250,9 @@ pub fn pump(ctx: &egui::Context, app: &mut App) {
         crate::native::color_title_bar(app.hwnd, t.sidebar, t.text, t.line);
     }
     app.chrome.geometry.update(ctx);
+    // Also changed by egui itself (Ctrl and plus, minus or zero).
+    app.settings.zoom = ctx.zoom_factor();
+    updates::pump(ctx, app);
     system_changes(ctx, app);
     app.chrome.can_paste = panes::can_paste(app);
     if app.chrome.places.pump(ctx) {
@@ -312,7 +327,7 @@ fn remember_places(ctx: &egui::Context, app: &mut App) {
 }
 
 /// At exit: the last numbers.
-fn remember_at_exit(app: &mut App) {
+pub(crate) fn remember_at_exit(app: &mut App) {
     if let Some(job) = app.chrome.remember_job.take() {
         job.wait();
     }
@@ -389,9 +404,14 @@ fn note_location(app: &mut App) {
 
 fn save_when_dirty(ctx: &egui::Context, app: &mut App) {
     if let Some(Err(e)) = take(&mut app.chrome.save_job) {
-        app.chrome
-            .toasts
-            .add(format!("Could not save settings: {e}"), true, None);
+        app.chrome.toasts.add(
+            trf(
+                "Could not save settings: {error}",
+                &[("error", &tr_msg(&e))],
+            ),
+            true,
+            None,
+        );
     }
     notice_changes(app);
     if !app.chrome.settings_dirty || app.chrome.save_job.is_some() {
@@ -516,7 +536,20 @@ pub fn overlays(ui: &mut egui::Ui, app: &mut App) {
     palette::show(ui, app);
     dialogs::show(ui, app);
     motion::slide_in(ui.ctx());
+    refresh_places(ui.ctx(), app);
     app.chrome.captured = app.chrome.captures_now(ui.ctx());
+}
+
+/// The panes execute "Refresh" for their lists. What we show is read again as well.
+fn refresh_places(ctx: &egui::Context, app: &mut App) {
+    if !app.actions.iter().any(|a| matches!(a, Action::Refresh)) {
+        return;
+    }
+    app.chrome.refresh_places = true;
+    if *app.pane().location() == Location::Network {
+        app.chrome.places.refresh_network(ctx);
+    }
+    ctx.request_repaint();
 }
 
 pub fn handle(ctx: &egui::Context, app: &mut App, action: Action) {
@@ -593,9 +626,10 @@ pub fn handle(ctx: &egui::Context, app: &mut App, action: Action) {
             } else {
                 1.0
             };
-            ctx.set_zoom_factor(zoom.clamp(0.5, 3.0));
+            ctx.set_zoom_factor(zoom.clamp(*ZOOM.start(), *ZOOM.end()));
         }
-        Action::Toast { text, error } => app.chrome.toasts.add(text, error, None),
+        Action::Toast { text, error: true } => app.chrome.toasts.add(text, true, None),
+        Action::Toast { text, error: false } => app.chrome.toasts.hint(text),
         Action::OpFinished {
             label,
             outcome,
@@ -645,7 +679,7 @@ fn eject(ctx: &egui::Context, app: &mut App, root: PathBuf) {
     app.chrome.side = Default::default();
     app.chrome.sidebar.collapse(&root);
     panes::release_drive(app, &root);
-    let done = format!("{} can be removed now", root.display());
+    let done = trf("{drive} can be removed now", &[("drive", &root.display())]);
     let job = Job::spawn(ctx, "eject", move |_| {
         // The current directory of a process counts as an open folder as well.
         if std::env::current_dir().is_ok_and(|dir| is_same_or_inside(&dir, &root)) {
@@ -680,6 +714,36 @@ fn new_window(ctx: &egui::Context, app: &mut App) {
             .arg(address)
             .spawn()
             .map(drop)
-            .map_err(|e| format!("Could not open a new window: {e}"))
+            .map_err(|e| trf("Could not open a new window: {error}", &[("error", &e)]))
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_reads_drives_and_places_again() {
+        let mut ui = egui_kittest::Harness::builder().build_ui_state(
+            |ui, app: &mut Option<App>| {
+                app.get_or_insert_with(|| {
+                    App::new(ui.ctx(), Default::default(), None, 0, Vec::new())
+                })
+                .frame(ui)
+            },
+            None,
+        );
+        ui.run_steps(3);
+        assert_eq!(
+            *ui.state().as_ref().unwrap().pane().location(),
+            Location::Home
+        );
+        let waiting = |app: &Option<App>| app.as_ref().unwrap().chrome.refresh_places;
+        assert!(!waiting(ui.state()));
+        ui.state_mut().as_mut().unwrap().push(Action::Refresh);
+        ui.step();
+        assert!(waiting(ui.state()));
+        ui.step();
+        assert!(!waiting(ui.state()), "done once");
+    }
 }

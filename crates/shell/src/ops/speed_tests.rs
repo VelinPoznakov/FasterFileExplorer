@@ -131,3 +131,85 @@ fn recycling_speed() {
     );
     assert!(super::tests::bin_items_of(&d).is_empty());
 }
+
+/// One measurement, for comparing two builds in turn: `FX_SPEED` = what, `FX_SPEED_DIR` = folder with the test files,
+/// which are created if missing and stay for the next time.
+#[test]
+#[ignore = "measurement"]
+fn one_measurement() {
+    let (Ok(what), Some(d)) = (std::env::var("FX_SPEED"), std::env::var_os("FX_SPEED_DIR")) else {
+        return;
+    };
+    let d = PathBuf::from(d);
+    let (source, tree, big, work) = (
+        d.join("many"),
+        d.join("tree"),
+        d.join("big.bin"),
+        d.join("work"),
+    );
+    if !source.exists() {
+        many(&source, 5000);
+        for i in 0..100 {
+            many(&tree.join(format!("{}/{i}", i % 10)), 50);
+        }
+        let data: Vec<u8> = (0..64u32 << 20)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect();
+        let mut file = fs::File::create(&big).unwrap();
+        for _ in 0..32 {
+            std::io::Write::write_all(&mut file, &data).unwrap();
+        }
+    }
+    let _ = fs::remove_dir_all(&work);
+    let (from, to) = (work.join("from"), work.join("to"));
+    fs::create_dir_all(&from).unwrap();
+    fs::create_dir_all(&to).unwrap();
+    let copy = |sources, dest_dir: &Path| OpRequest::Copy {
+        sources,
+        dest_dir: dest_dir.into(),
+        keep_both: false,
+    };
+    // Fewer files allow for more rounds.
+    let count = std::env::var("FX_SPEED_COUNT")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(5000);
+    let some = |dir: &Path| children(dir).into_iter().take(count).collect::<Vec<_>>();
+    let request = match what.as_str() {
+        "copy" => copy(some(&source), &to),
+        "copy-tree" => copy(vec![tree.clone()], &to),
+        "big" => copy(vec![big], &to),
+        "small" => copy(vec![source.join("7.txt")], &to),
+        "delete" => {
+            timed(copy(vec![tree.clone()], &from));
+            OpRequest::Delete {
+                paths: vec![from.join("tree")],
+                permanent: true,
+            }
+        }
+        _ => {
+            timed(copy(some(&source), &from));
+            if what == "move-rights" {
+                let args = [to.to_str().unwrap(), "/grant", "*S-1-5-11:(OI)(CI)(M)"];
+                assert!(super::fidelity::tool("icacls", &args));
+            }
+            OpRequest::Move {
+                sources: children(&from),
+                dest_dir: to.clone(),
+                keep_both: false,
+            }
+        }
+    };
+    let time = if what == "bare" {
+        let sources = children(&from);
+        let start = Instant::now();
+        for path in &sources {
+            fs::rename(path, to.join(path.file_name().unwrap())).unwrap();
+        }
+        start.elapsed().as_secs_f64()
+    } else {
+        timed(request)
+    };
+    fs::remove_dir_all(&work).unwrap();
+    println!("RESULT {what} {:.1}", time * 1000.0);
+}

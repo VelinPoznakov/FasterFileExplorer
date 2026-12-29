@@ -7,6 +7,7 @@ use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Galley, Id, Rect, Response, Sense, Stroke,
     StrokeKind, TextStyle, Ui, WidgetInfo, accesskit::Role, pos2, vec2,
 };
+use fx_core::i18n::tr;
 use fx_shell::images::ImageKey;
 use std::sync::Arc;
 use std::time::Duration;
@@ -295,7 +296,7 @@ pub fn spinner(ui: &mut Ui, t: &Theme) -> Response {
         ui.painter().line(points, Stroke::new(2.0, t.accent_text));
         animate(ui.ctx());
     }
-    resp.widget_info(|| WidgetInfo::labeled(Role::ProgressIndicator, true, "Loading"));
+    resp.widget_info(|| WidgetInfo::labeled(Role::ProgressIndicator, true, tr("Loading")));
     resp
 }
 
@@ -329,7 +330,7 @@ pub fn progress(ui: &mut Ui, t: &Theme, share: Option<f32>, moving: bool) {
     }
     let value = f64::from(share.unwrap_or(0.0)) * 100.0;
     resp.widget_info(|| {
-        let mut info = WidgetInfo::labeled(Role::ProgressIndicator, true, "Progress");
+        let mut info = WidgetInfo::labeled(Role::ProgressIndicator, true, tr("Progress"));
         info.value = Some(value);
         info
     });
@@ -430,6 +431,28 @@ pub enum Mark {
     None,
     Check(bool),
     Radio(bool),
+}
+
+/// Contents of a menu. One that is higher than the window can be scrolled; otherwise its last entries would be out of reach.
+pub fn menu_body<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    // Frame of the menu and a little air.
+    let room = (ui.ctx().content_rect().height() - 24.0).max(MENU_ROW);
+    ui.spacing_mut().item_spacing.y = 1.0;
+    egui::ScrollArea::vertical()
+        .max_height(room)
+        .min_scrolled_height(room)
+        .show(ui, add)
+        .inner
+}
+
+/// Menu below a button; a click on the button opens it.
+pub fn drop_down<R>(resp: &Response, add: impl FnOnce(&mut Ui) -> R) {
+    egui::Popup::menu(resp).show(|ui| menu_body(ui, add));
+}
+
+/// Menu for a right click.
+pub fn context_menu<R>(resp: &Response, add: impl FnOnce(&mut Ui) -> R) {
+    egui::Popup::context_menu(resp).show(|ui| menu_body(ui, add));
 }
 
 /// Height of a menu entry.
@@ -539,6 +562,9 @@ impl<'a> MenuItem<'a> {
                 Mark::Radio(on) => describe_selected(&resp, Role::MenuItemRadio, on, self.text),
                 Mark::None => describe(&resp, Role::MenuItem, self.text),
             }
+            if resp.gained_focus() {
+                resp.scroll_to_me(None);
+            }
             resp
         })
         .inner
@@ -549,7 +575,7 @@ impl<'a> MenuItem<'a> {
         let enabled = self.enabled;
         let resp = self.show(ui, t);
         if enabled {
-            egui::containers::menu::SubMenu::new().show(ui, &resp, content);
+            egui::containers::menu::SubMenu::new().show(ui, &resp, |ui| menu_body(ui, content));
         }
     }
 }
@@ -723,6 +749,24 @@ pub fn short_path(path: &str, max_chars: usize) -> String {
         .skip(count - (max_chars - max_chars / 3 - 1))
         .collect();
     format!("{head}…{tail}")
+}
+
+/// As much of a path as fits into `width`, shortened in the middle.
+pub fn fitting_path(ui: &Ui, path: &str, font: &FontId, width: f32) -> String {
+    let wide = |text: &str| text_width(ui, text, font.clone());
+    let all = wide(path);
+    if all <= width {
+        return path.to_owned();
+    }
+    let count = path.chars().count();
+    let mut chars = (count as f32 * width / all) as usize;
+    loop {
+        let text = short_path(path, chars.max(8));
+        if chars <= 8 || wide(&text) <= width {
+            return text;
+        }
+        chars -= 1;
+    }
 }
 
 /// Square with a tick (`round`: a dot) and a caption. Returns true when it was clicked.

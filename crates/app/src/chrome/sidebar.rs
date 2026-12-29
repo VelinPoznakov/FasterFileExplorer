@@ -9,10 +9,9 @@ use super::widgets::{self, IconButton, MenuItem, menu_separator};
 use crate::pictures::Pic;
 use crate::state::App;
 use crate::{Action, panes};
-use eframe::egui::{
-    self, Id, Popup, Rect, Response, Sense, Stroke, Ui, accesskit::Role, pos2, vec2,
-};
+use eframe::egui::{self, Id, Rect, Response, Sense, Stroke, Ui, accesskit::Role, pos2, vec2};
 use fx_core::Location;
+use fx_core::i18n::{msg, tr, trf, trn};
 use fx_core::location::same_path;
 use fx_shell::places::DriveKind;
 use std::path::{Path, PathBuf};
@@ -21,6 +20,15 @@ use std::sync::Arc;
 /// Drop destinations that are not folders (the last component is what the drag hint shows). `intercept_drops` turns them into the right action before anything runs.
 const DROP_ON_BIN: &str = "shell:bin\\Recycle Bin";
 const DROP_ON_PINS: &str = "shell:pins\\Pinned folders";
+
+/// What the drag hint says about these two.
+pub fn drop_name(dest: &Path) -> Option<&'static str> {
+    match dest.to_str()? {
+        DROP_ON_BIN => Some(tr("Recycle Bin")),
+        DROP_ON_PINS => Some(tr("Pinned folders")),
+        _ => None,
+    }
+}
 
 pub struct Sidebar {
     tree: Tree,
@@ -113,12 +121,12 @@ fn rows(app: &App) -> Vec<Row> {
     let section = |title: &'static str| Row::new(Kind::Section, 0, title, None);
     // Dropping folders on Home pins them, as in Explorer.
     let home = if app.panes.dragging() {
-        "Home (drop to pin)"
+        tr("Home (drop to pin)")
     } else {
-        "Home"
+        tr("Home")
     };
     let mut v = vec![
-        section("Favorites"),
+        section(tr("Favorites")),
         Row::new(Kind::Virtual(Location::Home), 0, home, None),
     ];
     for (i, p) in app.settings.pinned.iter().enumerate() {
@@ -131,7 +139,7 @@ fn rows(app: &App) -> Vec<Row> {
         return v;
     }
     if !places.folders.cloud.is_empty() {
-        v.push(section("Cloud"));
+        v.push(section(tr("Cloud")));
     }
     for c in &places.folders.cloud {
         v.push(Row::new(
@@ -141,8 +149,8 @@ fn rows(app: &App) -> Vec<Row> {
             Some(c.path.as_path().into()),
         ));
     }
-    v.push(section("Locations"));
-    let mut pc = Row::new(Kind::Virtual(Location::ThisPc), 0, "This PC", None);
+    v.push(section(tr("Locations")));
+    let mut pc = Row::new(Kind::Virtual(Location::ThisPc), 0, tr("This PC"), None);
     pc.expanded = Some(side.this_pc_open);
     v.push(pc);
     if side.this_pc_open {
@@ -173,7 +181,7 @@ fn rows(app: &App) -> Vec<Row> {
             });
         }
     }
-    let mut net = Row::new(Kind::Virtual(Location::Network), 0, "Network", None);
+    let mut net = Row::new(Kind::Virtual(Location::Network), 0, tr("Network"), None);
     net.expanded = Some(side.network_open);
     v.push(net);
     if side.network_open {
@@ -189,15 +197,15 @@ fn rows(app: &App) -> Vec<Row> {
                 }));
             }
             Some(_) if !places.network_loading() => {
-                v.push(Row::new(Kind::Note, 1, "Nothing found", None))
+                v.push(Row::new(Kind::Note, 1, tr("Nothing found"), None))
             }
-            _ => v.push(Row::new(Kind::Note, 1, "Searching...", None)),
+            _ => v.push(Row::new(Kind::Note, 1, tr("Searching..."), None)),
         }
     }
     v.push(Row::new(
         Kind::Virtual(Location::RecycleBin),
         0,
-        "Recycle Bin",
+        tr("Recycle Bin"),
         None,
     ));
     v
@@ -213,7 +221,7 @@ pub fn toggle_button(ui: &mut Ui, app: &mut App, t: &Theme) {
         return;
     }
     let open = app.chrome.sidebar.floating.is_some();
-    let resp = IconButton::new(Icon::Menu, "Sidebar")
+    let resp = IconButton::new(Icon::Menu, tr("Sidebar"))
         .selected(open)
         .size(30.0)
         .show(ui, t);
@@ -472,8 +480,12 @@ fn chevron(
         7.0,
         color,
     );
-    let verb = if open { "Collapse" } else { "Expand" };
-    widgets::describe(&resp, Role::Button, &format!("{verb} {}", row.label));
+    let label = if open {
+        msg("Collapse {name}")
+    } else {
+        msg("Expand {name}")
+    };
+    widgets::describe(&resp, Role::Button, &trf(label, &[("name", &row.label)]));
     if resp.clicked() {
         set_expanded(app, row, !open);
     }
@@ -673,29 +685,36 @@ fn eject_button(ui: &Ui, app: &mut App, t: &Theme, row: &Row, rect: Rect) -> boo
     );
     widgets::paint_round(ui, t, r, &resp, false);
     icons::paint(ui.painter(), r.center(), Icon::Eject, 11.0, t.text_faint);
-    widgets::describe(&resp, Role::Button, &format!("Eject {}", row.label));
+    widgets::describe(
+        &resp,
+        Role::Button,
+        &trf("Eject {name}", &[("name", &row.label)]),
+    );
     if resp.clicked() {
         app.push(Action::Eject(root));
     }
-    resp.on_hover_text("Eject");
+    resp.on_hover_text(tr("Eject"));
     true
 }
 
 fn row_menu(app: &mut App, t: &Theme, row: &Row, resp: &Response) {
     let Some(loc) = row.location() else { return };
-    Popup::context_menu(resp).show(|ui| {
-        if MenuItem::new(Icon::Folder, "Open").show(ui, t).clicked() {
+    widgets::context_menu(resp, |ui| {
+        if MenuItem::new(Icon::Folder, tr("Open"))
+            .show(ui, t)
+            .clicked()
+        {
             app.push(go(row, loc.clone()));
         }
         if !matches!(row.kind, Kind::NetPlace)
-            && MenuItem::new(Icon::Add, "Open in new tab")
+            && MenuItem::new(Icon::Add, tr("Open in new tab"))
                 .show(ui, t)
                 .clicked()
         {
             app.push(Action::NavigateNewTab(loc.clone(), true));
         }
         if let Some(open) = row.expanded
-            && MenuItem::new(None, if open { "Collapse" } else { "Expand" })
+            && MenuItem::new(None, if open { tr("Collapse") } else { tr("Expand") })
                 .show(ui, t)
                 .clicked()
         {
@@ -707,7 +726,7 @@ fn row_menu(app: &mut App, t: &Theme, row: &Row, resp: &Response) {
         if loc == Location::RecycleBin {
             menu_separator(ui, t);
             let full = app.chrome.places.bin.0 > 0;
-            if MenuItem::new(Icon::Delete, "Empty Recycle Bin")
+            if MenuItem::new(Icon::Delete, tr("Empty Recycle Bin"))
                 .enabled(full)
                 .show(ui, t)
                 .clicked()
@@ -717,7 +736,7 @@ fn row_menu(app: &mut App, t: &Theme, row: &Row, resp: &Response) {
         }
         if matches!(loc, Location::ThisPc | Location::Network) {
             menu_separator(ui, t);
-            if MenuItem::new(Icon::MapDrive, "Map network drive")
+            if MenuItem::new(Icon::MapDrive, tr("Map network drive"))
                 .show(ui, t)
                 .clicked()
             {
@@ -730,21 +749,21 @@ fn row_menu(app: &mut App, t: &Theme, row: &Row, resp: &Response) {
 fn folder_entries(ui: &mut Ui, app: &mut App, t: &Theme, p: &Path, kind: &Kind) {
     let pinned = super::tabs::is_pinned(app, p);
     let (icon, text) = if pinned {
-        (Icon::Unpin, "Unpin")
+        (Icon::Unpin, tr("Unpin"))
     } else {
-        (Icon::Pin, "Pin")
+        (Icon::Pin, tr("Pin"))
     };
     if MenuItem::new(icon, text).show(ui, t).clicked() {
         app.push(Action::TogglePin(p.to_path_buf()));
     }
     menu_separator(ui, t);
-    if MenuItem::new(Icon::Copy, "Copy as path")
+    if MenuItem::new(Icon::Copy, tr("Copy as path"))
         .show(ui, t)
         .clicked()
     {
         ui.ctx().copy_text(format!("\"{}\"", p.display()));
     }
-    if MenuItem::new(Icon::Terminal, "Open terminal here")
+    if MenuItem::new(Icon::Terminal, tr("Open terminal here"))
         .show(ui, t)
         .clicked()
     {
@@ -755,11 +774,13 @@ fn folder_entries(ui: &mut Ui, app: &mut App, t: &Theme, p: &Path, kind: &Kind) 
     }
     if matches!(kind, Kind::Drive(_))
         && super::toolbar::ejectable(app, p)
-        && MenuItem::new(Icon::Eject, "Eject").show(ui, t).clicked()
+        && MenuItem::new(Icon::Eject, tr("Eject"))
+            .show(ui, t)
+            .clicked()
     {
         app.push(Action::Eject(p.to_path_buf()));
     }
-    if MenuItem::new(Icon::Info, "Properties")
+    if MenuItem::new(Icon::Info, tr("Properties"))
         .show(ui, t)
         .clicked()
     {
@@ -779,23 +800,17 @@ fn tooltip(app: &App, row: &Row, resp: Response) {
             .drives
             .get(*i)
             .filter(|d| d.total > 0)
-            .map(|d| {
-                format!(
-                    "{}\n{} free of {}",
-                    d.name,
-                    fx_core::format::size(d.free),
-                    fx_core::format::size(d.total)
-                )
-            }),
+            .map(|d| format!("{}\n{}", d.name, super::start::free_text(d))),
         Kind::Virtual(Location::RecycleBin) => {
             let (n, bytes) = app.chrome.places.bin;
             Some(if n == 0 {
-                "Empty".into()
+                tr("Empty").into()
             } else {
-                format!(
-                    "{} items, {}",
-                    fx_core::format::count(n),
-                    fx_core::format::size(bytes)
+                trn(
+                    n,
+                    "{n} item, {size}",
+                    "{n} items, {size}",
+                    &[("size", &fx_core::format::size(bytes))],
                 )
             })
         }

@@ -4,7 +4,7 @@ use super::ops::{self, Kind, OpInner, Prepared, background, folder_key, toast};
 use crate::state::App;
 use crate::{Action, chrome};
 use fx_core::entry::Entry;
-use fx_core::format::count;
+use fx_core::i18n::{tr, trf, trn};
 use fx_core::ops::OpRequest;
 use fx_core::undo::{Stamp, Stamps, UndoEntry, at_risk};
 use std::collections::{HashSet, VecDeque};
@@ -53,7 +53,7 @@ pub fn request(app: &mut App, redo: bool, only: Option<u64>) {
     if chrome::native_command_running(app) {
         // Its result is not known yet, so undo would reach for something older.
         app.push(Action::Toast {
-            text: "Wait until the command from Windows' menu has finished.".into(),
+            text: tr("Wait until the command from Windows' menu has finished.").into(),
             error: false,
         });
         return;
@@ -204,9 +204,9 @@ fn advance(app: &mut App) {
         let other = step.only.is_some() && step.only != app.undo.undo_id();
         if other || step.asked_at != app.undo.changes() {
             app.panes.undoing.waiting.pop_front();
-            app.push(toast(
+            app.push(toast(tr(
                 "Nothing was undone, because another operation has finished in the meantime.",
-            ));
+            )));
             continue;
         }
         let entry = if step.redo {
@@ -221,12 +221,12 @@ fn advance(app: &mut App) {
         if entry.barrier {
             app.panes.undoing.waiting.pop_front();
             let text = if entry.partly {
-                format!(
-                    "“{}” can't be undone completely. Undo once more takes back the part that can.",
-                    entry.label
+                trf(
+                    "“{action}” can't be undone completely. Undo once more takes back the part that can.",
+                    &[("action", &entry.label)],
                 )
             } else {
-                format!("“{}” can't be undone.", entry.label)
+                trf("“{action}” can't be undone.", &[("action", &entry.label)])
             };
             app.push(Action::Toast { text, error: false });
             continue;
@@ -282,10 +282,7 @@ pub fn put_back(app: &mut App, entry: UndoEntry, redo: bool) {
 }
 
 fn give_up(app: &mut App, entry: &UndoEntry) {
-    app.push(toast(format!(
-        "“{}” can't be undone or redone any more, because another operation has finished since.",
-        entry.label
-    )));
+    app.push(toast(trf("“{action}” can't be undone or redone any more, because another operation has finished since.", &[("action", &entry.label)])));
 }
 
 fn run(app: &mut App, entry: UndoEntry, redo: bool) {
@@ -349,14 +346,7 @@ pub fn answer(app: &mut App, yes: bool) {
 /// Tell about the part of an operation that undo could not reach.
 pub fn report_lost(app: &mut App, label: &str, lost: usize) {
     if lost > 0 {
-        let items = if lost == 1 {
-            "1 item".into()
-        } else {
-            format!("{} items", count(lost as u64))
-        };
-        app.push(toast(format!(
-            "“{label}” was undone only in part: {items} had replaced something or had been deleted for good."
-        )));
+        app.push(toast(trn(lost as u64, "“{action}” was undone only in part: {n} item had replaced something or had been deleted for good.", "“{action}” was undone only in part: {n} items had replaced something or had been deleted for good.", &[("action", &label)])));
     }
 }
 
@@ -389,9 +379,23 @@ fn compare(paths: Vec<PathBuf>, before: &Stamps) -> Vec<PathBuf> {
         .collect()
 }
 
+/// USB sticks and some servers note times in whole seconds, or only every second one. A file changed just now could be
+/// changed again without looking any different, unless its length tells (which it does if there is nothing in it yet).
+fn may_change_unseen(entry: &Entry) -> bool {
+    const SECOND: u64 = 10_000_000;
+    entry.size > 0
+        && entry.modified != 0
+        && entry.modified.is_multiple_of(SECOND)
+        && fx_core::format::now_filetime().abs_diff(entry.modified) <= 2 * SECOND
+}
+
+/// `None`: nothing is there, or nothing can be said about it. Then the user is asked.
 fn stamp_of(path: &Path, budget: &mut usize) -> Option<Stamp> {
     let entry = fx_fs::list::stat(path).ok()?;
     if !entry.is_dir() {
+        if may_change_unseen(&entry) {
+            return None;
+        }
         return Some(Stamp {
             is_dir: false,
             size: entry.size,
@@ -432,7 +436,7 @@ fn digest(root: &Path, budget: &mut usize) -> u64 {
                     folders.push_back(e.path(&dir));
                 }
             } else {
-                (e.size, e.modified).hash(&mut hash);
+                (e.size, e.modified, may_change_unseen(e)).hash(&mut hash);
             }
         }
     }
@@ -473,5 +477,32 @@ mod tests {
         fs::remove_dir_all(at("d")).unwrap();
         fs::write(at("d"), "").unwrap();
         assert_eq!(compare(vec![at("d")], &folder), [at("d")], "a file instead");
+    }
+
+    /// Like on a USB stick with FAT or exFAT.
+    #[test]
+    fn coarse_times_are_not_trusted() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |s: &str| dir.path().join(s);
+        fs::create_dir(at("d")).unwrap();
+        let save = |path: &Path, text: &str, secs: u64| {
+            fs::write(path, text).unwrap();
+            let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+            let file = fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(time).unwrap();
+        };
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+        let (file, inside) = (at("f"), at("d/f"));
+        save(&file, "one", now);
+        save(&inside, "one", now);
+        save(&at("empty"), "", now);
+        save(&at("old"), "one", now - 60);
+        let paths = vec![file.clone(), at("d"), at("empty"), at("old")];
+        let before = collect(paths.clone());
+        save(&file, "two", now);
+        save(&inside, "two", now);
+        // Not asked at once, so the time looks good by then.
+        std::thread::sleep(std::time::Duration::from_millis(3100));
+        assert_eq!(compare(paths, &before), [file, at("d")]);
     }
 }

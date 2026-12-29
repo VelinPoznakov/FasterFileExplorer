@@ -1,12 +1,13 @@
 //! Keeps the listing of a pane in step with the disk: loading, watching, merging changes, re-sorting.
-use super::loader::{self, Msg, Pending, Request, Snapshot, Update};
+use super::loader::{self, LateWake, Msg, Pending, Request, Snapshot, Update};
 use super::util::{drop_entries, find_names, pane_wake, pos_of, recount};
 use super::{GRACE, Ghost, Kept, PaneInner, Place, SelectAfter, Then, merge, nav, pool};
 use crate::Action;
 use crate::state::{App, LoadState, Pane};
-use crossbeam_channel::{Sender, TryRecvError};
+use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use eframe::egui;
-use fx_core::settings::Settings;
+use fx_core::i18n::{tr, trf};
+use fx_core::settings::{FolderView, Settings};
 use fx_core::view::ViewSpec;
 use fx_core::{Entry, Location};
 use fx_fs::watch::WatchEvent;
@@ -18,18 +19,64 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 pub fn spec_for(settings: &Settings, pane: &Pane) -> ViewSpec {
+    spec_of(settings, &pane.folder_view, pane.filter.clone())
+}
+
+fn spec_of(settings: &Settings, view: &FolderView, filter: String) -> ViewSpec {
     ViewSpec {
-        sort: pane.folder_view.sort,
-        group: pane.folder_view.group,
+        sort: view.sort,
+        group: view.group,
         show_hidden: settings.show_hidden,
         show_system: settings.show_system,
         folders_first: settings.folders_first,
-        filter: pane.filter.clone(),
+        filter,
+    }
+}
+
+/// The listing of the first folder, begun while the window is still being created.
+pub struct First {
+    loc: Location,
+    spec: ViewSpec,
+    load: loader::Load,
+    events: Receiver<WatchEvent>,
+    wake: LateWake,
+}
+
+impl First {
+    /// `None`: not worth it, or not possible without a window.
+    pub fn begin(settings: &Settings, loc: &Location) -> Option<Self> {
+        loc.folder().filter(|dir| !loader::is_server(dir))?;
+        let spec = spec_of(settings, &super::initial_view(settings, loc), String::new());
+        let (tx, events) = crossbeam_channel::unbounded();
+        let wake = LateWake::default();
+        let request = Request {
+            loc: loc.clone(),
+            spec: spec.clone(),
+            watch: Some(tx),
+            late: Some(wake.clone()),
+        };
+        Some(Self {
+            loc: loc.clone(),
+            spec,
+            load: loader::start(request, wake.wake()),
+            events,
+            wake,
+        })
     }
 }
 
 /// Start showing `pane.location()` from scratch.
 pub fn start_load(ctx: &egui::Context, settings: &Settings, pane: &mut Pane) {
+    start_or_adopt(ctx, settings, pane, None);
+}
+
+/// `first`: used if it is what the pane needs.
+pub fn start_or_adopt(
+    ctx: &egui::Context,
+    settings: &Settings,
+    pane: &mut Pane,
+    first: Option<First>,
+) {
     let old = std::mem::take(&mut pane.entries);
     let old_view = std::mem::take(&mut pane.view);
     let inner = &mut pane.inner;
@@ -87,16 +134,26 @@ pub fn start_load(ctx: &egui::Context, settings: &Settings, pane: &mut Pane) {
         return;
     }
     pane.load = LoadState::Loading;
-    let watch = matches!(loc, Location::Folder(_)).then(|| {
-        let (tx, rx) = crossbeam_channel::unbounded();
-        inner.events = Some(rx);
-        tx
-    });
     let spec = spec_for(settings, pane);
-    pane.inner.load = Some(loader::start(
-        Request { loc, spec, watch },
-        pane_wake(ctx, &pane.inner.hidden),
-    ));
+    let wake = pane_wake(ctx, &pane.inner.hidden);
+    if let Some(first) = first.filter(|f| f.loc == loc && f.spec == spec) {
+        first.wake.connect(wake);
+        pane.inner.events = Some(first.events);
+        pane.inner.load = Some(first.load);
+    } else {
+        let watch = matches!(loc, Location::Folder(_)).then(|| {
+            let (tx, rx) = crossbeam_channel::unbounded();
+            pane.inner.events = Some(rx);
+            tx
+        });
+        let request = Request {
+            loc,
+            spec,
+            watch,
+            late: None,
+        };
+        pane.inner.load = Some(loader::start(request, wake));
+    }
     ctx.request_repaint_after(GRACE);
 }
 
@@ -307,7 +364,7 @@ impl Pump<'_> {
                 Err(TryRecvError::Disconnected) => {
                     // Without a report at the end, the worker did not get to it.
                     done = done.or_else(|| {
-                        let text = "Reading this location was interrupted unexpectedly.".into();
+                        let text = tr("Reading this location was interrupted unexpectedly.").into();
                         Some((Err(loader::Failure::other(text)), false))
                     });
                     break;
@@ -385,7 +442,7 @@ impl Pump<'_> {
                 if truncated {
                     let count = fx_core::format::count(loader::MAX_RESULTS as u64);
                     self.actions.push(Action::Toast {
-                        text: format!("Only the first {count} results are shown."),
+                        text: trf("Only the first {n} results are shown.", &[("n", &count)]),
                         error: false,
                     });
                 }
@@ -615,7 +672,7 @@ pub fn try_select(pane: &mut Pane) {
         }
         pane.inner.reveal = Some(first);
         if after.rename && found.len() == 1 {
-            super::rename::begin(pane, first);
+            super::rename::begin_new(pane, first);
         }
         recount(pane);
     }

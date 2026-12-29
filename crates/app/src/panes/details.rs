@@ -11,6 +11,7 @@ use eframe::egui::{
     self, Align, CursorIcon, Id, Painter, PointerButton, Rect, Sense, Stroke, TextStyle, Ui, pos2,
     vec2,
 };
+use fx_core::i18n::tr;
 use fx_core::settings::Settings;
 use fx_core::view::Column;
 use fx_core::{Entry, Location, format};
@@ -34,15 +35,15 @@ pub const ALL: [Column; 6] = [
 
 pub fn title(col: Column, bin: bool) -> &'static str {
     match col {
-        Column::Name => "Name",
-        Column::Modified => "Date modified",
-        Column::Type => "Kind",
-        Column::Size => "Size",
-        Column::Created => "Date created",
-        Column::Folder if bin => "Original location",
-        Column::Folder => "Folder",
-        Column::Deleted => "Date deleted",
-        Column::Attributes => "Attributes",
+        Column::Name => tr("Name"),
+        Column::Modified => tr("Date modified"),
+        Column::Type => tr("Kind"),
+        Column::Size => tr("Size"),
+        Column::Created => tr("Date created"),
+        Column::Folder if bin => tr("Original location"),
+        Column::Folder => tr("Folder"),
+        Column::Deleted => tr("Date deleted"),
+        Column::Attributes => tr("Attributes"),
     }
 }
 
@@ -241,7 +242,13 @@ pub fn header(
             !v.pane.view.order.is_empty() && v.pane.selection.len() == v.pane.view.order.len();
         let r = Rect::from_min_size(pos2(x + 6.0, rect.top()), vec2(CHECK, rect.height()));
         paint::check_box(&p, r, all, false, &v.theme);
-        if v.live && ui.interact(r, base.with("all"), Sense::CLICK).clicked() {
+        let sense = if v.live { Sense::CLICK } else { Sense::hover() };
+        let every = ui.interact(r, base.with("all"), sense);
+        every.widget_info(|| {
+            let role = egui::accesskit::Role::CheckBox;
+            egui::WidgetInfo::selected(role, true, all, tr("Select all"))
+        });
+        if every.clicked() {
             v.actions.push(if all {
                 Action::SelectNone
             } else {
@@ -426,7 +433,7 @@ fn move_column(settings: &mut Settings, col: Column, before: Option<Column>) {
 fn menu(ui: &mut Ui, v: &mut View) {
     use crate::chrome::{Mark, MenuItem};
     let t = v.theme;
-    if MenuItem::new(None, "Size all columns to fit")
+    if MenuItem::new(None, tr("Size all columns to fit"))
         .show(ui, &t)
         .clicked()
     {
@@ -481,9 +488,8 @@ pub fn row(
             if !st.renaming {
                 let color = st.ink(&v.theme, v.theme.text);
                 let mark = f.mark(name, &v.theme);
-                let g = row.text(
+                let (g, some_missing) = row.name(
                     p,
-                    0,
                     Text {
                         text: name,
                         font: f.name_font(st.strong()),
@@ -494,7 +500,7 @@ pub fn row(
                         mark,
                     },
                 );
-                cut_off = g.elided;
+                cut_off = some_missing;
                 paint::text_in(p, parts.text, g, color);
             }
             continue;

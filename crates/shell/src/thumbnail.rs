@@ -1,10 +1,14 @@
-//! Thumbnails of pictures, decoded by ourselves. Neither Windows' thumbnail service nor any shell extension is involved:
-//! that service is shared by the whole system, and a jam in it slows down every program.
+//! Thumbnails of files. Pictures are decoded by ourselves, videos and PDF documents in a process of their own (`helper`).
+//! Neither Windows' thumbnail service nor any shell extension is involved: that service is shared by the whole system, and
+//! a jam in it slows down every program.
+mod document;
+
+use crate::helper::Outcome;
 use crate::images::Image;
 use fx_core::entry::{ATTR_OFFLINE, ATTR_RECALL_ON_DATA_ACCESS, ATTR_RECALL_ON_OPEN};
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage, imageops};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Cursor, Read, Seek};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -20,8 +24,12 @@ const MAX_FILE: u64 = 500 << 20;
 /// Up to this size a file is read at once, so that it is open only for a moment.
 const READ_AT_ONCE: u64 = 48 << 20;
 
-/// Types with a picture we can decode, by extension (any case).
+/// Types that may have a thumbnail on this computer, by extension (any case).
 pub fn is_supported(ext: &str) -> bool {
+    is_picture(ext) || document::is_document(ext) || crate::helper::supports(ext)
+}
+
+fn is_picture(ext: &str) -> bool {
     const TYPES: [&str; 13] = [
         "png", "jpg", "jpeg", "jpe", "jfif", "gif", "bmp", "dib", "webp", "ico", "tif", "tiff",
         "apng",
@@ -31,37 +39,210 @@ pub fn is_supported(ext: &str) -> bool {
 
 /// Picture fitted into `px` x `px`, never enlarged. `stopped` is asked between the steps.
 pub fn load(path: &Path, px: u32, stopped: &dyn Fn() -> bool) -> Option<Image> {
-    let ext = path.extension()?.to_str()?;
+    match try_load(path, px, stopped) {
+        Outcome::Done(image) => image,
+        Outcome::Later => None,
+    }
+}
+
+/// Like `load`, but tells when it may be worth trying again.
+pub(crate) fn try_load(path: &Path, px: u32, stopped: &dyn Fn() -> bool) -> Outcome {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     if !is_supported(ext) || px == 0 {
-        return None;
+        return Outcome::Done(None);
     }
     let path = crate::util::disk_path(path);
-    let meta = std::fs::metadata(&path).ok()?;
-    let cloud = ATTR_RECALL_ON_DATA_ACCESS | ATTR_RECALL_ON_OPEN | ATTR_OFFLINE;
-    // Reading a file that is only in the cloud would download it.
-    if !meta.is_file() || meta.file_attributes() & cloud != 0 || meta.len() > MAX_FILE {
+    if is_picture(ext) || document::is_document(ext) {
+        return Outcome::Done(decode_file(&path, ext, px, stopped));
+    }
+    match open(&path) {
+        Some((file, _)) => crate::helper::preview(&path, file, px, stopped),
+        None => Outcome::Done(None),
+    }
+}
+
+/// Pictures, and documents that contain one.
+fn decode_file(path: &Path, ext: &str, px: u32, stopped: &dyn Fn() -> bool) -> Option<Image> {
+    let (mut file, size) = open(path)?;
+    if document::is_document(ext) {
+        let data = document::thumbnail(file)?;
+        return if stopped() {
+            None
+        } else {
+            from_memory(&data, px, stopped)
+        };
+    }
+    if size > MAX_FILE {
         return None;
     }
-    // Others may read, write, rename and delete the file all the while.
-    let mut file = OpenOptions::new()
-        .read(true)
-        .share_mode(0x7)
-        .open(&path)
-        .ok()?;
-    if meta.len() > READ_AT_ONCE {
+    if size > READ_AT_ONCE {
         return decode(BufReader::<File>::with_capacity(1 << 20, file), px, stopped);
     }
-    let mut data = Vec::with_capacity(meta.len() as usize + 1);
+    let mut data = Vec::with_capacity(size as usize + 1);
     file.by_ref()
         .take(READ_AT_ONCE + 1)
         .read_to_end(&mut data)
         .ok()?;
     drop(file);
     if stopped() {
-        None
-    } else {
-        decode(Cursor::new(data), px, stopped)
+        return None;
     }
+    from_memory(&data, px, stopped)
+}
+
+/// Any supported picture.
+pub(crate) fn from_memory(data: &[u8], px: u32, stopped: &dyn Fn() -> bool) -> Option<Image> {
+    match reduced_jpeg(data, px, stopped) {
+        Reduced::Picture(image) => Some(image),
+        Reduced::Stopped => None,
+        Reduced::NotPossible => decode(Cursor::new(data), px, stopped),
+    }
+}
+
+enum Reduced {
+    Picture(Image),
+    Stopped,
+    /// Another kind of file, or something unusual that is left to `decode`.
+    NotPossible,
+}
+
+/// Large JPEG pictures, decoded at a half, a quarter or an eighth of their size right away: that leaves out most of the
+/// computation.
+fn reduced_jpeg(data: &[u8], px: u32, stopped: &dyn Fn() -> bool) -> Reduced {
+    use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
+    if !data.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Reduced::NotPossible;
+    }
+    let options = DecoderOptions::default()
+        .set_strict_mode(false)
+        .set_max_width(MAX_SIDE as usize)
+        .set_max_height(MAX_SIDE as usize);
+    let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(data), options);
+    if decoder.decode_headers().is_err() {
+        return Reduced::NotPossible;
+    }
+    let (Some((width, height)), Some(colors)) = (decoder.dimensions(), decoder.input_colorspace())
+    else {
+        return Reduced::NotPossible;
+    };
+    // Printing colours need a conversion of their own.
+    if !matches!(
+        colors,
+        ColorSpace::YCbCr | ColorSpace::RGB | ColorSpace::Luma
+    ) {
+        return Reduced::NotPossible;
+    }
+    let Some(scale) = scale_for(width.max(height), px as usize) else {
+        return Reduced::NotPossible;
+    };
+    let exif = decoder.exif().cloned().unwrap_or_default();
+    // The size of what a progressive picture needs in between, whatever the scale: two bytes per sample.
+    let memory = width as u64 * height as u64 * 6;
+    if memory > MAX_MEMORY {
+        return Reduced::NotPossible;
+    }
+    let small = embedded(&exif, width as u32, height as u32, px);
+    let picture = if let Some(small) = small {
+        small
+    } else {
+        let mut _turn = None;
+        if memory > LARGE_MEMORY {
+            _turn = wait_for_turn(stopped);
+        }
+        if stopped() {
+            return Reduced::Stopped;
+        }
+        let gray = colors == ColorSpace::Luma;
+        let output = if gray {
+            ColorSpace::Luma
+        } else {
+            ColorSpace::RGB
+        };
+        decoder.set_options(decoder.options().jpeg_set_out_colorspace(output));
+        let size = decoder.scaled_dimensions(scale);
+        let (Some((w, h)), Some(bytes)) = (size, decoder.scaled_output_buffer_size(scale)) else {
+            return Reduced::NotPossible;
+        };
+        let mut pixels = vec![0; bytes];
+        if decoder.decode_scaled_into(scale, &mut pixels).is_err() {
+            return Reduced::NotPossible;
+        }
+        let (w, h) = (w as u32, h as u32);
+        let picture = if gray {
+            image::GrayImage::from_raw(w, h, pixels).map(DynamicImage::ImageLuma8)
+        } else {
+            image::RgbImage::from_raw(w, h, pixels).map(DynamicImage::ImageRgb8)
+        };
+        let Some(picture) = picture else {
+            return Reduced::NotPossible;
+        };
+        picture
+    };
+    if stopped() {
+        return Reduced::Stopped;
+    }
+    let orientation = Orientation::from_exif_chunk(&exif).unwrap_or(Orientation::NoTransforms);
+    Reduced::Picture(finish(
+        picture,
+        (width as u32, height as u32),
+        orientation,
+        px,
+    ))
+}
+
+/// The smallest scale that leaves enough for a good reduction to `px`; `None` = full size.
+fn scale_for(largest: usize, px: usize) -> Option<zune_core::options::JpegScale> {
+    use zune_core::options::JpegScale::{Eighth, Half, Quarter};
+    [(Eighth, 8), (Quarter, 4), (Half, 2)]
+        .into_iter()
+        .find(|(_, divisor)| largest / divisor >= px + px / 2)
+        .map(|(scale, _)| scale)
+}
+
+/// Several threads decode at the same time, but only one of them a very large picture. `None` = stopped.
+fn wait_for_turn(stopped: &dyn Fn() -> bool) -> Option<MutexGuard<'static, ()>> {
+    static LARGE: Mutex<()> = Mutex::new(());
+    loop {
+        if let Some(turn) = LARGE.try_lock_for(Duration::from_millis(50)) {
+            return Some(turn);
+        }
+        if stopped() {
+            return None;
+        }
+    }
+}
+
+/// `shape`: width and height of the picture itself, as `picture` may be a reduced version with rounded sides.
+pub(crate) fn finish(
+    picture: DynamicImage,
+    shape: (u32, u32),
+    orientation: Orientation,
+    px: u32,
+) -> Image {
+    let mut picture = DynamicImage::ImageRgba8(shrink(picture, shape, px));
+    picture.apply_orientation(orientation);
+    let picture = picture.into_rgba8();
+    Image {
+        width: picture.width(),
+        height: picture.height(),
+        rgba: picture.into_raw(),
+    }
+}
+
+/// The file and its size, unless reading it would download it from the cloud.
+fn open(path: &Path) -> Option<(File, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let cloud = ATTR_RECALL_ON_DATA_ACCESS | ATTR_RECALL_ON_OPEN | ATTR_OFFLINE;
+    if !meta.is_file() || meta.file_attributes() & cloud != 0 {
+        return None;
+    }
+    // Others may read, write, rename and delete the file all the while.
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(0x7)
+        .open(path)
+        .ok()?;
+    Some((file, meta.len()))
 }
 
 fn limits() -> Limits {
@@ -88,14 +269,9 @@ fn decode(source: impl BufRead + Seek, px: u32, stopped: &dyn Fn() -> bool) -> O
     if stopped() {
         return None;
     }
-    // Several threads decode at the same time, but only one of them a very large picture.
-    static LARGE: Mutex<()> = Mutex::new(());
     let mut _turn = None;
-    while small.is_none() && _turn.is_none() && decoder.total_bytes() > LARGE_MEMORY {
-        _turn = LARGE.try_lock_for(Duration::from_millis(50));
-        if stopped() {
-            return None;
-        }
+    if small.is_none() && decoder.total_bytes() > LARGE_MEMORY {
+        _turn = Some(wait_for_turn(stopped)?);
     }
     let picture = match small {
         Some(small) => small,
@@ -104,27 +280,20 @@ fn decode(source: impl BufRead + Seek, px: u32, stopped: &dyn Fn() -> bool) -> O
     if stopped() {
         return None;
     }
-    let mut picture = DynamicImage::ImageRgba8(shrink(picture, px));
-    picture.apply_orientation(orientation);
-    let picture = picture.into_rgba8();
-    Some(Image {
-        width: picture.width(),
-        height: picture.height(),
-        rgba: picture.into_raw(),
-    })
+    Some(finish(picture, (width, height), orientation, px))
 }
 
 /// Fits a picture into `px` x `px`; the result has premultiplied alpha.
-fn shrink(picture: DynamicImage, px: u32) -> RgbaImage {
+fn shrink(picture: DynamicImage, shape: (u32, u32), px: u32) -> RgbaImage {
     let (width, height) = (picture.width(), picture.height());
     let has_alpha = picture.color().has_alpha();
     let largest = width.max(height);
+    let longer = u64::from(shape.0.max(shape.1).max(1));
     let fit = |side: u32, target: u32| {
-        ((u64::from(side) * u64::from(target) + u64::from(largest) / 2) / u64::from(largest)).max(1)
-            as u32
+        ((u64::from(side) * u64::from(target) + longer / 2) / longer).max(1) as u32
     };
     // Averaging whole blocks is fast, but coarse near 1:1. So it only does the greater part of the way.
-    let twice = (largest / 2 > px * 2).then(|| (fit(width, px * 2), fit(height, px * 2)));
+    let twice = (largest / 2 > px * 2).then(|| (fit(shape.0, px * 2), fit(shape.1, px * 2)));
     let mut rgba = match twice {
         // In the original format, because converting all of a large picture takes longer than shrinking it.
         Some((w, h)) if !has_alpha => picture.thumbnail_exact(w, h).into_rgba8(),
@@ -137,15 +306,15 @@ fn shrink(picture: DynamicImage, px: u32) -> RgbaImage {
             rgba = imageops::thumbnail(&rgba, w, h);
         }
     }
-    if largest <= px {
+    let target = if longer <= u64::from(px) {
+        shape
+    } else {
+        (fit(shape.0, px), fit(shape.1, px))
+    };
+    if rgba.dimensions() == target {
         return rgba;
     }
-    imageops::resize(
-        &rgba,
-        fit(width, px),
-        fit(height, px),
-        imageops::FilterType::Triangle,
-    )
+    imageops::resize(&rgba, target.0, target.1, imageops::FilterType::Triangle)
 }
 
 fn premultiply(picture: &mut RgbaImage) {
@@ -495,22 +664,112 @@ mod tests {
         assert!(load(dir.path(), 64, &always()).is_none());
     }
 
+    /// Something like a photo: soft shapes, some detail and some noise.
+    fn photo(w: u32, h: u32) -> RgbImage {
+        let mut noise = 1u32;
+        RgbImage::from_fn(w, h, |x, y| {
+            noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let (fx, fy) = (x as f32 / w as f32, y as f32 / h as f32);
+            let wave =
+                ((fx * 40.0).sin() * (fy * 31.0).cos() * 50.0) + ((x / 7 + y / 9) % 5) as f32 * 6.0;
+            let v = 110.0 + wave + (noise >> 28) as f32;
+            Rgb([
+                v as u8,
+                (v * 0.6 + fx * 90.0) as u8,
+                (v * 0.4 + fy * 120.0) as u8,
+            ])
+        })
+    }
+
+    #[test]
+    fn reduced_decoding_looks_like_full_decoding() {
+        let gray = |p: &RgbImage| {
+            let mut out = Vec::new();
+            JpegEncoder::new_with_quality(&mut out, 90)
+                .encode_image(&DynamicImage::ImageRgb8(p.clone()).into_luma8())
+                .unwrap();
+            out
+        };
+        for (w, h) in [(1601, 1203), (1203, 1601), (3000, 40), (900, 901)] {
+            let picture = photo(w, h);
+            for (kind, data) in [
+                ("colour", jpeg(&picture)),
+                ("grey", gray(&picture)),
+                ("turned", with_exif(&jpeg(&picture), 6, None, true)),
+                ("mirrored", with_exif(&jpeg(&picture), 2, None, false)),
+            ] {
+                for px in [48, 96, 256, 600] {
+                    let name = format!("{kind} {w}x{h} at {px}");
+                    let full = decode(Cursor::new(&data[..]), px, &always()).unwrap();
+                    let reduced = match reduced_jpeg(&data, px, &always()) {
+                        Reduced::Picture(image) => image,
+                        _ if scale_for(w.max(h) as usize, px as usize).is_none() => continue,
+                        _ => panic!("{name}: not reduced"),
+                    };
+                    assert_eq!(
+                        (reduced.width, reduced.height),
+                        (full.width, full.height),
+                        "{name}"
+                    );
+                    let difference: u64 = reduced
+                        .rgba
+                        .iter()
+                        .zip(&full.rgba)
+                        .map(|(a, b)| u64::from(a.abs_diff(*b)))
+                        .sum();
+                    let mean = difference as f64 / full.rgba.len() as f64;
+                    assert!(mean < 3.0, "{name}: {mean}");
+                }
+            }
+        }
+        assert!(matches!(
+            reduced_jpeg(&jpeg(&photo(900, 900)), 96, &|| true),
+            Reduced::Stopped
+        ));
+        let small = jpeg(&photo(100, 100));
+        assert!(matches!(
+            reduced_jpeg(&small, 96, &always()),
+            Reduced::NotPossible
+        ));
+    }
+
     #[test]
     #[ignore = "measurement"]
     fn speed() {
-        let dir = tempfile::tempdir().unwrap();
-        let noise = RgbImage::from_fn(6000, 4000, |x, y| {
-            let v = (x.wrapping_mul(31) ^ y.wrapping_mul(17)) as u8;
-            Rgb([v / 4 + (x / 40) as u8, v / 4 + (y / 40) as u8, 128])
-        });
-        for ext in ["jpg", "png", "webp"] {
-            let path = dir.path().join(format!("big.{ext}"));
-            noise.save(&path).unwrap();
-            let start = std::time::Instant::now();
-            for _ in 0..5 {
-                load(&path, 256, &always()).unwrap();
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        for (name, w, h, quality) in [
+            ("12 MP", 4000, 3000, 92),
+            ("24 MP", 6000, 4000, 92),
+            ("24 MP fine", 6000, 4000, 98),
+        ] {
+            let mut out = Vec::new();
+            JpegEncoder::new_with_quality(&mut out, quality)
+                .encode_image(&photo(w, h))
+                .unwrap();
+            files.push((format!("{name}, {} KB", out.len() / 1024), out));
+        }
+        for (name, data) in &files {
+            for px in [96, 256, 512] {
+                let mut times = [Vec::new(), Vec::new()];
+                for round in 0..18 {
+                    let start = std::time::Instant::now();
+                    let image = if round % 2 == 0 {
+                        decode(Cursor::new(&data[..]), px, &always())
+                    } else {
+                        from_memory(data, px, &always())
+                    };
+                    assert!(image.is_some());
+                    times[round % 2].push(start.elapsed().as_secs_f64() * 1000.0);
+                }
+                let [old, new] = times.map(|mut t| {
+                    t.sort_by(f64::total_cmp);
+                    t[t.len() / 2]
+                });
+                println!(
+                    "{name} at {px}: before {old:.0} ms, now {new:.0} ms ({:+.0} %)",
+                    (new / old - 1.0) * 100.0
+                );
             }
-            println!("24 MP {ext}: {:?} each", start.elapsed() / 5);
         }
     }
 }

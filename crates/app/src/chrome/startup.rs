@@ -5,7 +5,7 @@ use eframe::egui;
 use fx_core::Location;
 use fx_core::settings::{Settings, StartWith};
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Command line paths, last session or the configured start page.
 pub fn initial_locations(settings: &Settings, args: &[OsString]) -> Vec<Location> {
@@ -25,6 +25,27 @@ pub fn initial_locations(settings: &Settings, args: &[OsString]) -> Vec<Location
     }
 }
 
+/// Index of the tab in front, for `n` tabs opened at the start.
+pub fn initial_tab(settings: &Settings, args: &[OsString], n: usize) -> usize {
+    let cwd = std::env::current_dir().ok();
+    let given = |a: &OsString| from_arg(&a.to_string_lossy(), cwd.as_deref()).is_some();
+    let session = settings.start_with == StartWith::LastSession && !args.iter().any(given);
+    match session {
+        true => settings.last_tab.min(n.saturating_sub(1)),
+        false => 0,
+    }
+}
+
+/// The file named on the command line; its folder is opened by `initial_locations`.
+pub fn initial_selection(args: &[OsString]) -> Option<PathBuf> {
+    let cwd = std::env::current_dir().ok();
+    let mut found = args
+        .iter()
+        .filter_map(|a| parse_arg(&a.to_string_lossy(), cwd.as_deref()));
+    // Only the first tab is in front.
+    found.next()?.1
+}
+
 /// `"C:\"` on a command line arrives as `C:"`, because the backslash escapes the quote. Nothing after a quote belongs to a path.
 fn clean(arg: &str) -> &str {
     let arg = arg.trim().trim_start_matches('"');
@@ -32,6 +53,11 @@ fn clean(arg: &str) -> &str {
 }
 
 fn from_arg(arg: &str, cwd: Option<&Path>) -> Option<Location> {
+    parse_arg(arg, cwd).map(|(loc, _)| loc)
+}
+
+/// Where to go, and what to select there.
+fn parse_arg(arg: &str, cwd: Option<&Path>) -> Option<(Location, Option<PathBuf>)> {
     let mut text = clean(arg);
     let mut select = false;
     // The switches of explorer.exe, so that scripts written for it keep working.
@@ -49,9 +75,10 @@ fn from_arg(arg: &str, cwd: Option<&Path>) -> Option<Location> {
     }
     match Location::parse(text, cwd, &env).ok()? {
         Location::Folder(p) if select || is_file(&p) => {
-            p.parent().map(|d| Location::Folder(d.to_path_buf()))
+            let dir = p.parent()?.to_path_buf();
+            Some((Location::Folder(dir), Some(p)))
         }
-        loc => Some(loc),
+        loc => Some((loc, None)),
     }
 }
 
@@ -118,9 +145,10 @@ pub fn before_exit(app: &mut App) {
         .iter()
         .map(|t| t.pane().location().clone())
         .collect();
+    app.settings.last_tab = app.active_tab;
     // `App::shutdown` writes the file next; an older version still being written must not overtake it.
     app.chrome.finish_saving();
-    super::remember_at_exit(app);
+    super::updates::before_exit(app);
 }
 
 #[cfg(test)]
@@ -166,6 +194,19 @@ mod tests {
     }
 
     #[test]
+    fn a_file_is_selected_in_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a b.txt");
+        std::fs::write(&file, "").unwrap();
+        let text = file.to_str().unwrap();
+        let select = |a: &str| initial_selection(&args(&[a]));
+        assert_eq!(select(text), Some(file.clone()));
+        assert_eq!(select(&format!("/select,{text}")), Some(file.clone()));
+        assert_eq!(select(dir.path().to_str().unwrap()), None);
+        assert_eq!(select("--unknown"), None);
+    }
+
+    #[test]
     fn session() {
         let mut s = Settings {
             start_with: StartWith::LastSession,
@@ -174,6 +215,10 @@ mod tests {
         assert_eq!(initial_locations(&s, &[]), [Location::Home]);
         s.last_session = vec![Location::ThisPc, Location::RecycleBin];
         assert_eq!(initial_locations(&s, &[]), s.last_session);
+        s.last_tab = 1;
+        assert_eq!(initial_tab(&s, &[], 2), 1);
+        assert_eq!(initial_tab(&s, &[], 1), 0, "fewer tabs than remembered");
+        assert_eq!(initial_tab(&s, &args(&["C:\\"]), 1), 0);
         s.start_with = StartWith::ThisPc;
         assert_eq!(initial_locations(&s, &[]), [Location::ThisPc]);
     }

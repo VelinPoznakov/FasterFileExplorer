@@ -12,6 +12,7 @@ use eframe::egui::{
     vec2,
 };
 use fx_core::Location;
+use fx_core::i18n::{msg, tr, trf};
 
 pub fn field_id() -> Id {
     Id::unique("chrome-search-edit")
@@ -44,26 +45,30 @@ impl Default for SearchBox {
 const CHIPS: &[(&str, &str, bool)] = &[
     (
         "kind:image",
-        "Pictures only; also video, audio, document, archive, code, folder",
+        msg("Pictures only; also video, audio, document, archive, code, folder"),
         true,
     ),
-    ("kind:document", "Documents only", true),
+    ("kind:document", msg("Documents only"), true),
     (
         "size:>100mb",
-        "Larger than 100 MB; also <1mb or 1mb..5mb",
+        msg("Larger than 100 MB; also <1mb or 1mb..5mb"),
         true,
     ),
-    ("date:today", "Modified today", true),
+    ("date:today", msg("Modified today"), true),
     (
         "date:week",
-        "Modified this week; also month, year, >2026-01-31",
+        msg("Modified this week; also month, year, >2026-01-31"),
         true,
     ),
-    ("is:folder", "Folders only; also file, hidden", true),
-    ("ext:", "By extension, for example ext:pdf,docx", false),
-    ("content:", "Files containing this text", false),
-    ("*.txt", "Wildcards match the whole name", false),
-    ("-", "A minus excludes, for example -kind:folder", false),
+    ("is:folder", msg("Folders only; also file, hidden"), true),
+    ("ext:", msg("By extension, for example ext:pdf,docx"), false),
+    ("content:", msg("Files containing this text"), false),
+    ("*.txt", msg("Wildcards match the whole name"), false),
+    (
+        "-",
+        msg("A minus excludes, for example -kind:folder"),
+        false,
+    ),
 ];
 
 /// Uses operators the instant filter does not know.
@@ -190,11 +195,16 @@ pub fn show(ui: &mut Ui, app: &mut App, rect: Rect) {
         pos2(rect.right() - right, rect.bottom() - 2.0),
     );
     let hint = match &loc {
-        Location::Folder(_) | Location::Archive { .. } => format!("Search {}", loc.title()),
-        Location::Search { .. } => "Search".into(),
-        Location::RecycleBin => "Filter Recycle Bin".into(),
-        _ => "Search all drives".into(),
+        Location::Folder(_) | Location::Archive { .. } => {
+            trf("Search {folder}", &[("folder", &loc.title())])
+        }
+        Location::Search { .. } => tr("Search").into(),
+        Location::RecycleBin => tr("Filter Recycle Bin").into(),
+        _ => tr("Search all drives").into(),
     };
+    // Half a sentence helps nobody.
+    let fits = widgets::text_width(ui, &hint, widgets::body(ui)) <= inner.width();
+    let hint = if fits { hint } else { tr("Search").into() };
     let field = TextEdit::singleline(&mut search.text)
         .id(id)
         .frame(egui::Frame::NONE)
@@ -204,7 +214,7 @@ pub fn show(ui: &mut Ui, app: &mut App, rect: Rect) {
         .desired_width(inner.width().max(1.0))
         .hint_text(egui::RichText::new(hint).color(t.text_faint));
     let resp = ui.place(inner, field);
-    resp.widget_info(|| egui::WidgetInfo::labeled(Role::SearchInput, true, "Search"));
+    resp.widget_info(|| egui::WidgetInfo::labeled(Role::SearchInput, true, tr("Search")));
     app.chrome.search = search;
 
     if resp.changed() {
@@ -218,7 +228,7 @@ pub fn show(ui: &mut Ui, app: &mut App, rect: Rect) {
         let x = ui.interact(r, Id::unique("search-clear"), Sense::click());
         widgets::paint_round(ui, &t, r, &x, false);
         icons::paint(ui.painter(), r.center(), Icon::Close, 9.0, t.text_dim);
-        widgets::describe(&x, Role::Button, "Clear search");
+        widgets::describe(&x, Role::Button, tr("Clear search"));
         if x.clicked() {
             clear(app);
         }
@@ -265,10 +275,10 @@ fn help(ui: &Ui, app: &mut App, t: &Theme, anchor: Rect, loc: &Location) {
                 ui,
                 t,
                 &mut app.chrome.search.sub_folders,
-                "Search subfolders with Enter",
+                tr("Search subfolders with Enter"),
             );
         }
-        widgets::dim(ui, t, "Narrow the search:");
+        widgets::dim(ui, t, tr("Narrow the search:"));
         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
         let mut picked = None;
         ui.horizontal_wrapped(|ui| {

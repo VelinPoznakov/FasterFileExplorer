@@ -1,4 +1,5 @@
 use crate::entry::Entry;
+use crate::i18n::{msg, tr};
 use crate::natural::{base_letter, write_key};
 use crate::text::{contains_folded, search_key};
 use crate::{date, format};
@@ -398,32 +399,32 @@ const NAME_GROUPS: [&str; 8] = [
     "А – И",
     "Й – Р",
     "С – Я",
-    "Other",
+    msg("Other"),
 ];
 
 const DATE_GROUPS: [&str; 10] = [
-    "In the future",
-    "Today",
-    "Yesterday",
-    "Earlier this week",
-    "Last week",
-    "Earlier this month",
-    "Last month",
-    "Earlier this year",
-    "A long time ago",
-    "Unspecified",
+    msg("In the future"),
+    msg("Today"),
+    msg("Yesterday"),
+    msg("Earlier this week"),
+    msg("Last week"),
+    msg("Earlier this month"),
+    msg("Last month"),
+    msg("Earlier this year"),
+    msg("A long time ago"),
+    msg("Unspecified"),
 ];
 const DATE_UNSPECIFIED: usize = 9;
 
 const SIZE_GROUPS: [&str; 8] = [
-    "Folders",
-    "Empty (0 KB)",
-    "Tiny (0 – 16 KB)",
-    "Small (16 KB – 1 MB)",
-    "Medium (1 – 128 MB)",
-    "Large (128 MB – 1 GB)",
-    "Huge (1 – 4 GB)",
-    "Gigantic (> 4 GB)",
+    msg("Folders"),
+    msg("Empty (0 KB)"),
+    msg("Tiny (0 – 16 KB)"),
+    msg("Small (16 KB – 1 MB)"),
+    msg("Medium (1 – 128 MB)"),
+    msg("Large (128 MB – 1 GB)"),
+    msg("Huge (1 – 4 GB)"),
+    msg("Gigantic (> 4 GB)"),
 ];
 
 enum GroupKey<'a> {
@@ -512,20 +513,20 @@ impl<'a> Grouping<'a> {
         let (key, labels, reverse) = match (spec.group, types) {
             (GroupBy::Name, _) => (
                 GroupKey::Name,
-                NAME_GROUPS.to_vec(),
+                NAME_GROUPS.map(tr).to_vec(),
                 column == Column::Name && descending,
             ),
             (GroupBy::Modified, _) => {
                 let starts = date_group_starts(now, utc_offset_secs);
                 (
                     GroupKey::Modified(starts),
-                    DATE_GROUPS.to_vec(),
+                    DATE_GROUPS.map(tr).to_vec(),
                     column == Column::Modified && !descending,
                 )
             }
             (GroupBy::Size, _) => (
                 GroupKey::Size,
-                SIZE_GROUPS.to_vec(),
+                SIZE_GROUPS.map(tr).to_vec(),
                 column == Column::Size && descending,
             ),
             (GroupBy::Type, Some(types)) => {

@@ -15,6 +15,7 @@ use std::time::Duration;
 
 const MAX_FOLDER_VIEWS: usize = 2000;
 const MAX_RECENT: usize = 50;
+pub const ZOOM: std::ops::RangeInclusive<f32> = 0.5..=3.0;
 const COLUMN_WIDTHS: std::ops::RangeInclusive<f32> = 24.0..=4000.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,12 +61,23 @@ impl Default for FolderView {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Language {
+    /// As Windows itself.
+    System,
+    English,
+    Bulgarian,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub theme: ThemeChoice,
     /// Accent colour of Windows instead of our own blue.
     pub use_system_accent: bool,
+    pub language: Language,
+    /// Look for a new version once a day and install it at the next start.
+    pub auto_update: bool,
     pub start_with: StartWith,
     pub show_hidden: bool,
     pub show_system: bool,
@@ -90,6 +102,10 @@ pub struct Settings {
     /// Most recent first, max 50.
     pub recent_folders: Vec<PathBuf>,
     pub last_session: Vec<Location>,
+    /// Which of them was in front.
+    pub last_tab: usize,
+    /// Size of the whole interface, 1 = as Windows wants it.
+    pub zoom: f32,
     /// x, y, w, h, maximized
     pub window: Option<(f32, f32, f32, f32, bool)>,
     /// Maintained by `load` and `save`.
@@ -102,6 +118,8 @@ impl Default for Settings {
         Self {
             theme: ThemeChoice::System,
             use_system_accent: false,
+            language: Language::System,
+            auto_update: true,
             start_with: StartWith::Home,
             show_hidden: false,
             show_system: false,
@@ -126,6 +144,8 @@ impl Default for Settings {
             pinned: Vec::new(),
             recent_folders: Vec::new(),
             last_session: Vec::new(),
+            last_tab: 0,
+            zoom: 1.0,
             window: None,
             origin: Origin::default(),
         }
@@ -181,6 +201,10 @@ impl Settings {
         self.window = self.window.filter(|&(x, y, w, h, _)| {
             [x, y, w, h].iter().all(|v| v.is_finite()) && w > 0.0 && h > 0.0
         });
+        self.zoom = match self.zoom.is_finite() {
+            true => self.zoom.clamp(*ZOOM.start(), *ZOOM.end()),
+            false => 1.0,
+        };
 
         let mut recent: Vec<PathBuf> = Vec::new();
         for folder in std::mem::take(&mut self.recent_folders) {

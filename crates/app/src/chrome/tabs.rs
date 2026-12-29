@@ -7,15 +7,16 @@ use crate::pictures::Pic;
 use crate::state::{App, Tab, special_key};
 use crate::{Action, panes};
 use eframe::egui::{
-    self, Id, Popup, Rect, Sense, Stroke, Ui, ViewportCommand, accesskit::Role, pos2, vec2,
+    self, Id, Rect, Sense, Stroke, Ui, ViewportCommand, accesskit::Role, pos2, vec2,
 };
 use fx_core::Location;
 use fx_core::history::History;
+use fx_core::i18n::{tr, trf};
 use fx_core::settings::StartWith;
 use std::time::Duration;
 
 const MAX_CLOSED: usize = 25;
-const MIN_WIDTH: f32 = 96.0;
+const MIN_WIDTH: f32 = 120.0;
 const MAX_WIDTH: f32 = 190.0;
 const GAP: f32 = 6.0;
 /// Files dragged over a tab for this long bring it to the front.
@@ -79,7 +80,7 @@ pub fn show(ui: &mut Ui, app: &mut App) {
                             }
                         });
                     });
-                let add = IconButton::new(Icon::Add, "New tab")
+                let add = IconButton::new(Icon::Add, tr("New tab"))
                     .shortcut("Ctrl+T")
                     .size(30.0)
                     .show(ui, &t);
@@ -160,6 +161,8 @@ fn tab(ui: &mut Ui, app: &mut App, t: &Theme, i: usize, width: f32) {
         egui::Vec2::splat(20.0),
     );
 
+    let closable = active || resp.contains_pointer();
+
     if ui.is_rect_visible(rect) {
         let hover = widgets::fade(ui, resp.id, resp.contains_pointer() && !active);
         ui.painter()
@@ -187,12 +190,22 @@ fn tab(ui: &mut Ui, app: &mut App, t: &Theme, i: usize, width: f32) {
             (widgets::body(ui), t.text_dim)
         };
         let left = icon.right() + 8.0;
-        let room = close_rect.left() - left - 4.0;
+        let end = if closable {
+            close_rect.left() - 4.0
+        } else {
+            rect.right() - 10.0
+        };
+        let room = end - left;
         widgets::line(ui, pos2(left, rect.center().y), &title, font, color, room);
     }
-    widgets::describe_selected(&resp, Role::Tab, active, &format!("Tab {title}"));
+    widgets::describe_selected(
+        &resp,
+        Role::Tab,
+        active,
+        &trf("Tab {title}", &[("title", &title)]),
+    );
 
-    if active || resp.contains_pointer() {
+    if closable {
         let close = ui.interact(close_rect, Id::unique(("tab-close", id)), Sense::click());
         if close.hovered() {
             ui.painter()
@@ -205,11 +218,15 @@ fn tab(ui: &mut Ui, app: &mut App, t: &Theme, i: usize, width: f32) {
             9.0,
             if close.hovered() { t.text } else { t.text_dim },
         );
-        widgets::describe(&close, Role::Button, &format!("Close tab {title}"));
+        widgets::describe(
+            &close,
+            Role::Button,
+            &trf("Close tab {title}", &[("title", &title)]),
+        );
         if close.clicked() {
             app.push(Action::CloseTab(i));
         }
-        close.on_hover_text("Close tab (Ctrl+W)");
+        close.on_hover_text(tr("Close tab (Ctrl+W)"));
     }
 
     if active && app.chrome.tabs.shown != Some(id) {
@@ -269,15 +286,15 @@ fn switch_while_dragging(ui: &Ui, app: &mut App, i: usize, rect: Rect) {
 }
 
 fn tab_menu(app: &mut App, t: &Theme, resp: &egui::Response, i: usize, loc: &Location) {
-    Popup::context_menu(resp).show(|ui| {
-        if MenuItem::new(Icon::Add, "New tab")
+    widgets::context_menu(resp, |ui| {
+        if MenuItem::new(Icon::Add, tr("New tab"))
             .shortcut("Ctrl+T")
             .show(ui, t)
             .clicked()
         {
             app.push(Action::NewTab);
         }
-        if MenuItem::new(Icon::Copy, "Duplicate tab")
+        if MenuItem::new(Icon::Copy, tr("Duplicate tab"))
             .show(ui, t)
             .clicked()
         {
@@ -286,16 +303,16 @@ fn tab_menu(app: &mut App, t: &Theme, resp: &egui::Response, i: usize, loc: &Loc
         if let Location::Folder(dir) = loc {
             let pinned = is_pinned(app, dir);
             let (icon, text) = if pinned {
-                (Icon::Unpin, "Unpin folder")
+                (Icon::Unpin, tr("Unpin folder"))
             } else {
-                (Icon::Pin, "Pin folder")
+                (Icon::Pin, tr("Pin folder"))
             };
             if MenuItem::new(icon, text).show(ui, t).clicked() {
                 app.push(Action::TogglePin(dir.clone()));
             }
         }
         menu_separator(ui, t);
-        if MenuItem::new(Icon::Close, "Close tab")
+        if MenuItem::new(Icon::Close, tr("Close tab"))
             .shortcut("Ctrl+W")
             .show(ui, t)
             .clicked()
@@ -303,14 +320,14 @@ fn tab_menu(app: &mut App, t: &Theme, resp: &egui::Response, i: usize, loc: &Loc
             app.push(Action::CloseTab(i));
         }
         let several = app.tabs.len() > 1;
-        if MenuItem::new(None, "Close other tabs")
+        if MenuItem::new(None, tr("Close other tabs"))
             .enabled(several)
             .show(ui, t)
             .clicked()
         {
             app.push(Action::CloseOtherTabs(i));
         }
-        if MenuItem::new(None, "Close tabs to the right")
+        if MenuItem::new(None, tr("Close tabs to the right"))
             .enabled(i + 1 < app.tabs.len())
             .show(ui, t)
             .clicked()
@@ -321,7 +338,7 @@ fn tab_menu(app: &mut App, t: &Theme, resp: &egui::Response, i: usize, loc: &Loc
         }
         menu_separator(ui, t);
         let can = !app.chrome.tabs.closed.is_empty();
-        if MenuItem::new(Icon::Undo, "Reopen closed tab")
+        if MenuItem::new(Icon::Undo, tr("Reopen closed tab"))
             .shortcut("Ctrl+Shift+T")
             .enabled(can)
             .show(ui, t)

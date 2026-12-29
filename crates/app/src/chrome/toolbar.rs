@@ -2,13 +2,14 @@
 use super::icons::Icon;
 use super::theme::Theme;
 use super::widgets::{
-    GROUP_PAD, IconButton, Mark, MenuItem, TextButton, group, menu_separator, segments,
+    GROUP_PAD, IconButton, Mark, MenuItem, TextButton, drop_down, group, menu_separator, segments,
     segments_width,
 };
 use crate::Action;
-use crate::state::App;
-use eframe::egui::{self, Popup, Ui};
+use crate::state::{App, LoadState};
+use eframe::egui::{self, Ui};
 use fx_core::Location;
+use fx_core::i18n::{msg, tr, trf};
 use fx_core::settings::{SidePane, ThemeChoice};
 use fx_core::view::{Column, GroupBy, ViewMode};
 
@@ -50,7 +51,8 @@ pub fn can(app: &App) -> Can {
                 .get(i as usize)
                 .is_some_and(|e| !e.is_dir() && e.ext().eq_ignore_ascii_case("zip"))
         });
-    let folder = matches!(loc, Location::Folder(_));
+    // Nothing can be put into a folder that could not be opened.
+    let folder = matches!(loc, Location::Folder(_)) && !matches!(pane.load, LoadState::Failed(_));
     let bin = matches!(loc, Location::RecycleBin);
     Can {
         items,
@@ -139,8 +141,8 @@ impl Block {
 fn new_button(enabled: bool) -> TextButton<'static> {
     TextButton {
         icon: Some(Icon::Add),
-        text: "New",
-        tip: "New folder or file",
+        text: tr("New"),
+        tip: tr("New folder or file"),
         shortcut: "",
         enabled,
         arrow: false,
@@ -154,19 +156,25 @@ fn group_width(n: usize, size: f32) -> f32 {
 
 fn blocks(app: &App, c: Can) -> Vec<Block> {
     let mut v = Vec::with_capacity(6);
-    let delete = item(Icon::Delete, "Delete", "Delete", c.delete, Action::Delete);
+    let delete = item(
+        Icon::Delete,
+        tr("Delete"),
+        "Delete",
+        c.delete,
+        Action::Delete,
+    );
     if c.bin {
         let full = c.items > 0 || !app.pane().entries.is_empty();
         v.push(Block::Text(item(
             Icon::Restore,
-            "Restore selected",
+            tr("Restore selected"),
             "",
             c.items > 0,
             Action::RestoreSelection,
         )));
         v.push(Block::Text(item(
             Icon::Restore,
-            "Restore all items",
+            tr("Restore all items"),
             "",
             full,
             Action::RestoreAll,
@@ -174,7 +182,7 @@ fn blocks(app: &App, c: Can) -> Vec<Block> {
         v.push(Block::Group(vec![delete]));
         v.push(Block::Text(item(
             Icon::Delete,
-            "Empty Recycle Bin",
+            tr("Empty Recycle Bin"),
             "",
             full,
             Action::ConfirmEmptyRecycleBin,
@@ -182,24 +190,24 @@ fn blocks(app: &App, c: Can) -> Vec<Block> {
     } else {
         v.push(Block::New);
         v.push(Block::Group(vec![
-            item(Icon::Cut, "Cut", "Ctrl+X", c.cut, Action::Cut),
-            item(Icon::Copy, "Copy", "Ctrl+C", c.copy, Action::Copy),
-            item(Icon::Paste, "Paste", "Ctrl+V", c.paste, Action::Paste),
-            item(Icon::Rename, "Rename", "F2", c.rename, Action::Rename),
+            item(Icon::Cut, tr("Cut"), "Ctrl+X", c.cut, Action::Cut),
+            item(Icon::Copy, tr("Copy"), "Ctrl+C", c.copy, Action::Copy),
+            item(Icon::Paste, tr("Paste"), "Ctrl+V", c.paste, Action::Paste),
+            item(Icon::Rename, tr("Rename"), "F2", c.rename, Action::Rename),
             delete,
         ]));
     }
     let undo = app.undo.undo_label().is_some();
     let redo = app.undo.redo_label().is_some();
     v.push(Block::Group(vec![
-        item(Icon::Undo, "Undo", "Ctrl+Z", undo, Action::Undo),
-        item(Icon::Redo, "Redo", "Ctrl+Y", redo, Action::Redo),
+        item(Icon::Undo, tr("Undo"), "Ctrl+Z", undo, Action::Undo),
+        item(Icon::Redo, tr("Redo"), "Ctrl+Y", redo, Action::Redo),
     ]));
     if c.extract {
         let label = if c.archive && c.items > 0 {
-            "Extract selected"
+            tr("Extract selected")
         } else {
-            "Extract all"
+            tr("Extract all")
         };
         v.push(Block::Text(item(
             Icon::Zip,
@@ -219,7 +227,7 @@ fn blocks(app: &App, c: Can) -> Vec<Block> {
     {
         v.push(Block::Text(item(
             Icon::Eject,
-            "Eject",
+            tr("Eject"),
             "",
             true,
             Action::Eject(root),
@@ -230,9 +238,9 @@ fn blocks(app: &App, c: Can) -> Vec<Block> {
 
 /// The three most used views; all others are in the View menu.
 const SEGMENTS: [(Icon, &str, &str); 3] = [
-    (Icon::Details, "Details", "Ctrl+Shift+6"),
-    (Icon::List, "List", "Ctrl+Shift+5"),
-    (Icon::View, "Icons", "Ctrl+Shift+2"),
+    (Icon::Details, msg("Details"), "Ctrl+Shift+6"),
+    (Icon::List, msg("List"), "Ctrl+Shift+5"),
+    (Icon::View, msg("Icons"), "Ctrl+Shift+2"),
 ];
 
 pub fn show(ui: &mut Ui, app: &mut App) {
@@ -297,7 +305,8 @@ fn view_buttons(ui: &mut Ui, app: &mut App, t: &Theme, c: Can) {
         _ => None,
     };
     let modes = [ViewMode::Details, ViewMode::List, ViewMode::Large];
-    if let Some(n) = segments(ui, t, &SEGMENTS, now, c.list)
+    let items = SEGMENTS.map(|(icon, label, keys)| (icon, tr(label), keys));
+    if let Some(n) = segments(ui, t, &items, now, c.list)
         && now != Some(n)
     {
         app.push(Action::SetViewMode(modes[n]));
@@ -305,22 +314,25 @@ fn view_buttons(ui: &mut Ui, app: &mut App, t: &Theme, c: Can) {
 }
 
 fn sort_button(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, size: f32) {
-    let resp = IconButton::new(Icon::Sort, "Sort")
+    let resp = IconButton::new(Icon::Sort, tr("Sort"))
         .enabled(c.list)
         .size(size)
         .show(ui, t);
-    Popup::menu(&resp).show(|ui| {
+    drop_down(&resp, |ui| {
         sort_menu(ui, app, t);
         menu_separator(ui, t);
-        MenuItem::new(Icon::Group, "Group by").submenu(ui, t, |ui| group_menu(ui, app, t));
+        MenuItem::new(Icon::Group, tr("Group by")).submenu(ui, t, |ui| group_menu(ui, app, t));
     });
 }
 
 fn side_button(ui: &mut Ui, app: &mut App, t: &Theme, size: f32) {
     let side = app.settings.side_pane;
-    let resp = IconButton::new(Icon::SidePane, "Side pane")
+    // Start pages have none.
+    let possible = !super::is_start_page(app);
+    let resp = IconButton::new(Icon::SidePane, tr("Side pane"))
         .shortcut("Alt+P")
-        .selected(side != SidePane::None)
+        .enabled(possible)
+        .selected(possible && side != SidePane::None)
         .size(size)
         .show(ui, t);
     if resp.clicked() {
@@ -342,7 +354,7 @@ fn show_block(ui: &mut Ui, app: &mut App, t: &Theme, block: Block, size: f32) {
         Block::New => {
             let enabled = can(app).create;
             let resp = new_button(enabled).show(ui, t, size);
-            Popup::menu(&resp).show(|ui| new_menu(ui, app, t));
+            drop_down(&resp, |ui| new_menu(ui, app, t));
         }
         Block::Text(item) => {
             if Block::button(&item).show(ui, t, size).clicked() {
@@ -362,8 +374,14 @@ fn show_block(ui: &mut Ui, app: &mut App, t: &Theme, block: Block, size: f32) {
 fn icon_button(ui: &mut Ui, app: &mut App, t: &Theme, item: Item, size: f32) {
     // Undo and redo say what they would do.
     let what = match item.action {
-        Action::Undo => app.undo.undo_label().map(|l| format!("Undo {l}")),
-        Action::Redo => app.undo.redo_label().map(|l| format!("Redo {l}")),
+        Action::Undo => app
+            .undo
+            .undo_label()
+            .map(|l| trf("Undo {action}", &[("action", &l)])),
+        Action::Redo => app
+            .undo
+            .redo_label()
+            .map(|l| trf("Redo {action}", &[("action", &l)])),
         _ => None,
     };
     let button = IconButton::new(item.icon, item.label)
@@ -376,10 +394,10 @@ fn icon_button(ui: &mut Ui, app: &mut App, t: &Theme, item: Item, size: f32) {
 }
 
 fn more(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, rest: Vec<Block>, size: f32) {
-    let resp = IconButton::new(Icon::More, "More options")
+    let resp = IconButton::new(Icon::More, tr("More options"))
         .size(size)
         .show(ui, t);
-    Popup::menu(&resp).show(|ui| {
+    drop_down(&resp, |ui| {
         let any = !rest.is_empty();
         let entry = |ui: &mut Ui, app: &mut App, item: Item| {
             let entry = MenuItem::new(item.icon, item.label)
@@ -391,11 +409,9 @@ fn more(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, rest: Vec<Block>, size: f
         };
         for block in rest {
             match block {
-                Block::New => {
-                    MenuItem::new(Icon::Add, "New")
-                        .enabled(c.create)
-                        .submenu(ui, t, |ui| new_menu(ui, app, t))
-                }
+                Block::New => MenuItem::new(Icon::Add, tr("New"))
+                    .enabled(c.create)
+                    .submenu(ui, t, |ui| new_menu(ui, app, t)),
                 Block::Text(item) => entry(ui, app, item),
                 Block::Group(items) => items.into_iter().for_each(|i| entry(ui, app, i)),
             }
@@ -403,9 +419,9 @@ fn more(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, rest: Vec<Block>, size: f
         if any {
             menu_separator(ui, t);
         }
-        MenuItem::new(Icon::View, "View").submenu(ui, t, |ui| view_menu(ui, app, t));
+        MenuItem::new(Icon::View, tr("View")).submenu(ui, t, |ui| view_menu(ui, app, t));
         let dual = app.tab().panes.len() > 1;
-        if MenuItem::new(Icon::DualPane, "Dual pane")
+        if MenuItem::new(Icon::DualPane, tr("Dual pane"))
             .mark(Mark::Check(dual))
             .show(ui, t)
             .clicked()
@@ -427,7 +443,7 @@ fn more(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, rest: Vec<Block>, size: f
         item(
             ui,
             Icon::SelectAll,
-            "Select all",
+            tr("Select all"),
             "Ctrl+A",
             c.list,
             Action::SelectAll,
@@ -435,7 +451,7 @@ fn more(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, rest: Vec<Block>, size: f
         item(
             ui,
             Icon::SelectAll,
-            "Invert selection",
+            tr("Invert selection"),
             "",
             c.list,
             Action::InvertSelection,
@@ -443,7 +459,7 @@ fn more(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, rest: Vec<Block>, size: f
         item(
             ui,
             Icon::Link,
-            "Copy as path",
+            tr("Copy as path"),
             "Ctrl+Shift+C",
             c.copy,
             Action::CopyPath,
@@ -451,7 +467,7 @@ fn more(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, rest: Vec<Block>, size: f
         item(
             ui,
             Icon::Zip,
-            "Compress to ZIP file",
+            tr("Compress to ZIP file"),
             "",
             c.disk,
             Action::CompressToZip,
@@ -459,7 +475,7 @@ fn more(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, rest: Vec<Block>, size: f
         item(
             ui,
             Icon::Info,
-            "Properties",
+            tr("Properties"),
             "Alt+Enter",
             c.create || c.copy,
             Action::Properties,
@@ -467,7 +483,7 @@ fn more(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, rest: Vec<Block>, size: f
         item(
             ui,
             Icon::Terminal,
-            "Open terminal here",
+            tr("Open terminal here"),
             "",
             c.create,
             Action::OpenTerminal,
@@ -476,7 +492,7 @@ fn more(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, rest: Vec<Block>, size: f
         item(
             ui,
             Icon::NewWindow,
-            "New window",
+            tr("New window"),
             "Ctrl+N",
             true,
             Action::NewWindow,
@@ -484,7 +500,7 @@ fn more(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, rest: Vec<Block>, size: f
         item(
             ui,
             Icon::MapDrive,
-            "Map network drive",
+            tr("Map network drive"),
             "",
             true,
             Action::MapNetworkDrive,
@@ -492,7 +508,7 @@ fn more(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, rest: Vec<Block>, size: f
         item(
             ui,
             Icon::Search,
-            "Command palette",
+            tr("Command palette"),
             "Ctrl+Shift+P",
             true,
             Action::ShowPalette,
@@ -500,7 +516,7 @@ fn more(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, rest: Vec<Block>, size: f
         item(
             ui,
             Icon::Keyboard,
-            "Keyboard shortcuts",
+            tr("Keyboard shortcuts"),
             "F1",
             true,
             Action::ShowShortcuts,
@@ -508,7 +524,7 @@ fn more(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, rest: Vec<Block>, size: f
         item(
             ui,
             Icon::Settings,
-            "Settings",
+            tr("Settings"),
             "Ctrl+,",
             true,
             Action::ShowSettings,
@@ -517,14 +533,14 @@ fn more(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, rest: Vec<Block>, size: f
 }
 
 pub fn new_menu(ui: &mut Ui, app: &mut App, t: &Theme) {
-    if MenuItem::new(Icon::NewFolder, "Folder")
+    if MenuItem::new(Icon::NewFolder, tr("Folder"))
         .shortcut("Ctrl+Shift+N")
         .show(ui, t)
         .clicked()
     {
         app.push(Action::NewFolder);
     }
-    if MenuItem::new(Icon::Link, "Shortcut to selection")
+    if MenuItem::new(Icon::Link, tr("Shortcut to selection"))
         .enabled(can(app).disk)
         .show(ui, t)
         .clicked()
@@ -533,11 +549,11 @@ pub fn new_menu(ui: &mut Ui, app: &mut App, t: &Theme) {
     }
     menu_separator(ui, t);
     for (label, name) in [
-        ("Text document", "New Text Document.txt"),
-        ("Markdown document", "New Document.md"),
-        ("CSV table", "New Table.csv"),
-        ("JSON file", "New File.json"),
-        ("Empty file", "New File"),
+        (tr("Text document"), "New Text Document.txt"),
+        (tr("Markdown document"), "New Document.md"),
+        (tr("CSV table"), "New Table.csv"),
+        (tr("JSON file"), "New File.json"),
+        (tr("Empty file"), "New File"),
     ] {
         if MenuItem::new(Icon::Document, label).show(ui, t).clicked() {
             app.push(Action::NewFile(name.into()));
@@ -548,18 +564,18 @@ pub fn new_menu(ui: &mut Ui, app: &mut App, t: &Theme) {
 /// Columns that make sense for the location.
 pub fn columns_for(loc: &Location) -> Vec<(Column, &'static str)> {
     let mut v = vec![
-        (Column::Name, "Name"),
-        (Column::Modified, "Date modified"),
-        (Column::Type, "Kind"),
-        (Column::Size, "Size"),
-        (Column::Created, "Date created"),
+        (Column::Name, tr("Name")),
+        (Column::Modified, tr("Date modified")),
+        (Column::Type, tr("Kind")),
+        (Column::Size, tr("Size")),
+        (Column::Created, tr("Date created")),
     ];
     match loc {
         Location::RecycleBin => v.extend([
-            (Column::Folder, "Original location"),
-            (Column::Deleted, "Date deleted"),
+            (Column::Folder, tr("Original location")),
+            (Column::Deleted, tr("Date deleted")),
         ]),
-        Location::Search { .. } => v.push((Column::Folder, "Folder")),
+        Location::Search { .. } => v.push((Column::Folder, tr("Folder"))),
         _ => {}
     }
     v
@@ -580,7 +596,7 @@ pub fn sort_menu(ui: &mut Ui, app: &mut App, t: &Theme) {
         }
     }
     menu_separator(ui, t);
-    for (label, descending) in [("Ascending", false), ("Descending", true)] {
+    for (label, descending) in [(tr("Ascending"), false), (tr("Descending"), true)] {
         if MenuItem::new(None, label)
             .mark(Mark::Radio(sort.descending == descending))
             .show(ui, t)
@@ -594,11 +610,11 @@ pub fn sort_menu(ui: &mut Ui, app: &mut App, t: &Theme) {
 pub fn group_menu(ui: &mut Ui, app: &mut App, t: &Theme) {
     let now = app.pane().folder_view.group;
     for (label, group) in [
-        ("(None)", GroupBy::None),
-        ("Name", GroupBy::Name),
-        ("Date modified", GroupBy::Modified),
-        ("Kind", GroupBy::Type),
-        ("Size", GroupBy::Size),
+        (tr("(None)"), GroupBy::None),
+        (tr("Name"), GroupBy::Name),
+        (tr("Date modified"), GroupBy::Modified),
+        (tr("Kind"), GroupBy::Type),
+        (tr("Size"), GroupBy::Size),
     ] {
         if MenuItem::new(None, label)
             .mark(Mark::Radio(now == group))
@@ -612,14 +628,14 @@ pub fn group_menu(ui: &mut Ui, app: &mut App, t: &Theme) {
 
 /// In the order of the shortcuts Ctrl+Shift+1..8.
 pub const VIEW_MODES: [(ViewMode, &str, Icon); 8] = [
-    (ViewMode::ExtraLarge, "Extra large icons", Icon::View),
-    (ViewMode::Large, "Large icons", Icon::View),
-    (ViewMode::Medium, "Medium icons", Icon::View),
-    (ViewMode::Small, "Small icons", Icon::View),
-    (ViewMode::List, "List", Icon::List),
-    (ViewMode::Details, "Details", Icon::Details),
-    (ViewMode::Tiles, "Tiles", Icon::Tiles),
-    (ViewMode::Content, "Content", Icon::Document),
+    (ViewMode::ExtraLarge, msg("Extra large icons"), Icon::View),
+    (ViewMode::Large, msg("Large icons"), Icon::View),
+    (ViewMode::Medium, msg("Medium icons"), Icon::View),
+    (ViewMode::Small, msg("Small icons"), Icon::View),
+    (ViewMode::List, msg("List"), Icon::List),
+    (ViewMode::Details, msg("Details"), Icon::Details),
+    (ViewMode::Tiles, msg("Tiles"), Icon::Tiles),
+    (ViewMode::Content, msg("Content"), Icon::Document),
 ];
 
 pub fn view_modes(ui: &mut Ui, app: &mut App, t: &Theme) {
@@ -627,7 +643,7 @@ pub fn view_modes(ui: &mut Ui, app: &mut App, t: &Theme) {
     let list = can(app).list;
     for (n, (mode, label, icon)) in VIEW_MODES.into_iter().enumerate() {
         let keys = format!("Ctrl+Shift+{}", n + 1);
-        let item = MenuItem::new(icon, label)
+        let item = MenuItem::new(icon, tr(label))
             .shortcut(&keys)
             .enabled(list)
             .mark(Mark::Radio(mode == now && list));
@@ -651,20 +667,20 @@ fn toggle(ui: &mut Ui, app: &mut App, t: &Theme, text: &str, keys: &str, on: boo
 pub fn view_menu(ui: &mut Ui, app: &mut App, t: &Theme) {
     view_modes(ui, app, t);
     menu_separator(ui, t);
-    MenuItem::new(Icon::SidePane, "Panes").submenu(ui, t, |ui| {
+    MenuItem::new(Icon::SidePane, tr("Panes")).submenu(ui, t, |ui| {
         let (sidebar, side) = (app.settings.sidebar_visible, app.settings.side_pane);
         toggle(
             ui,
             app,
             t,
-            "Navigation pane",
+            tr("Sidebar"),
             "",
             sidebar,
             Action::ToggleSidebar,
         );
         for (text, pane) in [
-            ("Preview pane", SidePane::Preview),
-            ("Details pane", SidePane::Details),
+            (tr("Preview pane"), SidePane::Preview),
+            (tr("Details pane"), SidePane::Details),
         ] {
             let target = if side == pane { SidePane::None } else { pane };
             toggle(
@@ -682,19 +698,19 @@ pub fn view_menu(ui: &mut Ui, app: &mut App, t: &Theme) {
             ui,
             app,
             t,
-            "Second file pane",
+            tr("Dual pane"),
             "",
             dual,
             Action::ToggleDualPane,
         );
     });
-    MenuItem::new(Icon::Hidden, "Show").submenu(ui, t, |ui| {
+    MenuItem::new(Icon::Hidden, tr("Show")).submenu(ui, t, |ui| {
         let s = app.settings.clone();
         toggle(
             ui,
             app,
             t,
-            "Compact view",
+            tr("Compact view"),
             "",
             s.compact,
             Action::ToggleCompact,
@@ -703,7 +719,7 @@ pub fn view_menu(ui: &mut Ui, app: &mut App, t: &Theme) {
             ui,
             app,
             t,
-            "Item check boxes",
+            tr("Item check boxes"),
             "",
             s.show_checkboxes,
             Action::ToggleCheckboxes,
@@ -712,7 +728,7 @@ pub fn view_menu(ui: &mut Ui, app: &mut App, t: &Theme) {
             ui,
             app,
             t,
-            "File name extensions",
+            tr("File name extensions"),
             "",
             s.show_extensions,
             Action::ToggleShowExtensions,
@@ -721,7 +737,7 @@ pub fn view_menu(ui: &mut Ui, app: &mut App, t: &Theme) {
             ui,
             app,
             t,
-            "Hidden items",
+            tr("Hidden items"),
             "Ctrl+H",
             s.show_hidden,
             Action::ToggleShowHidden,
@@ -730,18 +746,18 @@ pub fn view_menu(ui: &mut Ui, app: &mut App, t: &Theme) {
             ui,
             app,
             t,
-            "Folder sizes",
+            tr("Folder sizes"),
             "",
             s.folder_sizes,
             Action::ToggleFolderSizes,
         );
     });
-    MenuItem::new(Icon::Color, "Theme").submenu(ui, t, |ui| {
+    MenuItem::new(Icon::Color, tr("Theme")).submenu(ui, t, |ui| {
         let now = app.settings.theme;
         for (text, theme) in [
-            ("System", ThemeChoice::System),
-            ("Light", ThemeChoice::Light),
-            ("Dark", ThemeChoice::Dark),
+            (tr("System"), ThemeChoice::System),
+            (tr("Light"), ThemeChoice::Light),
+            (tr("Dark"), ThemeChoice::Dark),
         ] {
             if MenuItem::new(None, text)
                 .mark(Mark::Radio(now == theme))
@@ -753,7 +769,7 @@ pub fn view_menu(ui: &mut Ui, app: &mut App, t: &Theme) {
         }
     });
     if can(app).list && app.pane().folder_view.mode == ViewMode::Details {
-        MenuItem::new(Icon::Details, "Columns").submenu(ui, t, |ui| columns_menu(ui, app, t));
+        MenuItem::new(Icon::Details, tr("Columns")).submenu(ui, t, |ui| columns_menu(ui, app, t));
     }
 }
 
@@ -763,7 +779,7 @@ fn columns_menu(ui: &mut Ui, app: &mut App, t: &Theme) {
         toggle(ui, app, t, label, "", on, Action::ToggleColumn(column));
     }
     menu_separator(ui, t);
-    if MenuItem::new(None, "Size all columns to fit")
+    if MenuItem::new(None, tr("Size all columns to fit"))
         .show(ui, t)
         .clicked()
     {

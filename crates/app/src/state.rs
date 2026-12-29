@@ -129,6 +129,12 @@ pub fn special_key(path: &Path) -> String {
     path.to_string_lossy().trim_end_matches('\\').to_lowercase()
 }
 
+/// Memory of a cached image. To know that a file has none takes some as well.
+fn cost(texture: Option<&egui::TextureHandle>) -> usize {
+    const KEY: usize = 512;
+    KEY + texture.map_or(0, |t| t.byte_size())
+}
+
 impl ImageCache {
     const BUDGET: usize = 256 << 20;
 
@@ -232,13 +238,13 @@ impl ImageCache {
                 self.born.insert(key.clone(), Instant::now());
             }
             let tex = image.map(|im| {
-                self.bytes += im.rgba.len();
                 let size = [im.width as usize, im.height as usize];
                 let color = egui::ColorImage::from_rgba_premultiplied(size, &im.rgba);
                 ctx.load_texture("shell", color, egui::TextureOptions::LINEAR)
             });
-            if let Some((Some(old), _)) = self.map.insert(key, (tex, self.tick)) {
-                self.bytes = self.bytes.saturating_sub(old.byte_size());
+            self.bytes += cost(tex.as_ref());
+            if let Some((old, _)) = self.map.insert(key, (tex, self.tick)) {
+                self.bytes = self.bytes.saturating_sub(cost(old.as_ref()));
             }
         }
         if self.bytes > Self::BUDGET {
@@ -250,7 +256,7 @@ impl ImageCache {
             .map
             .iter()
             .filter(|(_, (_, used))| *used + 2 < self.tick)
-            .map(|(k, (t, used))| (*used, k.clone(), t.as_ref().map_or(0, |t| t.byte_size())))
+            .map(|(k, (t, used))| (*used, k.clone(), cost(t.as_ref())))
             .collect();
         by_age.sort_unstable_by_key(|(used, ..)| *used);
         for (_, key, size) in by_age {
@@ -277,10 +283,41 @@ pub struct App {
     pub images: ImageCache,
     pub ops: Vec<RunningOp>,
     pub undo: UndoStack,
+    /// Result of an update that took place at this start, until it has been shown.
+    pub update_notice: Option<fx_update::Notice>,
     /// Private state of each side.
     pub panes: panes::PanesState,
     pub chrome: chrome::ChromeState,
     next_id: u64,
+}
+
+/// What to open, and the first listing if it is under way already.
+pub struct Startup {
+    locations: Vec<Location>,
+    /// Which of them comes to the front.
+    active: usize,
+    /// To be selected there.
+    select: Option<PathBuf>,
+    first: Option<panes::First>,
+}
+
+impl Startup {
+    /// Before the window exists: creating it takes long enough to read a folder meanwhile.
+    pub fn begin(settings: &Settings, args: &[std::ffi::OsString]) -> Self {
+        let mut startup = Self::plan(settings, args);
+        let front = startup.locations.get(startup.active);
+        startup.first = front.and_then(|loc| panes::First::begin(settings, loc));
+        startup
+    }
+    fn plan(settings: &Settings, args: &[std::ffi::OsString]) -> Self {
+        let locations = chrome::initial_locations(settings, args);
+        Self {
+            active: chrome::initial_tab(settings, args, locations.len()),
+            select: chrome::initial_selection(args),
+            locations,
+            first: None,
+        }
+    }
 }
 
 impl App {
@@ -290,6 +327,17 @@ impl App {
         settings_file: Option<PathBuf>,
         hwnd: isize,
         args: Vec<std::ffi::OsString>,
+    ) -> Self {
+        let startup = Startup::plan(&settings, &args);
+        Self::start(ctx, settings, settings_file, hwnd, startup)
+    }
+
+    pub fn start(
+        ctx: &egui::Context,
+        settings: Settings,
+        settings_file: Option<PathBuf>,
+        hwnd: isize,
+        startup: Startup,
     ) -> Self {
         crate::native::keep_com_loaded();
         let wake = wake(ctx);
@@ -306,15 +354,21 @@ impl App {
             actions: Vec::new(),
             ops: Vec::new(),
             undo: UndoStack::default(),
+            update_notice: None,
             next_id: 1,
         };
-        for loc in chrome::initial_locations(&app.settings, &args) {
+        app.panes.first = startup.first;
+        for loc in startup.locations {
             let tab = app.make_tab(loc);
             app.tabs.push(tab);
         }
         if app.tabs.is_empty() {
             let tab = app.make_tab(Location::Home);
             app.tabs.push(tab);
+        }
+        app.active_tab = startup.active.min(app.tabs.len() - 1);
+        if let Some(file) = startup.select {
+            app.push(Action::Reveal(file));
         }
         app
     }
@@ -349,7 +403,7 @@ impl App {
             searching: false,
             inner: panes::PaneInner::default(),
         };
-        panes::start_load(&self.ctx, &self.settings, &mut pane);
+        panes::start_load(&self.ctx, &self.settings, &mut self.panes, &mut pane);
         pane
     }
     pub fn push(&mut self, action: Action) {
@@ -385,6 +439,8 @@ impl App {
         {
             eprintln!("Could not save settings: {e}");
         }
+        // Less important, so it comes after the settings.
+        chrome::remember_at_exit(self);
     }
 }
 

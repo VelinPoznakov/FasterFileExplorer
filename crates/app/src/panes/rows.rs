@@ -47,6 +47,8 @@ struct LaidOut {
     style: (FontId, Color32, f32, usize, Align),
     mark: Option<(Range<usize>, Color32)>,
     galley: Arc<Galley>,
+    /// All of the name, if only a part of it is on screen and in `galley`.
+    full: Option<String>,
 }
 
 #[derive(Default)]
@@ -144,26 +146,42 @@ impl Row {
         }
     }
 
-    /// Lay out a text of this row, or take it from the last frame. `slot` tells the texts of a row apart.
+    /// Lay out a text of this row, or take it from the last frame. `slot` tells the texts of a row apart; 0 is the name.
     pub fn text(&self, p: &Painter, slot: usize, t: Text) -> Arc<Galley> {
+        // Folders of search results often differ at the end only.
+        let path = t.text.contains('\\');
+        self.lay_out(p, slot, t, path).0
+    }
+
+    /// The same for the name, which gives way in the middle. `true` = not all of it can be seen.
+    pub fn name(&self, p: &Painter, t: Text) -> (Arc<Galley>, bool) {
+        self.lay_out(p, 0, t, true)
+    }
+
+    fn lay_out(&self, p: &Painter, slot: usize, t: Text, middle: bool) -> (Arc<Galley>, bool) {
         let style = (t.font.clone(), t.color, t.width, t.rows, t.align);
         let mut slots = self.laid_out.borrow_mut();
         let slot = &mut slots[slot];
         if let Some(old) = slot
             && old.style == style
             && old.mark == t.mark
-            && old.galley.job.text == t.text
+            && old.full.as_deref().unwrap_or(&old.galley.job.text) == t.text
         {
-            return old.galley.clone();
+            return (old.galley.clone(), old.full.is_some());
         }
+        let text = t.text;
         let mark = t.mark.clone();
-        let galley = paint::galley(p, t);
+        let (galley, cut_off) = match middle {
+            true => paint::name(p, t),
+            false => (paint::galley(p, t), false),
+        };
         *slot = Some(LaidOut {
             style,
             mark,
+            full: cut_off.then(|| text.to_owned()),
             galley: galley.clone(),
         });
-        galley
+        (galley, cut_off)
     }
 
     /// Size of a file as shown in Tiles and Content.

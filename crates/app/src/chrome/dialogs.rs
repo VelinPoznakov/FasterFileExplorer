@@ -10,8 +10,8 @@ use crate::state::App;
 use crate::{Action, panes};
 use eframe::egui::{self, Id, Key, Modal, Modifiers, Response, Ui, ViewportCommand, vec2};
 use fx_core::format;
+use fx_core::i18n::{msg, tr, tr_msg, trf, trn};
 use fx_core::ops::OpError;
-use fx_core::settings::{StartWith, ThemeChoice};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -69,7 +69,7 @@ pub struct Dialogs {
 
 /// What a dialog wants after a frame.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum After {
+pub(super) enum After {
     Keep,
     Close,
 }
@@ -151,7 +151,7 @@ pub fn show(ui: &Ui, app: &mut App) {
                 } => undo_changed(ui, app, &t, fresh, label, *redo, changed),
                 Dialog::EmptyBin => empty_bin(ui, app, &t, fresh),
                 Dialog::Bulk(bulk) => close_if(bulk.show(ui, app, &t, fresh)),
-                Dialog::Settings => settings(ui, app, &t, fresh),
+                Dialog::Settings => super::settings_page::show(ui, app, &t, fresh),
                 Dialog::Shortcuts => shortcuts(ui, &t, fresh),
                 Dialog::About => about(ui, app, &t, fresh),
                 Dialog::Errors { title, errors } => show_errors(ui, &t, fresh, title, errors),
@@ -213,14 +213,14 @@ pub fn buttons<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     .inner
 }
 
-fn focus_if(fresh: bool, resp: &Response) {
+pub(super) fn focus_if(fresh: bool, resp: &Response) {
     if fresh {
         resp.request_focus();
     }
 }
 
 fn close_row(ui: &mut Ui, fresh: bool) -> After {
-    let close = buttons(ui, |ui| plain_button(ui, "Close", true));
+    let close = buttons(ui, |ui| plain_button(ui, tr("Close"), true));
     focus_if(fresh, &close);
     if close.clicked() {
         After::Close
@@ -238,17 +238,33 @@ fn delete(
     permanent: bool,
 ) -> After {
     let n = paths.len();
-    let what = match paths.as_slice() {
-        [one] => format!("\"{}\"", display_name(app, one)),
-        _ => format!("these {} items", format::count(n as u64)),
+    // Whole sentences each: nobody may mistake one for the other.
+    let heading = match (paths.as_slice(), permanent) {
+        ([one], true) => trf(
+            "Permanently delete \"{name}\"?",
+            &[("name", &display_name(app, one))],
+        ),
+        ([one], false) => trf(
+            "Move \"{name}\" to the Recycle Bin?",
+            &[("name", &display_name(app, one))],
+        ),
+        (_, true) => trn(
+            n as u64,
+            "Permanently delete this item?",
+            "Permanently delete these {n} items?",
+            &[],
+        ),
+        (_, false) => trn(
+            n as u64,
+            "Move this item to the Recycle Bin?",
+            "Move these {n} items to the Recycle Bin?",
+            &[],
+        ),
     };
-    let (heading, verb) = if permanent {
-        (format!("Permanently delete {what}?"), "Delete permanently")
+    let verb = if permanent {
+        tr("Delete permanently")
     } else {
-        (
-            format!("Move {what} to the Recycle Bin?"),
-            "Move to Recycle Bin",
-        )
+        tr("Move to Recycle Bin")
     };
     let color = if permanent { t.danger } else { t.accent_text };
     title(
@@ -274,14 +290,14 @@ fn delete(
     } else if let Some(dir) = paths.first().and_then(|p| p.parent())
         && app.pane().location() != &fx_core::Location::RecycleBin
     {
-        widgets::dim(ui, t, format!("From {}", dir.display()));
+        widgets::dim(ui, t, trf("From {folder}", &[("folder", &dir.display())]));
     }
     if permanent {
         ui.add_space(6.0);
-        ui.label(egui::RichText::new("This cannot be undone.").color(t.danger));
+        ui.label(egui::RichText::new(tr("This cannot be undone.")).color(t.danger));
     }
     let (confirm, cancel) = buttons(ui, |ui| {
-        let cancel = plain_button(ui, "Cancel", true);
+        let cancel = plain_button(ui, tr("Cancel"), true);
         let confirm = if permanent {
             danger_button(ui, t, verb, true)
         } else {
@@ -314,22 +330,54 @@ fn partial(
     count: usize,
     then: &Action,
 ) -> After {
-    let items = super::statusbar::plural(count, "item", "items");
-    let heading = format!("{verb} the {items} found so far?");
+    let (heading, button) = partial_texts(verb, count as u64);
     title(ui, t, Icon::Warning, t.danger, &heading);
-    ui.label("The list is still growing. Items that turn up later are not included.");
+    ui.label(tr(
+        "The list is still growing. Items that turn up later are not included.",
+    ));
     let (confirm, cancel) = buttons(ui, |ui| {
-        let cancel = plain_button(ui, "Cancel", true);
-        (
-            danger_button(ui, t, &format!("{verb} {items}"), true),
-            cancel,
-        )
+        let cancel = plain_button(ui, tr("Cancel"), true);
+        (danger_button(ui, t, &button, true), cancel)
     });
     focus_if(fresh, &cancel);
     if confirm.clicked() {
         app.push(then.clone());
     }
     close_if(confirm.clicked() || cancel.clicked())
+}
+
+/// Heading and button for an action on a list that is still being read.
+fn partial_texts(verb: &str, n: u64) -> (String, String) {
+    let pair = |heading: String, button: String| (heading, button);
+    match verb {
+        "Delete" => pair(
+            trn(
+                n,
+                "Delete the {n} item found so far?",
+                "Delete the {n} items found so far?",
+                &[],
+            ),
+            trn(n, "Delete {n} item", "Delete {n} items", &[]),
+        ),
+        "Cut" => pair(
+            trn(
+                n,
+                "Cut the {n} item found so far?",
+                "Cut the {n} items found so far?",
+                &[],
+            ),
+            trn(n, "Cut {n} item", "Cut {n} items", &[]),
+        ),
+        _ => pair(
+            trn(
+                n,
+                "Move the {n} item found so far?",
+                "Move the {n} items found so far?",
+                &[],
+            ),
+            trn(n, "Move {n} item", "Move {n} items", &[]),
+        ),
+    }
 }
 
 fn undo_changed(
@@ -341,18 +389,19 @@ fn undo_changed(
     redo: bool,
     changed: &[PathBuf],
 ) -> After {
-    let verb = if redo { "Redo" } else { "Undo" };
-    let what = match changed {
-        [one] => format!("\"{}\" has", display_name(app, one)),
-        _ => format!("{} items have", format::count(changed.len() as u64)),
+    let heading = match changed {
+        [one] => trf(
+            "\"{name}\" has changed since \"{action}\"",
+            &[("name", &display_name(app, one)), ("action", &label)],
+        ),
+        _ => trn(
+            changed.len() as u64,
+            "{n} item has changed since \"{action}\"",
+            "{n} items have changed since \"{action}\"",
+            &[("action", &label)],
+        ),
     };
-    title(
-        ui,
-        t,
-        Icon::Warning,
-        t.danger,
-        &format!("{what} changed since \"{label}\""),
-    );
+    title(ui, t, Icon::Warning, t.danger, &heading);
     if changed.len() > 1 {
         egui::ScrollArea::vertical()
             .max_height(150.0)
@@ -363,16 +412,27 @@ fn undo_changed(
                 }
             });
     } else if let Some(dir) = changed.first().and_then(|p| p.parent()) {
-        widgets::dim(ui, t, format!("In {}", dir.display()));
+        widgets::dim(ui, t, trf("In {folder}", &[("folder", &dir.display())]));
     }
     ui.add_space(6.0);
-    ui.label(format!(
-        "{verb} would move this newer content to the Recycle Bin or to another folder."
-    ));
+    ui.label(if redo {
+        tr("Redo would move this newer content to the Recycle Bin or to another folder.")
+    } else {
+        tr("Undo would move this newer content to the Recycle Bin or to another folder.")
+    });
     let (confirm, cancel) = buttons(ui, |ui| {
-        let cancel = plain_button(ui, "Cancel", true);
+        let cancel = plain_button(ui, tr("Cancel"), true);
         (
-            danger_button(ui, t, &format!("{verb} anyway"), true),
+            danger_button(
+                ui,
+                t,
+                if redo {
+                    tr("Redo anyway")
+                } else {
+                    tr("Undo anyway")
+                },
+                true,
+            ),
             cancel,
         )
     });
@@ -401,22 +461,23 @@ fn display_name(app: &App, path: &std::path::Path) -> String {
 }
 
 fn empty_bin(ui: &mut Ui, app: &mut App, t: &Theme, fresh: bool) -> After {
-    title(ui, t, Icon::Warning, t.danger, "Empty the Recycle Bin?");
+    title(ui, t, Icon::Warning, t.danger, tr("Empty the Recycle Bin?"));
     let (n, bytes) = app.chrome.places.bin;
     let size = format::size(bytes);
     // The number may still be on its way.
     ui.label(match n {
-        0 => "All items in the Recycle Bin will be deleted permanently.".to_owned(),
-        1 => format!("One item ({size}) will be deleted permanently."),
-        _ => format!(
-            "{} items ({size}) will be deleted permanently.",
-            format::count(n)
+        0 => tr("All items in the Recycle Bin will be deleted permanently.").to_owned(),
+        _ => trn(
+            n,
+            "One item ({size}) will be deleted permanently.",
+            "{n} items ({size}) will be deleted permanently.",
+            &[("size", &size)],
         ),
     });
-    ui.label(egui::RichText::new("This cannot be undone.").color(t.danger));
+    ui.label(egui::RichText::new(tr("This cannot be undone.")).color(t.danger));
     let (confirm, cancel) = buttons(ui, |ui| {
-        let cancel = plain_button(ui, "Cancel", true);
-        (danger_button(ui, t, "Empty Recycle Bin", true), cancel)
+        let cancel = plain_button(ui, tr("Cancel"), true);
+        (danger_button(ui, t, tr("Empty Recycle Bin"), true), cancel)
     });
     focus_if(fresh, &cancel);
     if confirm.clicked() {
@@ -442,10 +503,14 @@ fn busy(ui: &mut Ui, app: &mut App, t: &Theme, fresh: bool, cancelling: &mut boo
         return close(app, ui);
     }
     let heading = if operations > 0 {
-        let n = super::statusbar::plural(operations, "file operation is", "file operations are");
-        format!("{n} still running")
+        trn(
+            operations as u64,
+            "{n} file operation is still running",
+            "{n} file operations are still running",
+            &[],
+        )
     } else {
-        "A command from Windows' menu is still running".to_owned()
+        tr("A command from Windows' menu is still running").to_owned()
     };
     title(ui, t, Icon::Warning, t.accent_text, &heading);
     if *cancelling {
@@ -453,27 +518,27 @@ fn busy(ui: &mut Ui, app: &mut App, t: &Theme, fresh: bool, cancelling: &mut boo
         ui.horizontal(|ui| {
             widgets::spinner(ui, t);
             ui.label(if operations > 0 {
-                "Cancelling, the window closes in a moment..."
+                tr("Cancelling, the window closes in a moment...")
             } else {
-                "Waiting, the window closes when the command has ended..."
+                tr("Waiting, the window closes when the command has ended...")
             });
         });
     } else if operations > 0 {
-        ui.label(
+        ui.label(tr(
             "Closing the window cancels them. Files that are already processed stay as they are.",
-        );
+        ));
     }
     if command {
         // Nobody tells us when it ends.
         ui.ctx().request_repaint_after(Duration::from_millis(200));
-        ui.label("A command from Windows' menu can't be cancelled here. Closing right now cuts it off and may leave files incomplete.");
+        ui.label(tr("A command from Windows' menu can't be cancelled here. Closing right now cuts it off and may leave files incomplete."));
     }
     let (stop, keep) = buttons(ui, |ui| {
-        let keep = plain_button(ui, "Keep window open", true);
+        let keep = plain_button(ui, tr("Keep window open"), true);
         let text = match (*cancelling, operations) {
-            (true, _) => "Close right now",
-            (false, 0) => "Close when done",
-            (false, _) => "Cancel and close",
+            (true, _) => tr("Close right now"),
+            (false, 0) => tr("Close when done"),
+            (false, _) => tr("Cancel and close"),
         };
         (danger_button(ui, t, text, true), keep)
     });
@@ -501,27 +566,27 @@ fn show_errors(ui: &mut Ui, t: &Theme, fresh: bool, heading: &str, errors: &[OpE
         .auto_shrink([false, true])
         .show_rows(ui, 40.0, errors.len(), |ui, range| {
             for e in &errors[range] {
+                let message = tr_msg(&e.message);
                 ui.allocate_ui(vec2(ui.available_width(), 38.0), |ui| {
                     ui.set_min_height(36.0);
                     ui.spacing_mut().item_spacing.y = 1.0;
                     ui.add(egui::Label::new(e.path.display().to_string()).truncate());
                     ui.add(
-                        egui::Label::new(egui::RichText::new(e.message.as_str()).color(t.danger))
-                            .truncate(),
+                        egui::Label::new(egui::RichText::new(&*message).color(t.danger)).truncate(),
                     )
-                    .on_hover_text(e.message.as_str());
+                    .on_hover_text(&*message);
                 });
             }
         });
     let (copy, close) = buttons(ui, |ui| {
-        let close = plain_button(ui, "Close", true);
-        (plain_button(ui, "Copy list", true), close)
+        let close = plain_button(ui, tr("Close"), true);
+        (plain_button(ui, tr("Copy list"), true), close)
     });
     focus_if(fresh, &close);
     if copy.clicked() {
         let text: Vec<String> = errors
             .iter()
-            .map(|e| format!("{}\t{}", e.path.display(), e.message))
+            .map(|e| format!("{}\t{}", e.path.display(), tr_msg(&e.message)))
             .collect();
         ui.ctx().copy_text(text.join("\r\n"));
     }
@@ -536,118 +601,22 @@ const HOME_PAGE: &str = "https://github.com/VelinPoznakov/FasterFileExplorer";
 
 fn about(ui: &mut Ui, app: &mut App, t: &Theme, fresh: bool) -> After {
     title(ui, t, Icon::Folder, t.accent_text, crate::NAME);
-    ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
-    widgets::dim(ui, t, "A fast file manager for Windows, written in Rust.");
+    ui.label(trf(
+        "Version {version}",
+        &[("version", &env!("CARGO_PKG_VERSION"))],
+    ));
+    widgets::dim(
+        ui,
+        t,
+        tr("A fast file manager for Windows, written in Rust."),
+    );
     ui.add_space(6.0);
-    ui.label("Open source under the MIT license.");
-    // The browser is opened by a click only; the program itself never uses the network.
+    ui.label(tr("Open source under the MIT license."));
+    // The browser is opened by a click only. The only thing the program itself does on the network is looking for updates.
     if ui.link(HOME_PAGE).clicked() {
         app.push(Action::OpenInExplorer(HOME_PAGE.into()));
     }
     close_row(ui, fresh)
-}
-
-fn settings(ui: &mut Ui, app: &mut App, t: &Theme, fresh: bool) -> After {
-    title(ui, t, Icon::Settings, t.accent_text, "Settings");
-    let before = app.settings.clone();
-    let height = (ui.ctx().content_rect().height() - 190.0).clamp(80.0, 560.0);
-    egui::ScrollArea::vertical()
-        .max_height(height)
-        .min_scrolled_height(height)
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            let s = &mut app.settings;
-            widgets::section(ui, t, "Appearance");
-            ui.horizontal(|ui| {
-                ui.label("Theme");
-                for (text, v) in [
-                    ("System", ThemeChoice::System),
-                    ("Light", ThemeChoice::Light),
-                    ("Dark", ThemeChoice::Dark),
-                ] {
-                    widgets::radio(ui, t, &mut s.theme, v, text);
-                }
-            });
-            widgets::check(
-                ui,
-                t,
-                &mut s.use_system_accent,
-                "Use the Windows accent colour",
-            );
-            widgets::check(ui, t, &mut s.compact, "Compact view");
-            widgets::check(ui, t, &mut s.sidebar_visible, "Sidebar");
-            widgets::section(ui, t, "Start with");
-            ui.horizontal_wrapped(|ui| {
-                for (text, v) in [
-                    ("Home", StartWith::Home),
-                    ("This PC", StartWith::ThisPc),
-                    ("Tabs of the last session", StartWith::LastSession),
-                ] {
-                    widgets::radio(ui, t, &mut s.start_with, v, text);
-                }
-            });
-            widgets::section(ui, t, "Files and folders");
-            widgets::check(ui, t, &mut s.show_extensions, "Show file name extensions");
-            widgets::check(ui, t, &mut s.show_hidden, "Show hidden items");
-            widgets::check(
-                ui,
-                t,
-                &mut s.show_system,
-                "Show protected operating system files",
-            );
-            widgets::check(ui, t, &mut s.folders_first, "List folders before files");
-            widgets::check(
-                ui,
-                t,
-                &mut s.folder_sizes,
-                "Calculate folder sizes in the background",
-            );
-            widgets::check(ui, t, &mut s.show_checkboxes, "Item check boxes");
-            widgets::section(ui, t, "Behaviour");
-            widgets::check(
-                ui,
-                t,
-                &mut s.single_click_open,
-                "Open items with a single click",
-            );
-            widgets::check(
-                ui,
-                t,
-                &mut s.confirm_recycle,
-                "Ask before moving items to the Recycle Bin",
-            );
-            widgets::section(ui, t, "Views");
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Views remembered for single folders:");
-                ui.label(format::count(s.folder_views.len() as u64));
-                if plain_button(ui, "Forget them", !s.folder_views.is_empty()).clicked() {
-                    s.folder_views.clear();
-                    s.folder_view_order.clear();
-                }
-            });
-            if plain_button(ui, "Use the current view for all folders", true).clicked() {
-                app.settings.default_view = app.pane().folder_view.clone();
-                app.settings.folder_views.clear();
-                app.settings.folder_view_order.clear();
-            }
-        });
-    if app.settings != before {
-        settings_changed(app, &before);
-    }
-    let (about, close) = buttons(ui, |ui| {
-        let close = plain_button(ui, "Close", true);
-        (plain_button(ui, "About", true), close)
-    });
-    focus_if(fresh, &close);
-    if about.clicked() {
-        app.chrome.dialogs.open(Dialog::About);
-        return After::Close;
-    }
-    if close.clicked() {
-        After::Close
-    } else {
-        After::Keep
-    }
 }
 
 /// Bring everything in line with changed settings and save them.
@@ -662,11 +631,16 @@ pub fn settings_changed(app: &mut App, before: &fx_core::settings::Settings) {
         || s.show_extensions != before.show_extensions
         || s.folder_sizes != before.folder_sizes
         || s.show_checkboxes != before.show_checkboxes;
+    let language = s.language != before.language;
+    if language {
+        super::language::apply(s);
+    }
     if look {
         app.chrome
             .apply_look(&app.ctx.clone(), &app.settings.clone());
     }
-    if lists {
+    // Lists keep finished texts, and kinds are sorted by their names.
+    if lists || language {
         panes::rebuild_all(app);
     }
     if tree {
@@ -675,64 +649,80 @@ pub fn settings_changed(app: &mut App, before: &fx_core::settings::Settings) {
     app.chrome.save_soon();
 }
 
+/// The only one that is not the name of keys.
+const WHEEL: &str = msg("Ctrl + mouse wheel");
+
 pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
     (
-        "Tabs and windows",
+        msg("Tabs and windows"),
         &[
-            ("Ctrl+T", "New tab"),
-            ("Ctrl+W", "Close tab"),
-            ("Ctrl+Shift+T", "Reopen closed tab"),
-            ("Ctrl+Tab / Ctrl+Shift+Tab", "Next / previous tab"),
-            ("Ctrl+1 ... Ctrl+9", "Go to tab"),
-            ("Ctrl+N", "New window"),
-            ("F11", "Full screen"),
+            ("Ctrl+T", msg("New tab")),
+            ("Ctrl+W", msg("Close tab")),
+            ("Ctrl+Shift+T", msg("Reopen closed tab")),
+            ("Ctrl+Tab / Ctrl+Shift+Tab", msg("Next / previous tab")),
+            ("Ctrl+1 ... Ctrl+9", msg("Go to tab")),
+            ("Ctrl+N", msg("New window")),
+            ("F11", msg("Full screen")),
         ],
     ),
     (
-        "Navigation",
+        msg("Navigation"),
         &[
-            ("Alt+Left / Alt+Right", "Back / forward"),
-            ("Alt+Up / Backspace", "Parent folder"),
-            ("Ctrl+L, Alt+D, F4", "Edit the address"),
-            ("Ctrl+F, Ctrl+E, F3", "Search"),
-            ("Ctrl+P", "Go to folder"),
-            ("Ctrl+Shift+P", "Command palette"),
-            ("F5, Ctrl+R", "Refresh"),
-            ("F6", "Switch between the two panes"),
+            ("Alt+Left / Alt+Right", msg("Back / forward")),
+            ("Backspace", msg("Back")),
+            ("Alt+Up", msg("Parent folder")),
+            ("Ctrl+L, Alt+D, F4", msg("Edit the address")),
+            ("Ctrl+F, Ctrl+E, F3", msg("Search")),
+            ("Ctrl+P", msg("Go to folder")),
+            ("Ctrl+Shift+P", msg("Command palette")),
+            ("F5, Ctrl+R", msg("Refresh")),
+            ("F6", msg("Switch between the two panes")),
         ],
     ),
     (
-        "Files",
+        msg("Files"),
         &[
-            ("Enter", "Open"),
-            ("F2", "Rename"),
-            ("Ctrl+X / Ctrl+C / Ctrl+V", "Cut / copy / paste"),
-            ("Ctrl+Shift+C", "Copy as path"),
-            ("Delete", "Move to the Recycle Bin"),
-            ("Shift+Delete", "Delete permanently"),
-            ("Ctrl+Z / Ctrl+Y", "Undo / redo"),
-            ("Ctrl+Shift+N", "New folder"),
-            ("Ctrl+A", "Select all"),
-            ("Alt+Enter", "Properties"),
+            ("Enter", msg("Open")),
+            ("Ctrl+Enter", msg("Open in new tab")),
+            ("F2", msg("Rename")),
+            ("Ctrl+X / Ctrl+C / Ctrl+V", msg("Cut / copy / paste")),
+            ("Ctrl+Shift+C", msg("Copy as path")),
+            ("Delete", msg("Move to the Recycle Bin")),
+            ("Shift+Delete", msg("Delete permanently")),
+            ("Ctrl+Z / Ctrl+Y", msg("Undo / redo")),
+            ("Ctrl+Shift+N", msg("New folder")),
+            ("Ctrl+A", msg("Select all")),
+            ("Alt+Enter", msg("Properties")),
         ],
     ),
     (
-        "View",
+        msg("View"),
         &[
             (
                 "Ctrl+Shift+1 ... Ctrl+Shift+8",
-                "Icons, list, details, tiles, content",
+                msg("Icons, list, details, tiles, content"),
             ),
-            ("Alt+P", "Side pane"),
-            ("Ctrl+H", "Hidden items"),
-            ("Ctrl+,", "Settings"),
-            ("F1", "This list"),
+            (WHEEL, msg("Size of the icons, view")),
+            (
+                "Ctrl++ / Ctrl+- / Ctrl+0",
+                msg("Size of the whole interface"),
+            ),
+            ("Alt+P", msg("Side pane")),
+            ("Ctrl+H", msg("Hidden items")),
+            ("Ctrl+,", msg("Settings")),
+            ("F1", msg("This list")),
         ],
     ),
 ];
 
 fn shortcuts(ui: &mut Ui, t: &Theme, fresh: bool) -> After {
-    title(ui, t, Icon::Keyboard, t.accent_text, "Keyboard shortcuts");
+    title(
+        ui,
+        t,
+        Icon::Keyboard,
+        t.accent_text,
+        tr("Keyboard shortcuts"),
+    );
     let height = (ui.ctx().content_rect().height() - 180.0).clamp(80.0, 620.0);
     let two = ui.available_width() > 520.0;
     egui::ScrollArea::vertical()
@@ -741,13 +731,14 @@ fn shortcuts(ui: &mut Ui, t: &Theme, fresh: bool) -> After {
         .auto_shrink([false, true])
         .show(ui, |ui| {
             ui.spacing_mut().interact_size.y = 20.0;
-            let column = |ui: &mut Ui, groups: &[(&str, &[(&str, &str)])]| {
+            let column = |ui: &mut Ui, groups: &[(&'static str, &[(&str, &'static str)])]| {
                 for (name, keys) in groups {
-                    widgets::section(ui, t, name);
+                    widgets::section(ui, t, tr(name));
                     for (key, what) in *keys {
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(egui::RichText::new(*key).color(t.accent_text));
-                            widgets::dim(ui, t, *what);
+                            let key = if *key == WHEEL { tr(WHEEL) } else { key };
+                            ui.label(egui::RichText::new(key).color(t.accent_text));
+                            widgets::dim(ui, t, tr(what));
                         });
                     }
                 }

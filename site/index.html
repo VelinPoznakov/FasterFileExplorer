@@ -73,13 +73,24 @@
 </section>
 
 <section id="speed">
-  <h2>What we have measured so far</h2>
-  <div class="nums">
-    <div class="num"><b>7<small> ms</small></b><span><strong>First files on hand</strong> after opening a folder with 50,000 files. The complete list took 36 ms.</span></div>
-    <div class="num"><b>41<small> ms</small></b><span><strong>Search 100,000 files by name</strong>, including all subfolders. Repeated runs took between 32 and 41 ms.</span></div>
-    <div class="num"><b>21<small> ms</small></b><span><strong>Sort 200,000 files by name</strong> in natural order, so “photo 2” comes before “photo 10”. Runs took between 12 and 21 ms.</span></div>
+  <h2>Measured against Windows File Explorer</h2>
+  <p>Seconds on the same PC with the same files. Shorter is better.</p>
+  <div class="race">
+    <div class="lap"><h3>Copy one 2 GB file</h3><p class="us"><i style="width:64%"></i><b>0.44 s</b></p><p><i style="width:100%"></i><span>Explorer 0.69 s</span></p></div>
+    <div class="lap"><h3>Unzip 20,000 files</h3><p class="us"><i style="width:5%"></i><b>3.7 s</b></p><p><i style="width:100%"></i><span>Explorer 69.6 s</span></p></div>
+    <div class="lap"><h3>Copy a folder with 20,000 files</h3><p class="us"><i style="width:6%"></i><b>4.6 s</b></p><p><i style="width:100%"></i><span>Explorer 76.2 s</span></p></div>
+    <div class="lap"><h3>Copy 400 photos (2.1 GB)</h3><p class="us"><i style="width:30%"></i><b>0.64 s</b></p><p><i style="width:100%"></i><span>Explorer 2.1 s</span></p></div>
+    <div class="lap"><h3>Move 20,000 files</h3><p class="us"><i style="width:20%"></i><b>12 s</b></p><p><i style="width:100%"></i><span>Explorer 58.6 s</span></p></div>
+    <div class="lap"><h3>Zip 20,000 files</h3><p class="us"><i style="width:8%"></i><b>1.5 s</b></p><p><i style="width:100%"></i><span>Explorer 18.8 s</span></p></div>
+    <div class="lap"><h3>Permanently delete 20,000 files</h3><p class="us"><i style="width:15%"></i><b>1.4 s</b></p><p><i style="width:100%"></i><span>Explorer 9.1 s</span></p></div>
+    <div class="lap"><h3>Open a folder with 100,000 files</h3><p class="us"><i style="width:37%"></i><b>0.44 s</b></p><p><i style="width:100%"></i><span>Explorer 1.2 s</span></p></div>
+    <div class="lap"><h3>Open a folder with 10,000 files</h3><p class="us"><i style="width:46%"></i><b>0.43 s</b></p><p><i style="width:100%"></i><span>Explorer 0.93 s</span></p></div>
+    <div class="lap"><h3>Search names in 100,000 files</h3><p class="us"><i style="width:3%"></i><b>0.03 s</b></p><p><i style="width:100%"></i><span>Explorer 1.1 s</span></p></div>
+    <div class="lap"><h3>Search text in 10,000 files</h3><p class="us"><i style="width:2%"></i><b>0.14 s</b></p><p><i style="width:100%"></i><span>Explorer 7.1 s</span></p></div>
+    <div class="lap"><h3>Copy one 5 GB file</h3><p class="us"><i style="width:100%"></i><b>1.7 s</b></p><p><i style="width:100%"></i><span>Explorer 1.7 s</span></p></div>
+    <div class="lap"><h3>Copy 380 MB to a USB stick</h3><p class="us"><i style="width:100%"></i><b>49 s</b></p><p><i style="width:88%"></i><span>Explorer 43 s</span></p></div>
   </div>
-  <p class="fine">Measured on 29 December 2026 on one laptop: Ryzen 7 8845HS, 28 GB of memory, Windows 11 Pro, files already in the system cache. These times are for the app's engine, without drawing the window. A fair comparison with Windows File Explorer will be published with the first release.</p>
+  <p class="fine">Version 0.2, measured in the night to 30 December 2026 on one laptop (Ryzen 7 8845HS, 28 GB of memory, NVMe SSD, Windows 11 Pro, Microsoft Defender on, mains power), files already in the system cache. Middle values of five runs each; seven for the 2 GB file, three for the 5 GB file, zipping, the text search and the USB stick. After every copy, move and unzip the number and total size of the files were compared. File operations used the copy engine behind File Explorer without its progress window. For opening folders our app started from nothing while File Explorer was already running. File Explorer's search times include opening its window; ours are for the search alone. With the 5 GB file the drive sets the pace, and results varied between 1.1 and 2.1 seconds. On the USB stick (exFAT) Windows was slightly ahead.</p>
 </section>
 
 <section id="features">
@@ -91,8 +102,9 @@
     <div><h3>Copy without the chatter</h3><p>Name clashes are collected and asked about once. Pause or cancel at any time.</p></div>
     <div><h3>Undo for real</h3><p>Take back renames, moves, copies and anything sent to the Recycle Bin.</p></div>
     <div><h3>Rename hundreds at once</h3><p>Number, replace, use patterns or change case, with a preview before anything happens.</p></div>
-    <div><h3>Preview beside the list</h3><p>See pictures, text and code without opening another program.</p></div>
+    <div><h3>Preview beside the list</h3><p>See pictures, videos, PDF files, text and code without opening another program.</p></div>
     <div><h3>Folders that stay current</h3><p>Changes made by other programs appear by themselves, and your selection stays put.</p></div>
+    <div><h3>English and Bulgarian</h3><p>The app follows the language of Windows, or the one you choose in the settings.</p></div>
     <div><h3>Eight ways to look</h3><p>Details, list, tiles, content and four icon sizes, in light or dark, with an icon set of its own.</p></div>
   </div>
 </section>
@@ -115,8 +127,9 @@
 
 <section id="privacy">
   <h2>Your files are nobody else's business</h2>
-  <p class="lead">No account, no ads, no tracking. The app contains no code that sends data to us or anyone else.</p>
-  <p>Settings and recent folders are stored in one file on your own PC. The source code is public, so anyone can check. Read the <a href="privacy.html">privacy policy</a> and the <a href="terms.html">terms of use</a>.</p>
+  <p class="lead">No account, no ads, no tracking. The app sends nothing about you or your files to us or anyone else.</p>
+  <p>The only thing it does on the internet by itself, from version 0.2 on: about once a day it asks GitHub whether there is a new version. GitHub sees your IP address, as with every website, and nothing else about you. You can switch this off in the settings.</p>
+  <p>Settings and recent folders are stored on your own PC. The source code is public, so anyone can check. Read the <a href="privacy.html">privacy policy</a> and the <a href="terms.html">terms of use</a>.</p>
 </section>
 
 <section id="download">
@@ -126,11 +139,13 @@
   <ol>
     <li><strong>Download the .exe</strong> from this page or from the project's GitHub releases, and nowhere else.</li>
     <li><strong>Run it.</strong> There is nothing to install and no administrator rights are needed. It isn't code-signed, so Windows may show a warning first.</li>
-    <li><strong>To remove it,</strong> delete the .exe and the folder <code>%APPDATA%\FasterFileExplorer</code>.</li>
+    <li><strong>To remove it,</strong> delete the .exe and the folders <code>%APPDATA%\FasterFileExplorer</code> and <code>%LOCALAPPDATA%\FasterFileExplorer</code>.</li>
   </ol>
   <h3>This is a beta</h3>
-  <p>Keep backups of important files. Copying, moving and deleting are tested thousands of times over, but not yet on USB sticks, network drives and a second disk. Please <a href="https://github.com/VelinPoznakov/FasterFileExplorer/issues">report anything odd</a>.</p>
-  <p><strong>No automatic updates yet.</strong> This version does not tell you when a new one is out. Please look here now and then, and replace the old .exe with the new one. Automatic updates are planned for the next version.</p>
+  <p>Keep backups of important files. Copying, moving and deleting are tested thousands of times over, also on an exFAT USB stick, but not yet on network drives and in many different PCs. Please <a href="https://github.com/VelinPoznakov/FasterFileExplorer/issues">report anything odd</a>.</p>
+  <h3>Updates</h3>
+  <p>From version 0.2 on, the app downloads new versions by itself, checks their digital signature and installs them at the next start. If a new version does not work properly, the previous one comes back. You can switch this off in the settings.</p>
+  <p><strong>Still using version 0.1?</strong> It cannot update itself. Please download the new version here once and replace the old .exe with it.</p>
   <h3>Prefer to build it yourself?</h3>
   <p>You need stable Rust, the Visual Studio C++ build tools and the Windows SDK.</p>
   <pre><code>git clone -b dev https://github.com/VelinPoznakov/FasterFileExplorer

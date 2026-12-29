@@ -9,6 +9,7 @@ use crate::state::App;
 use eframe::egui::{
     self, Id, Key, Modal, Modifiers, Sense, TextEdit, Ui, accesskit::Role, pos2, vec2,
 };
+use fx_core::i18n::{in_english, msg, tr, tr_msg, trf};
 use fx_core::settings::{SidePane, ThemeChoice};
 use fx_core::view::{Column, GroupBy};
 use fx_core::{Location, location::same_path};
@@ -17,6 +18,8 @@ use std::path::PathBuf;
 #[derive(Clone, Debug)]
 struct Command {
     title: String,
+    /// Finds the command as well, whatever the language is.
+    english: String,
     /// Path or key combination shown on the right.
     detail: String,
     icon: Icon,
@@ -73,10 +76,11 @@ pub fn fuzzy(query: &str, text: &str) -> Option<i32> {
 fn commands(app: &App) -> Vec<Command> {
     let c = can(app);
     let mut v = Vec::new();
-    let mut add = |on: bool, icon: Icon, title: &str, detail: &str, action: Action| {
+    let mut add = |on: bool, icon: Icon, english: &str, detail: &str, action: Action| {
         if on {
             v.push(Command {
-                title: title.into(),
+                title: tr_msg(english).into_owned(),
+                english: english.into(),
                 detail: detail.into(),
                 icon,
                 action,
@@ -85,173 +89,191 @@ fn commands(app: &App) -> Vec<Command> {
         }
     };
     let any = c.items > 0;
-    add(true, Icon::Add, "New tab", "Ctrl+T", Action::NewTab);
+    add(true, Icon::Add, msg("New tab"), "Ctrl+T", Action::NewTab);
     add(
         true,
         Icon::Copy,
-        "Duplicate tab",
+        msg("Duplicate tab"),
         "",
         Action::DuplicateTab(app.active_tab),
     );
     add(
         true,
         Icon::Close,
-        "Close tab",
+        msg("Close tab"),
         "Ctrl+W",
         Action::CloseTab(app.active_tab),
     );
     add(
         app.tabs.len() > 1,
         Icon::Close,
-        "Close other tabs",
+        msg("Close other tabs"),
         "",
         Action::CloseOtherTabs(app.active_tab),
     );
     add(
         true,
         Icon::Undo,
-        "Reopen closed tab",
+        msg("Reopen closed tab"),
         "Ctrl+Shift+T",
         Action::ReopenClosedTab,
     );
     add(
         true,
         Icon::NewWindow,
-        "New window",
+        msg("New window"),
         "Ctrl+N",
         Action::NewWindow,
     );
     add(
         true,
         Icon::Close,
-        "Close window",
+        msg("Close window"),
         "Alt+F4",
         Action::CloseWindow,
     );
     add(
         c.create,
         Icon::NewFolder,
-        "New folder",
+        msg("New folder"),
         "Ctrl+Shift+N",
         Action::NewFolder,
     );
     add(
         c.create,
         Icon::Document,
-        "New text document",
+        msg("New text document"),
         "",
         Action::NewFile("New Text Document.txt".into()),
     );
-    add(any, Icon::Folder, "Open", "Enter", Action::OpenSelection);
+    add(
+        any,
+        Icon::Folder,
+        msg("Open"),
+        "Enter",
+        Action::OpenSelection,
+    );
     add(
         any && !c.bin,
         Icon::Add,
-        "Open in new tab",
+        msg("Open in new tab"),
         "",
         Action::OpenSelectionNewTab,
     );
     add(
         c.disk && c.items == 1,
         Icon::OpenWith,
-        "Open with...",
+        msg("Open with..."),
         "",
         Action::OpenWith,
     );
     add(
         c.disk && c.items == 1,
         Icon::Shield,
-        "Run as administrator",
+        msg("Run as administrator"),
         "",
         Action::RunAsAdmin,
     );
-    add(c.cut, Icon::Cut, "Cut", "Ctrl+X", Action::Cut);
-    add(c.copy, Icon::Copy, "Copy", "Ctrl+C", Action::Copy);
-    add(c.paste, Icon::Paste, "Paste", "Ctrl+V", Action::Paste);
+    add(c.cut, Icon::Cut, msg("Cut"), "Ctrl+X", Action::Cut);
+    add(c.copy, Icon::Copy, msg("Copy"), "Ctrl+C", Action::Copy);
+    add(c.paste, Icon::Paste, msg("Paste"), "Ctrl+V", Action::Paste);
     add(
         c.paste,
         Icon::Link,
-        "Paste shortcut",
+        msg("Paste shortcut"),
         "",
         Action::PasteShortcut,
     );
     add(
         c.copy,
         Icon::Link,
-        "Copy as path",
+        msg("Copy as path"),
         "Ctrl+Shift+C",
         Action::CopyPath,
     );
-    add(c.disk, Icon::Copy, "Duplicate", "", Action::Duplicate);
-    add(c.rename, Icon::Rename, "Rename", "F2", Action::Rename);
+    add(c.disk, Icon::Copy, msg("Duplicate"), "", Action::Duplicate);
+    add(c.rename, Icon::Rename, msg("Rename"), "F2", Action::Rename);
     add(
         c.rename && c.items > 1,
         Icon::Rename,
-        "Bulk rename",
+        msg("Bulk rename"),
         "",
         Action::ShowBulkRename,
     );
-    add(c.delete, Icon::Delete, "Delete", "Delete", Action::Delete);
     add(
         c.delete,
         Icon::Delete,
-        "Delete permanently",
+        msg("Delete"),
+        "Delete",
+        Action::Delete,
+    );
+    add(
+        c.delete,
+        Icon::Delete,
+        msg("Delete permanently"),
         "Shift+Delete",
         Action::DeletePermanently,
     );
     add(
         c.disk,
         Icon::Link,
-        "Create shortcut",
+        msg("Create shortcut"),
         "",
         Action::CreateShortcut,
     );
     add(
         c.disk,
         Icon::Zip,
-        "Compress to ZIP file",
+        msg("Compress to ZIP file"),
         "",
         Action::CompressToZip,
     );
-    add(c.extract, Icon::Zip, "Extract all", "", Action::ExtractAll);
+    add(
+        c.extract,
+        Icon::Zip,
+        msg("Extract all"),
+        "",
+        Action::ExtractAll,
+    );
     add(
         c.disk,
         Icon::Hidden,
-        "Toggle hidden attribute",
+        msg("Toggle hidden attribute"),
         "",
         Action::ToggleHiddenAttribute,
     );
     add(
         c.copy || c.create,
         Icon::Info,
-        "Properties",
+        msg("Properties"),
         "Alt+Enter",
         Action::Properties,
     );
     add(
         c.create || c.copy,
         Icon::Terminal,
-        "Open terminal here",
+        msg("Open terminal here"),
         "",
         Action::OpenTerminal,
     );
     add(
         c.bin && any,
         Icon::Restore,
-        "Restore selected items",
+        msg("Restore selected items"),
         "",
         Action::RestoreSelection,
     );
     add(
         c.bin,
         Icon::Restore,
-        "Restore all items",
+        msg("Restore all items"),
         "",
         Action::RestoreAll,
     );
     add(
         app.chrome.places.bin.0 > 0,
         Icon::Delete,
-        "Empty Recycle Bin",
+        msg("Empty Recycle Bin"),
         "",
         Action::ConfirmEmptyRecycleBin,
     );
@@ -259,7 +281,7 @@ fn commands(app: &App) -> Vec<Command> {
         add(
             true,
             Icon::Undo,
-            &format!("Undo {label}"),
+            &in_english("Undo {action}", &[("action", &label)]),
             "Ctrl+Z",
             Action::Undo,
         );
@@ -268,7 +290,7 @@ fn commands(app: &App) -> Vec<Command> {
         add(
             true,
             Icon::Redo,
-            &format!("Redo {label}"),
+            &in_english("Redo {action}", &[("action", &label)]),
             "Ctrl+Y",
             Action::Redo,
         );
@@ -276,189 +298,189 @@ fn commands(app: &App) -> Vec<Command> {
     add(
         c.list,
         Icon::SelectAll,
-        "Select all",
+        msg("Select all"),
         "Ctrl+A",
         Action::SelectAll,
     );
-    add(any, Icon::SelectAll, "Select none", "", Action::SelectNone);
+    add(
+        any,
+        Icon::SelectAll,
+        msg("Select none"),
+        "",
+        Action::SelectNone,
+    );
     add(
         c.list,
         Icon::SelectAll,
-        "Invert selection",
+        msg("Invert selection"),
         "",
         Action::InvertSelection,
     );
     add(
         app.pane().history.can_back(),
         Icon::Back,
-        "Back",
+        msg("Back"),
         "Alt+Left",
         Action::Back,
     );
     add(
         app.pane().history.can_forward(),
         Icon::Forward,
-        "Forward",
+        msg("Forward"),
         "Alt+Right",
         Action::Forward,
     );
-    add(true, Icon::Up, "Parent folder", "Alt+Up", Action::Up);
-    add(true, Icon::Refresh, "Refresh", "F5", Action::Refresh);
+    add(true, Icon::Up, msg("Parent folder"), "Alt+Up", Action::Up);
+    add(true, Icon::Refresh, msg("Refresh"), "F5", Action::Refresh);
     add(
         true,
         Icon::Go,
-        "Edit address",
+        msg("Edit address"),
         "Ctrl+L",
         Action::FocusAddress,
     );
-    add(true, Icon::Search, "Search", "Ctrl+F", Action::FocusSearch);
+    add(
+        true,
+        Icon::Search,
+        msg("Search"),
+        "Ctrl+F",
+        Action::FocusSearch,
+    );
     for (n, (mode, label, icon)) in VIEW_MODES.into_iter().enumerate() {
         add(
             c.list,
             icon,
-            &format!("View: {label}"),
+            &in_english("View: {name}", &[("name", &label)]),
             &format!("Ctrl+Shift+{}", n + 1),
             Action::SetViewMode(mode),
         );
     }
     for (label, column) in [
-        ("name", Column::Name),
-        ("date modified", Column::Modified),
-        ("type", Column::Type),
-        ("size", Column::Size),
+        (msg("Sort by name"), Column::Name),
+        (msg("Sort by date modified"), Column::Modified),
+        (msg("Sort by kind"), Column::Type),
+        (msg("Sort by size"), Column::Size),
     ] {
-        add(
-            c.list,
-            Icon::Sort,
-            &format!("Sort by {label}"),
-            "",
-            Action::SortBy(column),
-        );
+        add(c.list, Icon::Sort, label, "", Action::SortBy(column));
     }
     for (label, group) in [
-        ("Group by nothing", GroupBy::None),
-        ("Group by name", GroupBy::Name),
-        ("Group by date modified", GroupBy::Modified),
-        ("Group by type", GroupBy::Type),
-        ("Group by size", GroupBy::Size),
+        (msg("Group by nothing"), GroupBy::None),
+        (msg("Group by name"), GroupBy::Name),
+        (msg("Group by date modified"), GroupBy::Modified),
+        (msg("Group by kind"), GroupBy::Type),
+        (msg("Group by size"), GroupBy::Size),
     ] {
         add(c.list, Icon::Group, label, "", Action::SetGroup(group));
     }
     add(
         c.list,
         Icon::Details,
-        "Size all columns to fit",
+        msg("Size all columns to fit"),
         "",
         Action::AutoSizeColumns,
     );
     add(
         true,
         Icon::DualPane,
-        "Toggle second file pane",
+        msg("Toggle dual pane"),
         "",
         Action::ToggleDualPane,
     );
     add(
         app.tab().panes.len() > 1,
         Icon::DualPane,
-        "Switch pane",
+        msg("Switch pane"),
         "F6",
         Action::SwitchPane,
     );
     add(
         true,
         Icon::SidePane,
-        "Show preview pane",
+        msg("Show preview pane"),
         "",
         Action::SetSidePane(SidePane::Preview),
     );
     add(
         true,
         Icon::SidePane,
-        "Show details pane",
+        msg("Show details pane"),
         "",
         Action::SetSidePane(SidePane::Details),
     );
     add(
         true,
         Icon::SidePane,
-        "Hide side pane",
+        msg("Hide side pane"),
         "",
         Action::SetSidePane(SidePane::None),
     );
     add(
         true,
         Icon::SidePane,
-        "Toggle navigation pane",
+        msg("Toggle sidebar"),
         "",
         Action::ToggleSidebar,
     );
     add(
         true,
         Icon::Hidden,
-        "Toggle hidden items",
+        msg("Toggle hidden items"),
         "Ctrl+H",
         Action::ToggleShowHidden,
     );
     add(
         true,
         Icon::Document,
-        "Toggle file name extensions",
+        msg("Toggle file name extensions"),
         "",
         Action::ToggleShowExtensions,
     );
     add(
         true,
         Icon::Check,
-        "Toggle item check boxes",
+        msg("Toggle item check boxes"),
         "",
         Action::ToggleCheckboxes,
     );
     add(
         true,
         Icon::Folder,
-        "Toggle folder sizes",
+        msg("Toggle folder sizes"),
         "",
         Action::ToggleFolderSizes,
     );
     add(
         true,
         Icon::View,
-        "Toggle compact view",
+        msg("Toggle compact view"),
         "",
         Action::ToggleCompact,
     );
     for (label, theme) in [
-        ("system", ThemeChoice::System),
-        ("light", ThemeChoice::Light),
-        ("dark", ThemeChoice::Dark),
+        (msg("Theme: system"), ThemeChoice::System),
+        (msg("Theme: light"), ThemeChoice::Light),
+        (msg("Theme: dark"), ThemeChoice::Dark),
     ] {
-        add(
-            true,
-            Icon::Color,
-            &format!("Theme: {label}"),
-            "",
-            Action::SetTheme(theme),
-        );
+        add(true, Icon::Color, label, "", Action::SetTheme(theme));
     }
     add(
         true,
         Icon::MapDrive,
-        "Map network drive",
+        msg("Map network drive"),
         "",
         Action::MapNetworkDrive,
     );
     add(
         true,
         Icon::Settings,
-        "Settings",
+        msg("Settings"),
         "Ctrl+,",
         Action::ShowSettings,
     );
     add(
         true,
         Icon::Keyboard,
-        "Keyboard shortcuts",
+        msg("Keyboard shortcuts"),
         "F1",
         Action::ShowShortcuts,
     );
@@ -468,14 +490,15 @@ fn commands(app: &App) -> Vec<Command> {
 fn folders(app: &App) -> Vec<Command> {
     let mut seen: Vec<PathBuf> = Vec::new();
     let mut v: Vec<Command> = [
-        Location::Home,
-        Location::ThisPc,
-        Location::Network,
-        Location::RecycleBin,
+        (Location::Home, "Home"),
+        (Location::ThisPc, "This PC"),
+        (Location::Network, "Network"),
+        (Location::RecycleBin, "Recycle Bin"),
     ]
     .into_iter()
-    .map(|l| Command {
+    .map(|(l, english)| Command {
         title: l.title(),
+        english: english.into(),
         detail: String::new(),
         icon: super::tabs::location_glyph(&l),
         action: Action::Navigate(l),
@@ -487,6 +510,7 @@ fn folders(app: &App) -> Vec<Command> {
             seen.push(path.to_path_buf());
             let detail = path.display().to_string();
             v.push(Command {
+                english: String::new(),
                 title,
                 detail,
                 icon,
@@ -536,7 +560,7 @@ impl Palette {
             .iter()
             .enumerate()
             .filter_map(|(i, c)| {
-                let title = fuzzy(&self.text, &c.title);
+                let title = fuzzy(&self.text, &c.title).max(fuzzy(&self.text, &c.english));
                 let path = if c.folder {
                     fuzzy(&self.text, &c.detail).map(|s| s - 12)
                 } else {
@@ -606,9 +630,9 @@ pub fn show(ui: &Ui, app: &mut App) {
             }
             let enter = press(ui, Key::Enter);
             let hint = if p.folders_only {
-                "Go to folder: type a name or a path"
+                tr("Go to folder: type a name or a path")
             } else {
-                "Type a command or a folder"
+                tr("Type a command or a folder")
             };
             let field = TextEdit::singleline(&mut p.text)
                 .id(field_id())
@@ -617,7 +641,7 @@ pub fn show(ui: &Ui, app: &mut App) {
                 .margin(egui::Margin::symmetric(8, 7));
             let resp = ui.add(field.lock_focus(true));
             resp.widget_info(|| {
-                egui::WidgetInfo::labeled(Role::TextInput, true, "Command palette")
+                egui::WidgetInfo::labeled(Role::TextInput, true, tr("Command palette"))
             });
             if p.fresh || !resp.has_focus() {
                 resp.request_focus();
@@ -630,7 +654,7 @@ pub fn show(ui: &Ui, app: &mut App) {
             let address = p.is_address();
             let count = p.hits.len() + usize::from(address);
             if count == 0 {
-                widgets::dim(ui, &t, "Nothing found");
+                widgets::dim(ui, &t, tr("Nothing found"));
             }
             p.picked = p.picked.min(count.saturating_sub(1));
             let row = t.row_height.max(30.0);
@@ -656,7 +680,8 @@ pub fn show(ui: &Ui, app: &mut App) {
                         let go;
                         let c = if address && n == 0 {
                             go = Command {
-                                title: format!("Go to {}", p.text.trim()),
+                                english: String::new(),
+                                title: trf("Go to {address}", &[("address", &p.text.trim())]),
                                 detail: String::new(),
                                 icon: Icon::Go,
                                 action: Action::FocusPane,

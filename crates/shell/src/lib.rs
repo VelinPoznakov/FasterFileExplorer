@@ -4,6 +4,7 @@
 pub mod clipboard;
 pub mod context_menu;
 pub mod drag;
+pub mod helper;
 mod host;
 pub mod images;
 pub mod launch;
@@ -11,6 +12,7 @@ mod lifetime;
 mod monitor;
 pub mod ops;
 pub mod places;
+pub mod register;
 pub mod system;
 pub mod thumbnail;
 mod util;

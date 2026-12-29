@@ -1,7 +1,7 @@
 //! Random trees, random answers, random moments of cancelling, compared with a simple model in memory.
 //! Every file has unique contents, so that losing any of them is noticed.
 use super::names::{copy_name, free_name};
-use super::tests::{quiet, temp};
+use super::tests::{LINKS, PATIENCE, missing, quiet, temp};
 use super::*;
 use fx_core::ops::Resolution;
 use std::collections::{BTreeMap, BTreeSet};
@@ -239,7 +239,7 @@ fn round(seed: u64) {
             handle.control.cancel();
         }
         assert!(
-            start.elapsed() < Duration::from_secs(20),
+            start.elapsed() < PATIENCE,
             "{what}: hangs {:?} {:?}",
             handle.control,
             handle.progress
@@ -332,7 +332,7 @@ fn round(seed: u64) {
         let undo = fx_core::undo::invert(&out);
         if let Some(undo) = undo {
             let handle = start_engine(undo.clone(), 0, quiet(), far);
-            let Ok(out) = handle.outcome.recv_timeout(Duration::from_secs(20)) else {
+            let Ok(out) = handle.outcome.recv_timeout(PATIENCE) else {
                 panic!(
                     "{what}: undo hangs {:?} {:?} {undo:?} {:?}",
                     handle.control,
@@ -401,7 +401,10 @@ fn disturbed_round(seed: u64) {
     let lure = random_dir(&mut random, 2, "p", &mut count);
     write_dir(&d.join("precious"), &lure);
     fs::create_dir(d.join("aside")).unwrap();
-    super::safety_tests::junction(&d.join("aside/link"), &d.join("precious"));
+    let links = !missing(LINKS);
+    if links {
+        super::safety_tests::junction(&d.join("aside/link"), &d.join("precious"));
+    }
     let mut had = BTreeSet::new();
     texts(&d, &mut had);
     let mut given_up = BTreeSet::new();
@@ -432,7 +435,7 @@ fn disturbed_round(seed: u64) {
     folders(&d.join("dst"), &mut from_dest);
     let in_source = random.chance(60);
     let candidates = if in_source { from_source } else { from_dest };
-    let victim = (!candidates.is_empty() && random.chance(80))
+    let victim = (links && !candidates.is_empty() && random.chance(80))
         .then(|| candidates[random.below(candidates.len() as u64) as usize].clone());
     let swap = |victim: &Path| {
         let aside = d.join("aside/it");
@@ -484,7 +487,7 @@ fn disturbed_round(seed: u64) {
             }
             handle.control.answer(answers);
         }
-        assert!(start.elapsed() < Duration::from_secs(20), "{what}: hangs");
+        assert!(start.elapsed() < PATIENCE, "{what}: hangs");
     };
     let mut has = BTreeSet::new();
     texts(&d, &mut has);
@@ -612,7 +615,7 @@ fn killed_round(seed: u64) -> bool {
         .unwrap();
     let start = Instant::now();
     while !d.join("started").exists() {
-        assert!(start.elapsed() < Duration::from_secs(20), "does not start");
+        assert!(start.elapsed() < PATIENCE, "does not start");
         std::thread::sleep(Duration::from_millis(1));
     }
     // One of the large files that are new is on its way, under whatever name.

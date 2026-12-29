@@ -9,11 +9,13 @@ use crate::pictures::Pic;
 use crate::state::App;
 use crate::{Action, panes};
 use eframe::egui::{
-    self, Popup, Rect, Response, Sense, Stroke, StrokeKind, Ui, accesskit::Role, pos2, vec2,
+    self, Rect, Response, Sense, Stroke, StrokeKind, Ui, accesskit::Role, pos2, vec2,
 };
 use fx_core::Location;
 use fx_core::format;
+use fx_core::i18n::{tr, trf};
 use fx_shell::images::ImageKey;
+use fx_shell::places::Drive;
 use std::path::{Path, PathBuf};
 
 pub fn show(ui: &mut Ui, app: &mut App, loc: &Location) {
@@ -100,12 +102,15 @@ fn open_folder(ui: &Ui, app: &mut App, resp: &Response, path: &Path) {
 }
 
 fn folder_menu(app: &mut App, t: &Theme, resp: &Response, path: &Path) {
-    Popup::context_menu(resp).show(|ui| {
+    widgets::context_menu(resp, |ui| {
         let loc = Location::Folder(path.to_path_buf());
-        if MenuItem::new(Icon::Folder, "Open").show(ui, t).clicked() {
+        if MenuItem::new(Icon::Folder, tr("Open"))
+            .show(ui, t)
+            .clicked()
+        {
             app.push(Action::Navigate(loc.clone()));
         }
-        if MenuItem::new(Icon::Add, "Open in new tab")
+        if MenuItem::new(Icon::Add, tr("Open in new tab"))
             .show(ui, t)
             .clicked()
         {
@@ -113,15 +118,15 @@ fn folder_menu(app: &mut App, t: &Theme, resp: &Response, path: &Path) {
         }
         let pinned = super::tabs::is_pinned(app, path);
         let (icon, text) = if pinned {
-            (Icon::Unpin, "Unpin")
+            (Icon::Unpin, tr("Unpin"))
         } else {
-            (Icon::Pin, "Pin")
+            (Icon::Pin, tr("Pin"))
         };
         if MenuItem::new(icon, text).show(ui, t).clicked() {
             app.push(Action::TogglePin(path.to_path_buf()));
         }
         if app.settings.recent_folders.iter().any(|p| p == path)
-            && MenuItem::new(Icon::Close, "Remove from recent folders")
+            && MenuItem::new(Icon::Close, tr("Remove from recent folders"))
                 .show(ui, t)
                 .clicked()
         {
@@ -129,7 +134,7 @@ fn folder_menu(app: &mut App, t: &Theme, resp: &Response, path: &Path) {
             app.chrome.save_soon();
         }
         menu_separator(ui, t);
-        if MenuItem::new(Icon::Info, "Properties")
+        if MenuItem::new(Icon::Info, tr("Properties"))
             .show(ui, t)
             .clicked()
         {
@@ -160,7 +165,7 @@ fn folder_cards(ui: &mut Ui, app: &mut App, t: &Theme, salt: &str, folders: &[(S
             room,
         );
         let parent = path.parent().unwrap_or(path).to_string_lossy().into_owned();
-        let sub = widgets::short_path(&parent, (room / 6.0) as usize);
+        let sub = widgets::fitting_path(ui, &parent, &widgets::small(ui), room);
         widgets::line(
             ui,
             pos2(left, rect.center().y + 9.0),
@@ -176,6 +181,17 @@ fn folder_cards(ui: &mut Ui, app: &mut App, t: &Theme, salt: &str, folders: &[(S
             resp.on_hover_text(path.display().to_string());
         }
     });
+}
+
+/// "559 GB free of 931 GB"
+pub fn free_text(d: &Drive) -> String {
+    trf(
+        "{free} free of {total}",
+        &[
+            ("free", &format::size(d.free)),
+            ("total", &format::size(d.total)),
+        ],
+    )
 }
 
 fn drive_cards(ui: &mut Ui, app: &mut App, t: &Theme) {
@@ -215,7 +231,7 @@ fn drive_cards(ui: &mut Ui, app: &mut App, t: &Theme) {
                 used,
                 false,
             );
-            let text = format!("{} free of {}", format::size(d.free), format::size(d.total));
+            let text = free_text(d);
             widgets::line(
                 ui,
                 pos2(left, rect.top() + 61.0),
@@ -228,7 +244,7 @@ fn drive_cards(ui: &mut Ui, app: &mut App, t: &Theme) {
             widgets::line(
                 ui,
                 pos2(left, rect.top() + 46.0),
-                "Not ready",
+                tr("Not ready"),
                 widgets::small(ui),
                 t.text_dim,
                 room,
@@ -251,7 +267,7 @@ fn home(ui: &mut Ui, app: &mut App, t: &Theme) {
             .find(|k| fx_core::location::same_path(&k.path, p));
         known.map_or_else(|| folder_label(p), |k| k.name.clone())
     };
-    widgets::section(ui, t, "Pinned");
+    widgets::section(ui, t, tr("Pinned"));
     let pinned: Vec<_> = app
         .settings
         .pinned
@@ -262,7 +278,7 @@ fn home(ui: &mut Ui, app: &mut App, t: &Theme) {
         widgets::dim(
             ui,
             t,
-            "Right-click a folder and choose Pin to keep it here.",
+            tr("Right-click a folder and choose Pin to keep it here."),
         );
     }
     folder_cards(ui, app, t, "home-pin", &pinned);
@@ -271,7 +287,7 @@ fn home(ui: &mut Ui, app: &mut App, t: &Theme) {
     if !app.chrome.places.settled() {
         return;
     }
-    widgets::section(ui, t, "Drives");
+    widgets::section(ui, t, tr("Drives"));
     drive_cards(ui, app, t);
 
     let recent: Vec<_> = app
@@ -288,7 +304,7 @@ fn home(ui: &mut Ui, app: &mut App, t: &Theme) {
         .map(|p| (name(app, p), p.clone()))
         .collect();
     if !recent.is_empty() {
-        widgets::section(ui, t, "Recent folders");
+        widgets::section(ui, t, tr("Recent folders"));
         folder_cards(ui, app, t, "home-recent", &recent);
     }
     recent_files(ui, app, t);
@@ -300,7 +316,7 @@ fn recent_files(ui: &mut Ui, app: &mut App, t: &Theme) {
     if files.is_empty() {
         return;
     }
-    widgets::section(ui, t, "Recent files");
+    widgets::section(ui, t, tr("Recent files"));
     ui.spacing_mut().item_spacing.y = 1.0;
     for (i, path) in files.iter().enumerate() {
         let (rect, _) =
@@ -352,17 +368,20 @@ fn recent_files(ui: &mut Ui, app: &mut App, t: &Theme) {
         if resp.clicked() {
             app.push(Action::OpenPath(path.clone()));
         }
-        Popup::context_menu(&resp).show(|ui| {
-            if MenuItem::new(Icon::Document, "Open").show(ui, t).clicked() {
+        widgets::context_menu(&resp, |ui| {
+            if MenuItem::new(Icon::Document, tr("Open"))
+                .show(ui, t)
+                .clicked()
+            {
                 app.push(Action::OpenPath(path.clone()));
             }
-            if MenuItem::new(Icon::Folder, "Open file location")
+            if MenuItem::new(Icon::Folder, tr("Open file location"))
                 .show(ui, t)
                 .clicked()
             {
                 app.push(Action::Reveal(path.clone()));
             }
-            if MenuItem::new(Icon::Copy, "Copy as path")
+            if MenuItem::new(Icon::Copy, tr("Copy as path"))
                 .show(ui, t)
                 .clicked()
             {
@@ -376,7 +395,7 @@ fn this_pc(ui: &mut Ui, app: &mut App, t: &Theme) {
     if !app.chrome.places.settled() {
         return;
     }
-    widgets::section(ui, t, "Folders");
+    widgets::section(ui, t, tr("Folders"));
     let known: Vec<_> = app
         .chrome
         .places
@@ -386,9 +405,9 @@ fn this_pc(ui: &mut Ui, app: &mut App, t: &Theme) {
         .map(|k| (k.name.clone(), k.path.clone()))
         .collect();
     folder_cards(ui, app, t, "pc-folder", &known);
-    widgets::section(ui, t, "Devices and drives");
+    widgets::section(ui, t, tr("Devices and drives"));
     drive_cards(ui, app, t);
-    if widgets::plain_button(ui, "Map network drive...", true).clicked() {
+    if widgets::plain_button(ui, tr("Map network drive..."), true).clicked() {
         app.push(Action::MapNetworkDrive);
     }
 }
@@ -401,15 +420,15 @@ fn network(ui: &mut Ui, app: &mut App, t: &Theme) {
     let loading = app.chrome.places.network_loading();
     // Above the results, which arrive after seconds.
     ui.horizontal(|ui| {
-        if widgets::plain_button(ui, "Search again", !loading).clicked() {
+        if widgets::plain_button(ui, tr("Search again"), !loading).clicked() {
             app.chrome.places.refresh_network(&ctx);
         }
-        if widgets::plain_button(ui, "Map network drive...", true).clicked() {
+        if widgets::plain_button(ui, tr("Map network drive..."), true).clicked() {
             app.push(Action::MapNetworkDrive);
         }
         if loading {
             widgets::spinner(ui, t);
-            widgets::dim(ui, t, "Looking for computers and shares...");
+            widgets::dim(ui, t, tr("Looking for computers and shares..."));
         }
     });
     let found = app.chrome.places.network.clone().unwrap_or_default();
@@ -417,7 +436,9 @@ fn network(ui: &mut Ui, app: &mut App, t: &Theme) {
         widgets::dim(
             ui,
             t,
-            "Nothing found. Network discovery may be switched off. You can type \\\\server\\share in the address bar.",
+            tr(
+                "Nothing found. Network discovery may be switched off. You can type \\\\server\\share in the address bar.",
+            ),
         );
     }
     grid(ui, found.len(), 220.0, 56.0, |ui, i, rect| {

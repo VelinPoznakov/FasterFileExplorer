@@ -5,6 +5,7 @@ use super::pool;
 use super::util::Watched;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use fx_core::format::now_filetime;
+use fx_core::i18n::{tr_msg, trf};
 use fx_core::ops::Wake;
 use fx_core::query::Query;
 use fx_core::view::{ViewModel, ViewSpec, build_view};
@@ -12,6 +13,7 @@ use fx_core::{CancelToken, Entry, Location};
 use fx_fs::search::SearchOptions;
 use fx_fs::watch::{DirWatcher, WatchEvent};
 use fx_shell::{places, system};
+use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io;
@@ -59,18 +61,33 @@ impl Failure {
             // DEVICE_NOT_CONNECTED, NO_SUCH_DEVICE
             (Some(21 | 53 | 1231 | 59 | 64 | 121 | 1232 | 1167 | 433), _) => (
                 FailKind::Disconnected,
-                format!("{shown} is not available. Check that the drive or network is connected."),
+                trf(
+                    "{path} is not available. Check that the drive or network is connected.",
+                    &[("path", &shown)],
+                ),
             ),
             (_, io::ErrorKind::PermissionDenied) => (
                 FailKind::Denied,
-                format!("You don't have permission to open {shown}."),
+                trf(
+                    "You don't have permission to open {path}.",
+                    &[("path", &shown)],
+                ),
             ),
             // BAD_NET_NAME, INVALID_NAME
             (Some(67 | 123), _) | (_, io::ErrorKind::NotFound) => (
                 FailKind::NotFound,
-                format!("{shown} could not be found. It may have been moved, renamed or deleted."),
+                trf(
+                    "{path} could not be found. It may have been moved, renamed or deleted.",
+                    &[("path", &shown)],
+                ),
             ),
-            _ => (FailKind::Other, format!("{shown} could not be opened: {e}")),
+            _ => (
+                FailKind::Other,
+                trf(
+                    "{path} could not be opened: {error}",
+                    &[("path", &shown), ("error", &tr_msg(&e.to_string()))],
+                ),
+            ),
         };
         Self {
             kind,
@@ -117,7 +134,7 @@ fn list(
                 if is_file(dir) {
                     failure = Failure {
                         kind: FailKind::File,
-                        ..Failure::other(format!("{} is a file.", dir.display()))
+                        ..Failure::other(trf("{path} is a file.", &[("path", &dir.display())]))
                     };
                 }
                 let resolved = loc.clone().resolve_archive(&is_file);
@@ -216,6 +233,7 @@ struct Collector<'a> {
     tx: &'a Sender<Msg>,
     wake: &'a Wake,
     cancel: &'a CancelToken,
+    late: Option<&'a LateWake>,
     stage: Stage,
     last: Instant,
     interval: Duration,
@@ -224,7 +242,8 @@ struct Collector<'a> {
 impl Collector<'_> {
     fn add(&mut self, batch: Vec<Entry>) {
         self.acc.extend(batch);
-        if self.acc.is_empty() {
+        // Without a window, sorting a part of the list only delays the whole.
+        if self.acc.is_empty() || self.late.is_some_and(|l| !l.is_connected()) {
             return;
         }
         match self.stage {
@@ -286,6 +305,47 @@ pub struct Request {
     pub loc: Location,
     pub spec: ViewSpec,
     pub watch: Option<Sender<WatchEvent>>,
+    /// Set if nobody can look at results yet.
+    pub late: Option<LateWake>,
+}
+
+/// Wakes a user interface that does not exist yet when the work begins.
+#[derive(Clone, Default)]
+pub struct LateWake(Arc<Mutex<Bell>>);
+
+#[derive(Default)]
+struct Bell {
+    ui: Option<Wake>,
+    /// Somebody rang before there was one.
+    rung: bool,
+}
+
+impl LateWake {
+    pub fn wake(&self) -> Wake {
+        let bell = self.0.clone();
+        Arc::new(move || {
+            let mut bell = bell.lock();
+            bell.rung = true;
+            let ui = bell.ui.clone();
+            // It may do anything, so not while we hold the lock.
+            drop(bell);
+            if let Some(ui) = ui {
+                ui();
+            }
+        })
+    }
+    pub fn connect(&self, ui: Wake) {
+        let mut bell = self.0.lock();
+        bell.ui = Some(ui.clone());
+        let rung = bell.rung;
+        drop(bell);
+        if rung {
+            ui();
+        }
+    }
+    fn is_connected(&self) -> bool {
+        self.0.lock().ui.is_some()
+    }
 }
 
 pub fn start(req: Request, wake: Wake) -> Load {
@@ -309,6 +369,7 @@ pub fn start(req: Request, wake: Wake) -> Load {
             tx: &tx,
             wake: &wake,
             cancel: &cancel,
+            late: req.late.as_ref(),
             stage: Stage::Empty,
             last: Instant::now(),
             interval: Duration::from_millis(80),

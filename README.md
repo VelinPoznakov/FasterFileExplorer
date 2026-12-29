@@ -24,8 +24,10 @@ A fast, native desktop file explorer for Windows 11, written in Rust. One execut
 | `crates/core` | Data model and pure logic: sorting, queries, selection, undo, rename planning, settings |
 | `crates/fs` | File-system engine: listing, watching, search, folder sizes, archives, previews |
 | `crates/shell` | Windows integration: file operations, icons, clipboard, drag and drop, places |
+| `crates/update` | Signed automatic updates: check, download, replacing the program and going back |
 | `crates/app` | The user interface (egui) |
 | `design` | Design specification and the sources of the icon set |
+| `tools/sign-update` | Creates the keys and signs updates; [how to publish one](tools/sign-update/README.md) |
 
 ## Build
 
@@ -43,11 +45,13 @@ The program is then at `target\release\FasterFileExplorer.exe`.
 cargo test --workspace
 ```
 
-The tests only touch temporary folders. Benchmarks are marked `#[ignore]`; run them with
+The tests only touch temporary folders and use no internet. Benchmarks are marked `#[ignore]`; run them with
 `cargo test --release -- --ignored --nocapture`.
 
 ## Policies
 
 [MIT license](LICENSE) · [Contributing](CONTRIBUTING.md) · [Code of conduct](CODE_OF_CONDUCT.md) · [Security](SECURITY.md)
 
-The app has no telemetry and makes no network connections of its own. Not affiliated with Microsoft.
+The app has no telemetry. Its only network connection of its own is the search for updates: about once a day it asks GitHub for the
+newest version, without any identifier, and it can be switched off in the settings ([details](site/privacy.html)). Not affiliated
+with Microsoft.

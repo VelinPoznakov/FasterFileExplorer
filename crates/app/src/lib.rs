@@ -17,6 +17,7 @@ pub use action::Action;
 pub use state::App;
 
 use eframe::egui;
+use fx_core::i18n::trf;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::path::PathBuf;
 
@@ -33,6 +34,14 @@ pub fn settings_file() -> Option<PathBuf> {
 }
 
 pub fn run(args: Vec<std::ffi::OsString>) {
+    if let Some(code) = fx_shell::helper::run_if_requested(&args) {
+        std::process::exit(code);
+    }
+    // Before settings, COM or a window: another version may take over.
+    let notice = match fx_update::at_start(&args) {
+        fx_update::Start::Continue(notice) => notice,
+        fx_update::Start::Exit => return,
+    };
     if let Err(e) = fx_shell::init_ui_thread() {
         eprintln!("OLE initialisation failed: {e}");
     }
@@ -41,6 +50,8 @@ pub fn run(args: Vec<std::ffi::OsString>) {
         .as_deref()
         .map(fx_core::settings::Settings::load)
         .unwrap_or_default();
+    chrome::set_language(&settings);
+    let startup = state::Startup::begin(&settings, &args);
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(NAME)
         .with_min_inner_size([560.0, 360.0])
@@ -72,11 +83,16 @@ pub fn run(args: Vec<std::ffi::OsString>) {
                 Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
                 _ => 0,
             };
-            Ok(Box::new(App::new(&cc.egui_ctx, settings, file, hwnd, args)))
+            let mut app = App::start(&cc.egui_ctx, settings, file, hwnd, startup);
+            app.update_notice = notice;
+            Ok(Box::new(app))
         }),
     );
     if let Err(e) = result {
-        fx_shell::system::fatal_message(&format!("{NAME} could not start:\n{e}"));
+        fx_shell::system::fatal_message(&trf(
+            "{name} could not start:\n{error}",
+            &[("name", &NAME), ("error", &e)],
+        ));
     }
 }
 
