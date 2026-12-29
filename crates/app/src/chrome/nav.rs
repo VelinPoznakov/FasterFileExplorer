@@ -125,15 +125,17 @@ fn history_menu(ui: &Ui, app: &mut App, t: &Theme, resp: &Response, back: bool) 
     let shown = Popup::menu(resp).open_memory(open).show(|ui| {
         let h = &app.pane().history;
         // Nearest first.
-        let items: Vec<Location> = if back {
-            h.back_items().iter().rev().take(15).cloned().collect()
+        let items: Vec<&Location> = if back {
+            h.back_items().iter().rev().take(15).collect()
         } else {
-            h.forward_items().iter().take(15).cloned().collect()
+            h.forward_items().iter().take(15).collect()
         };
+        let named = |loc: &Location| (loc.clone(), app.chrome.places.name_of(loc));
+        let items: Vec<(Location, String)> = items.into_iter().map(named).collect();
         widgets::menu_body(ui, |ui| {
-            for (n, loc) in items.iter().enumerate() {
+            for (n, (loc, name)) in items.iter().enumerate() {
                 let steps = n as isize + 1;
-                if MenuItem::new(super::tabs::location_glyph(loc), &loc.title())
+                if MenuItem::new(super::tabs::location_glyph(loc), name)
                     .show(ui, t)
                     .on_hover_text(loc.address())
                     .clicked()
@@ -189,7 +191,10 @@ fn crumbs(ui: &mut Ui, app: &mut App, t: &Theme, rect: Rect) {
         egui::Vec2::splat(16.0),
     );
     super::tabs::paint_location(ui, app, &loc, icon);
-    let crumbs = loc.crumbs();
+    let mut crumbs = loc.crumbs();
+    for c in &mut crumbs {
+        c.label = app.chrome.places.name_of(&c.location);
+    }
     let body = widgets::body(ui);
     let font = |last: bool| if last { medium(13.5) } else { body.clone() };
     let last = crumbs.len().saturating_sub(1);
@@ -333,10 +338,11 @@ fn address_menu(app: &mut App, t: &Theme, resp: &Response, loc: &Location) {
 fn children_button(ui: &mut Ui, app: &mut App, t: &Theme, rect: Rect, n: usize, loc: &Location) {
     let resp = ui.interact(rect, Id::unique(("crumb-children", n)), Sense::click());
     widgets::paint_state(ui, t, rect, &resp, false);
+    let name = app.chrome.places.name_of(loc);
     widgets::describe(
         &resp,
         Role::Button,
-        &trf("Folders in {folder}", &[("folder", &loc.title())]),
+        &trf("Folders in {folder}", &[("folder", &name)]),
     );
     if resp.clicked() {
         load_children(ui.ctx(), app, loc);

@@ -1653,3 +1653,24 @@ fn the_side_pane_is_left_alone_where_there_is_none() {
     press(&mut ui, Modifiers::ALT, Key::P);
     assert_eq!(app(&ui).settings.side_pane, SidePane::None);
 }
+
+#[test]
+fn the_address_bar_has_the_names_of_the_drives() {
+    let dir = temp();
+    // Wide enough for the whole path.
+    let mut ui = open_with(settings(), &[dir.path()], vec2(1900.0, 700.0));
+    let letter = dir.path().to_str().unwrap()[..2].to_owned();
+    // "Windows (C:)" as in the sidebar; only "C:" while another test asks the same drive for its name.
+    let named = |ui: &Ui, role: Role| {
+        let fits = |l: String| l.contains(&letter) && !l.contains('\\');
+        ui.query_all_by(|n| n.role() == role && n.label().is_some_and(fits))
+            .count()
+    };
+    wait_ui(&mut ui, "name of the drive", |ui| {
+        named(ui, Role::TreeItem) == 1 && named(ui, Role::Link) == 1
+    });
+    // To be typed, it is still the path.
+    push(&mut ui, Action::FocusAddress);
+    let field = ui.get_by_role(Role::TextInput).value().unwrap_or_default();
+    assert!(field.starts_with(&format!("{letter}\\")), "{field}");
+}

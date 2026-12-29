@@ -6,6 +6,8 @@ use crate::pictures::Pic;
 use crate::state::{Specials, special_key};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded, unbounded};
 use eframe::egui;
+use fx_core::Location;
+use fx_core::location::same_path;
 use fx_shell::places::{self, Drive, Place};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -256,6 +258,15 @@ impl Places {
     /// moves under the pointer when they arrive.
     pub fn settled(&self) -> bool {
         self.waited || (self.folders_loaded && self.drives_loaded)
+    }
+
+    /// Name of a location on the screen: that of a drive as in the sidebar, "Data (D:)".
+    pub fn name_of(&self, loc: &Location) -> String {
+        let drive = |d: &&Drive| loc.folder().is_some_and(|p| same_path(p, &d.root));
+        match self.drives.iter().find(drive) {
+            Some(d) => d.name.clone(),
+            None => loc.title(),
+        }
     }
 
     /// The drive a folder lives on.
