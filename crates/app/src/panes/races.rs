@@ -7,7 +7,9 @@ use crate::state::{App, LoadState, Pane};
 use crossbeam_channel::Sender;
 use eframe::egui::{Event, Key, Modifiers, PointerButton, Pos2, pos2, vec2};
 use egui_kittest::Harness;
+use fx_core::ops::{OpHandle, OpOutcome, OpRecord, OpRequest};
 use fx_core::{Entry, Location};
+use parking_lot::Mutex;
 use std::sync::Arc;
 
 struct T {
@@ -433,4 +435,237 @@ fn finished_renames_are_forgotten() {
         t.selected().is_empty(),
         "\"new\" must not be selected for deletion by surprise"
     );
+}
+
+/// An engine whose operations end when the test says so. Returns the requests seen and the way to end them.
+fn slow_engine(t: &mut T) -> (Arc<Mutex<Vec<OpRequest>>>, Sender<OpOutcome>) {
+    let (tx, outcome) = crossbeam_channel::unbounded();
+    let seen: Arc<Mutex<Vec<OpRequest>>> = Arc::default();
+    let log = seen.clone();
+    t.app().panes.engine.run = Arc::new(move |request, _, _| {
+        log.lock().push(request);
+        OpHandle {
+            progress: Arc::default(),
+            control: Arc::default(),
+            outcome: outcome.clone(),
+        }
+    });
+    (seen, tx)
+}
+
+/// "mine" is there; a copy of "report" into the same folder is running and its file is listed already.
+fn copying() -> (T, Arc<Mutex<Vec<OpRequest>>>, impl Fn()) {
+    let mut t = T::listed(&["mine"]);
+    let dir = t.pane().location().folder().unwrap().to_path_buf();
+    let at = t.row("mine");
+    t.button(at, true);
+    t.button(at, false);
+    t.h.run_steps(3);
+    let (seen, tx) = slow_engine(&mut t);
+    let source = std::path::PathBuf::from(r"C:\elsewhere\report");
+    let request = OpRequest::Copy {
+        sources: vec![source.clone()],
+        dest_dir: dir.clone(),
+        keep_both: false,
+    };
+    t.act(Action::RunOp {
+        label: "Copy report".into(),
+        request,
+    });
+    // Really there, because the folder is looked at again in the end.
+    for name in ["mine", "report"] {
+        std::fs::write(dir.join(name), "").unwrap();
+    }
+    t.changed(&["mine", "report"]);
+    let finish = move || {
+        let to = dir.join("report");
+        let copied = OpRecord::Copied {
+            from: source.clone(),
+            to,
+            replaced: false,
+        };
+        let outcome = OpOutcome {
+            records: vec![copied],
+            ..Default::default()
+        };
+        assert!(tx.send(outcome).is_ok());
+    };
+    (t, seen, finish)
+}
+
+fn deleted(t: &mut T, name: &str) -> OpRequest {
+    let dir = t.pane().location().folder().unwrap();
+    OpRequest::Delete {
+        paths: vec![dir.join(name)],
+        permanent: false,
+    }
+}
+
+#[test]
+fn finished_copy_is_selected_if_the_user_just_waits() {
+    let (mut t, _, finish) = copying();
+    finish();
+    t.h.run_steps(3);
+    assert_eq!(t.selected(), ["report"]);
+}
+
+#[test]
+fn finished_copy_does_not_take_the_selection_away() {
+    let (mut t, seen, finish) = copying();
+    let at = t.row("mine");
+    t.button(at, true);
+    t.button(at, false);
+    finish();
+    t.h.key_press(Key::Delete);
+    t.h.run_steps(3);
+    assert_eq!(seen.lock().last(), Some(&deleted(&mut t, "mine")));
+}
+
+#[test]
+fn a_key_acts_on_the_selection_that_was_on_screen() {
+    let (mut t, seen, finish) = copying();
+    // Nothing was touched since the start, so the copy will be selected; but the key comes in that very frame.
+    finish();
+    t.h.key_down(Key::Delete);
+    t.h.step();
+    assert_eq!(seen.lock().last(), Some(&deleted(&mut t, "mine")));
+    // The key is still down: the next repetition must not hit the copy.
+    t.h.key_down(Key::Delete);
+    t.h.run_steps(3);
+    assert_ne!(seen.lock().last(), Some(&deleted(&mut t, "report")));
+    assert_eq!(t.selected(), ["mine"]);
+}
+
+#[test]
+fn a_context_menu_keeps_its_items() {
+    let (mut t, _, finish) = copying();
+    let at = t.row("mine");
+    let (button, modifiers) = (PointerButton::Secondary, Modifiers::NONE);
+    t.h.event(Event::PointerMoved(at));
+    for pressed in [true, false] {
+        t.h.event(Event::PointerButton {
+            pos: at,
+            button,
+            pressed,
+            modifiers,
+        });
+    }
+    t.h.run_steps(3);
+    finish();
+    t.h.run_steps(3);
+    assert_eq!(t.selected(), ["mine"]);
+}
+
+#[test]
+fn scrolling_or_leaving_keeps_the_selection_as_well() {
+    let (mut t, _, finish) = copying();
+    let mut names: Vec<String> = (0..300).map(|i| format!("n{i:03}")).collect();
+    names.extend(["mine".into(), "report".into()]);
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    t.changed(&names);
+    let over = t.pane().inner.body.unwrap().center();
+    t.h.event(Event::PointerMoved(over));
+    t.h.event(Event::MouseWheel {
+        unit: eframe::egui::MouseWheelUnit::Line,
+        delta: vec2(0.0, -30.0),
+        phase: eframe::egui::TouchPhase::Move,
+        source: eframe::egui::MouseWheelSource::Wheel,
+        modifiers: Modifiers::NONE,
+    });
+    t.h.run_steps(40);
+    let offset = t.pane().inner.offset;
+    assert!(offset.1 > 100.0);
+    finish();
+    t.h.run_steps(5);
+    assert_eq!(
+        (t.selected(), t.pane().inner.offset),
+        (vec!["mine".into()], offset)
+    );
+}
+
+#[test]
+fn a_rename_box_is_not_taken_away() {
+    let (mut t, _, finish) = copying();
+    t.act(Action::Rename);
+    finish();
+    t.h.run_steps(3);
+    let p = t.pane();
+    let idx = p.inner.rename.as_ref().expect("still open").idx;
+    assert_eq!(&*p.entries[idx as usize].name, "mine");
+}
+
+#[test]
+fn an_undo_overtaken_by_another_operation_is_not_kept() {
+    let mut t = T::listed(&["b"]);
+    let dir = t.pane().location().folder().unwrap().to_path_buf();
+    let (seen, tx) = slow_engine(&mut t);
+    let ended = |records| OpOutcome {
+        records,
+        ..Default::default()
+    };
+    let run = |t: &mut T, label: &str| {
+        let request = OpRequest::Rename {
+            renames: Vec::new(),
+        };
+        let label = label.to_owned();
+        t.act(Action::RunOp { label, request });
+    };
+    run(&mut t, "older");
+    let (from, to) = (dir.join("a"), dir.join("b"));
+    let renamed = OpRecord::Renamed {
+        from,
+        to: to.clone(),
+    };
+    assert!(tx.send(ended(vec![renamed])).is_ok());
+    t.h.run_steps(5);
+    // Undo is running (or being prepared) when an operation that replaces "b" ends.
+    t.act(Action::Undo);
+    for _ in 0..200 {
+        t.h.step();
+        if seen.lock().len() == 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(seen.lock().len(), 2);
+    let from = dir.join("elsewhere");
+    let replaced = OpRecord::Copied {
+        from,
+        to,
+        replaced: true,
+    };
+    t.app().undo.push("newer".into(), &ended(vec![replaced]));
+    let failed = OpOutcome {
+        aborted: true,
+        ..Default::default()
+    };
+    assert!(tx.send(failed).is_ok());
+    t.h.run_steps(5);
+    let newest = t.app().undo.pop_undo().unwrap();
+    assert!(newest.barrier && newest.label == "newer");
+    assert!(t.app().undo.pop_undo().is_none());
+}
+
+#[test]
+fn undo_means_the_operation_that_was_the_newest_when_the_key_was_pressed() {
+    let mut t = T::listed(&["b"]);
+    let dir = t.pane().location().folder().unwrap().to_path_buf();
+    let (seen, _tx) = slow_engine(&mut t);
+    let created = |name: &str| OpOutcome {
+        records: vec![OpRecord::Created {
+            path: dir.join(name),
+        }],
+        ..Default::default()
+    };
+    // Its state has not been noted yet, so the undo has to wait; then something else ends.
+    t.app().undo.push("first".into(), &created("1"));
+    t.act(Action::Undo);
+    let second = t.app().undo.push("second".into(), &created("2")).unwrap();
+    super::undoing::stamp(t.app(), Some(second));
+    for _ in 0..30 {
+        t.h.step();
+        std::thread::sleep(std::time::Duration::from_millis(3));
+    }
+    assert!(seen.lock().is_empty());
+    assert_eq!(t.app().undo.undo_id(), Some(second));
 }

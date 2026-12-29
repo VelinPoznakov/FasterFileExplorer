@@ -17,7 +17,9 @@ mod rename;
 mod rows;
 mod sizes;
 mod sync;
+mod temps;
 mod transfer;
+mod undoing;
 mod util;
 
 #[cfg(test)]
@@ -119,6 +121,9 @@ pub struct PaneInner {
     /// New name of an item while the shell is still renaming it.
     renaming: Vec<(u32, String)>,
     select_after: Option<SelectAfter>,
+    /// Counts what the user does to selection, focus, scroll position and location. A finishing operation selects its
+    /// items only if nothing of that has happened since it was started.
+    moves: u64,
     /// "Select all" was chosen while the listing is still coming in: applies to what is yet to come as well.
     all: bool,
     /// Actions waiting for that selection to be complete.
@@ -158,11 +163,16 @@ pub struct PaneInner {
 impl PaneInner {
     /// The user selects something else: nothing that is still on its way may change that.
     fn new_selection(&mut self) {
-        self.select_after = None;
+        self.user_moved();
         self.orphans.clear();
         self.all = false;
         self.deferred.clear();
         self.rename_wait = None;
+    }
+    /// The user is working with what is selected and visible now: leave it alone.
+    fn user_moved(&mut self) {
+        self.moves += 1;
+        self.select_after = None;
     }
     fn source(&self) -> (Option<PathBuf>, bool) {
         self.shown.clone().unwrap_or_default()
@@ -180,6 +190,8 @@ pub struct PanesState {
     cut: Option<transfer::Cut>,
     archive_clip: Option<transfer::ArchiveClip>,
     engine: ops::Engine,
+    undoing: undoing::Undoing,
+    temps: temps::Temps,
     sizes: sizes::Sizes,
     /// Share of the left pane in dual-pane mode.
     split: f32,
@@ -191,6 +203,9 @@ pub struct PanesState {
 impl PanesState {
     pub fn new(ctx: &egui::Context, hwnd: isize) -> Self {
         let (tx, rx) = unbounded();
+        if hwnd != 0 {
+            temps::clean_up_later();
+        }
         Self {
             tx,
             rx,
@@ -198,6 +213,8 @@ impl PanesState {
             cut: None,
             archive_clip: None,
             engine: ops::Engine::default(),
+            undoing: Default::default(),
+            temps: Default::default(),
             sizes: sizes::Sizes::default(),
             split: 0.5,
             folder_width: 260.0,
@@ -293,13 +310,46 @@ pub fn rebuild_all(app: &mut App) {
     }
 }
 
+/// The user has just pressed something that may act on the selection. What it acts on is what was on screen at that moment,
+/// so results of background work have to wait for the next frame.
+fn acting(ctx: &egui::Context) -> bool {
+    use egui::{Event, Key};
+    let moves_only = |key: &Key| {
+        matches!(
+            key,
+            Key::ArrowUp
+                | Key::ArrowDown
+                | Key::ArrowLeft
+                | Key::ArrowRight
+                | Key::PageUp
+                | Key::PageDown
+                | Key::Home
+                | Key::End
+        )
+    };
+    ctx.input(|i| {
+        i.events.iter().any(|e| match e {
+            Event::Key { key, pressed, .. } => *pressed && !moves_only(key),
+            Event::Copy | Event::Cut | Event::Paste(_) | Event::PasteImage(_) => true,
+            Event::PointerButton { .. } | Event::AccessKitActionRequest(_) => true,
+            _ => false,
+        })
+    })
+}
+
 pub fn pump(ctx: &egui::Context, app: &mut App) {
-    run_continuations(ctx, app);
-    ops::pump(ctx, app);
+    let hold = acting(ctx);
+    if hold {
+        ctx.request_repaint();
+    } else {
+        run_continuations(ctx, app);
+        ops::pump(ctx, app);
+        undoing::pump(app);
+    }
     dnd::begin_frame(ctx, app);
     transfer::pump(app);
     app.panes.sizes.poll();
-    sync::pump(ctx, app);
+    sync::pump(ctx, app, hold);
 }
 
 fn run_continuations(ctx: &egui::Context, app: &mut App) {
@@ -404,7 +454,9 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             app.panes.split = 0.5;
         }
     }
-    run_continuations(&ctx, app);
+    if !acting(&ctx) {
+        run_continuations(&ctx, app);
+    }
 }
 
 /// Any button pressed over a pane makes it the active one before the click is processed.

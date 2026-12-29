@@ -488,6 +488,11 @@ pub fn start_page(ui: &mut egui::Ui, app: &mut App) {
 }
 
 /// Context menus, dialogs, palette, operations panel, toasts.
+/// Any dialog is on screen.
+pub fn dialog_open(app: &App) -> bool {
+    app.chrome.dialogs.is_open()
+}
+
 pub fn overlays(ui: &mut egui::Ui, app: &mut App) {
     sidebar::intercept_drops(app);
     menu::show(ui, app);
@@ -524,6 +529,15 @@ pub fn handle(ctx: &egui::Context, app: &mut App, action: Action) {
         Action::ConfirmDelete { paths, permanent } if !paths.is_empty() => {
             app.chrome.dialogs.open(Dialog::Delete { paths, permanent })
         }
+        Action::ConfirmUndo {
+            label,
+            redo,
+            changed,
+        } => app.chrome.dialogs.open(Dialog::UndoChanged {
+            label,
+            redo,
+            changed,
+        }),
         Action::ConfirmEmptyRecycleBin => {
             app.chrome.places.refresh_bin(ctx);
             app.chrome.dialogs.open(Dialog::EmptyBin);
@@ -560,9 +574,10 @@ pub fn handle(ctx: &egui::Context, app: &mut App, action: Action) {
             label,
             outcome,
             was_undo,
+            undo,
         } => {
             app.chrome.refresh_places = true;
-            toasts::op_finished(app, &label, &outcome, was_undo);
+            toasts::op_finished(app, &label, &outcome, was_undo, undo);
             ctx.request_repaint();
         }
         other => change_setting(app, other),
