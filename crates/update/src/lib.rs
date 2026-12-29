@@ -32,7 +32,7 @@ use std::ffi::OsString;
 /// Before anything else in `main`: finish or undo a prepared update. Never blocks a normal start noticeably.
 pub fn at_start(args: &[OsString]) -> Start {
     #[cfg(feature = "rehearsal")]
-    if option_env!("FFE_REHEARSAL_BREAK").is_some() {
+    if std::hint::black_box(option_env!("FFE_REHEARSAL_BREAK")).is_some() {
         std::process::exit(9);
     }
     switch::at_start(&Config::of_this_program(), args)

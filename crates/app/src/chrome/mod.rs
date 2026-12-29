@@ -717,3 +717,33 @@ fn new_window(ctx: &egui::Context, app: &mut App) {
             .map_err(|e| trf("Could not open a new window: {error}", &[("error", &e)]))
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_reads_drives_and_places_again() {
+        let mut ui = egui_kittest::Harness::builder().build_ui_state(
+            |ui, app: &mut Option<App>| {
+                app.get_or_insert_with(|| {
+                    App::new(ui.ctx(), Default::default(), None, 0, Vec::new())
+                })
+                .frame(ui)
+            },
+            None,
+        );
+        ui.run_steps(3);
+        assert_eq!(
+            *ui.state().as_ref().unwrap().pane().location(),
+            Location::Home
+        );
+        let waiting = |app: &Option<App>| app.as_ref().unwrap().chrome.refresh_places;
+        assert!(!waiting(ui.state()));
+        ui.state_mut().as_mut().unwrap().push(Action::Refresh);
+        ui.step();
+        assert!(waiting(ui.state()));
+        ui.step();
+        assert!(!waiting(ui.state()), "done once");
+    }
+}
