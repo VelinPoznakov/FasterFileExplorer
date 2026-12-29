@@ -6,7 +6,11 @@
 //! * `state` / `action` / this file - the contract between them.
 pub mod action;
 pub mod chrome;
+pub mod kinds;
+mod links;
+mod native;
 pub mod panes;
+pub mod pictures;
 pub mod state;
 
 pub use action::Action;
@@ -90,9 +94,9 @@ impl App {
     pub fn frame(&mut self, ui: &mut egui::Ui) {
         self.pump(ui.ctx());
         chrome::shortcuts(ui, self);
+        chrome::sidebar(ui, self);
         chrome::top(ui, self);
         chrome::status_bar(ui, self);
-        chrome::sidebar(ui, self);
         chrome::side_pane(ui, self);
         egui::CentralPanel::no_frame().show(ui, |ui| {
             if chrome::is_start_page(self) {

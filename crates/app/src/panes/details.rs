@@ -15,7 +15,11 @@ use fx_core::settings::Settings;
 use fx_core::view::Column;
 use fx_core::{Entry, Location, format};
 
-pub const HEADER: f32 = 28.0;
+pub const HEADER: f32 = 36.0;
+/// Free space left and right of the rows, so that the rounded selection floats.
+pub const INSET: f32 = 10.0;
+/// Text starts this far inside its cell.
+const PAD: f32 = 12.0;
 const MIN_WIDTH: f32 = 44.0;
 const MAX_WIDTH: f32 = 1600.0;
 
@@ -32,7 +36,7 @@ pub fn title(col: Column, bin: bool) -> &'static str {
     match col {
         Column::Name => "Name",
         Column::Modified => "Date modified",
-        Column::Type => "Type",
+        Column::Type => "Kind",
         Column::Size => "Size",
         Column::Created => "Date created",
         Column::Folder if bin => "Original location",
@@ -44,7 +48,7 @@ pub fn title(col: Column, bin: bool) -> &'static str {
 
 pub fn default_width(col: Column) -> f32 {
     match col {
-        Column::Name => 320.0,
+        Column::Name => AUTO,
         Column::Folder => 260.0,
         Column::Type => 160.0,
         Column::Modified | Column::Created | Column::Deleted => 150.0,
@@ -52,8 +56,52 @@ pub fn default_width(col: Column) -> f32 {
     }
 }
 
-/// The user's columns plus those that the current location needs.
-pub fn columns(v: &View) -> Vec<(Column, f32)> {
+/// Width of the Name column in new settings. As long as nobody has changed it, the column takes all the room that is left.
+const AUTO: f32 = 320.0;
+/// Below this the other columns give way, down to their own least width.
+const GOOD_NAME: f32 = 260.0;
+const MIN_NAME: f32 = 150.0;
+
+/// The user's columns plus those that the current location needs, for a list of the given width.
+pub fn columns(v: &View, width: f32) -> Vec<(Column, f32)> {
+    let mut out = chosen(v);
+    let auto = |&(c, w): &(Column, f32)| c == Column::Name && w == AUTO;
+    if let Some(name) = out.iter().position(auto) {
+        let checks = if v.settings.show_checkboxes {
+            CHECK
+        } else {
+            0.0
+        };
+        let room = width - 2.0 * INSET - checks;
+        // Narrow window: everything gives way a little before the list has to scroll sideways.
+        let sum = |of: &dyn Fn(Column, f32) -> f32| -> f32 {
+            let others = out.iter().filter(|(c, _)| *c != Column::Name);
+            others.map(|&(c, w)| of(c, w)).sum()
+        };
+        let (least, wish) = (sum(&|c, w| w.min(least_width(c))), sum(&|_, w| w));
+        let share = ((room - GOOD_NAME - least) / (wish - least).max(1.0)).clamp(0.0, 1.0);
+        let mut left = room;
+        for (c, w) in out.iter_mut().filter(|(c, _)| *c != Column::Name) {
+            let least = w.min(least_width(*c));
+            *w = (least + (*w - least) * share).floor();
+            left -= *w;
+        }
+        out[name].1 = left.floor().max(MIN_NAME);
+    }
+    out
+}
+
+/// Where a column that gives way stops: a date with time still fits.
+fn least_width(col: Column) -> f32 {
+    match col {
+        Column::Modified | Column::Created | Column::Deleted => 128.0,
+        Column::Folder => 130.0,
+        Column::Type => 92.0,
+        Column::Name | Column::Size | Column::Attributes => 84.0,
+    }
+}
+
+fn chosen(v: &View) -> Vec<(Column, f32)> {
     let mut out: Vec<(Column, f32)> = Vec::with_capacity(8);
     for &(col, w) in &v.settings.columns {
         let special = matches!(col, Column::Folder | Column::Deleted);
@@ -108,12 +156,12 @@ pub fn best_width(ui: &egui::Context, settings: &Settings, pane: &Pane, col: Col
     let bin = *pane.location() == Location::RecycleBin;
     let text = |e: &Entry| match col {
         Column::Name => super::rows::display_name(e, settings.show_extensions).to_owned(),
-        Column::Type => fx_shell::system::type_name(e.ext(), e.is_dir()),
+        Column::Type => crate::kinds::name(e.ext(), e.is_dir()),
         Column::Size => {
             if e.is_dir() {
                 String::new()
             } else {
-                format::size_kb(e.size)
+                format::size(e.size)
             }
         }
         Column::Modified => fx_shell::system::format_time(e.modified),
@@ -165,7 +213,7 @@ pub fn best_width(ui: &egui::Context, settings: &Settings, pane: &Pane, col: Col
             })
             .fold(0.0, f32::max)
     });
-    let extra = if col == Column::Name { 46.0 } else { 26.0 };
+    let extra = if col == Column::Name { 64.0 } else { 40.0 };
     (widest + extra).clamp(MIN_WIDTH, MAX_WIDTH)
 }
 
@@ -178,24 +226,21 @@ pub fn header(
     checks: bool,
 ) {
     let clip = rect.intersect(ui.clip_rect());
+    // Air above and below.
+    let rect = Rect::from_min_max(rect.min + vec2(0.0, 4.0), rect.max - vec2(0.0, 2.0));
     let mut ui = ui.new_child(egui::UiBuilder::new().id_salt("header").max_rect(rect));
     ui.set_clip_rect(clip);
     let p = ui.painter().clone();
     let bin = *v.pane.location() == Location::RecycleBin;
-    p.hline(
-        rect.x_range(),
-        rect.bottom() - 0.5,
-        Stroke::new(1.0, v.theme.border),
-    );
     let base = Id::unique(("header", v.pane.id));
     let background = ui.interact(rect, base, Sense::CLICK);
     background.context_menu(|ui| menu(ui, v));
-    let mut x = rect.left() - scroll;
+    let mut x = rect.left() + INSET - scroll;
     if checks {
         let all =
             !v.pane.view.order.is_empty() && v.pane.selection.len() == v.pane.view.order.len();
-        let r = Rect::from_min_size(pos2(x, rect.top()), vec2(CHECK, rect.height()));
-        paint::check_box(&p, r, all, &v.theme);
+        let r = Rect::from_min_size(pos2(x + 6.0, rect.top()), vec2(CHECK, rect.height()));
+        paint::check_box(&p, r, all, false, &v.theme);
         if v.live && ui.interact(r, base.with("all"), Sense::CLICK).clicked() {
             v.actions.push(if all {
                 Action::SelectNone
@@ -237,55 +282,59 @@ pub fn header(
         let color = if sorted {
             v.theme.text
         } else {
-            v.theme.text_dim
+            v.theme.text_faint
         };
-        let room = cell.shrink2(vec2(8.0, 0.0));
-        let align = if col == Column::Size {
-            Align::Max
+        let font = if sorted {
+            crate::chrome::medium(12.5)
         } else {
-            Align::Min
+            egui::FontId::proportional(12.5)
         };
+        let room = cell.shrink2(vec2(PAD, 0.0));
+        let right = col == Column::Size;
         let arrow = if sorted { 14.0 } else { 0.0 };
         let text = Text {
             text: title(col, bin),
-            font: TextStyle::Body.resolve(ui.style()),
+            font,
             color,
             width: room.width() - arrow,
             rows: 1,
-            align,
+            align: if right { Align::Max } else { Align::Min },
             mark: None,
         };
-        let area = if align == Align::Max {
-            room.with_max_x(room.right() - arrow)
-        } else {
-            room
-        };
-        paint::text_in(&p, area, galley(&p, text), color);
+        let area = paint::text_in(&p, room, galley(&p, text), color);
         if sorted {
-            sort_arrow(
-                &p,
-                pos2(room.right() - 4.0, room.center().y),
-                sort.descending,
-                v,
-            );
+            // Beside the title, towards the free side.
+            let x = if right {
+                area.left() - 9.0
+            } else {
+                area.right() + 9.0
+            };
+            sort_arrow(&p, pos2(x, room.center().y), sort.descending, v);
         }
     }
     // The handles lie on top of the neighbouring cells.
+    let near = ui.rect_contains_pointer(rect);
     let mut x = start;
     for &(col, width) in columns {
         x += width;
         let handle = Rect::from_center_size(pos2(x, rect.center().y), vec2(9.0, rect.height()));
-        p.vline(
-            x - 0.5,
-            rect.y_range().shrink(6.0),
-            Stroke::new(1.0, v.theme.border),
-        );
+        if near {
+            let line = Stroke::new(1.0, v.theme.track());
+            p.vline(x - 0.5, rect.y_range().shrink(7.0), line);
+        }
         if !v.live {
             continue;
         }
         let r = ui.interact(handle, base.with((col, "size")), Sense::CLICK | Sense::DRAG);
         if r.hovered() || r.dragged() {
             ui.ctx().set_cursor_icon(CursorIcon::ResizeColumn);
+        }
+        if r.drag_started() || r.double_clicked() {
+            // From now on the widths are the user's: all as they are on the screen, or the others would move.
+            for &(c, w) in columns {
+                let w = if w == AUTO { w - 1.0 } else { w };
+                set_width(v.settings, v.st, c, w);
+            }
         }
         if r.double_clicked() {
             let best = best_width(ui.ctx(), v.settings, v.pane, col);
@@ -307,7 +356,10 @@ fn sort_arrow(p: &Painter, c: egui::Pos2, down: bool, v: &View) {
         c + vec2(0.0, 1.8 * d),
         c + vec2(3.5, -1.8 * d),
     ];
-    p.add(egui::Shape::line(points, Stroke::new(1.5, v.theme.accent)));
+    p.add(egui::Shape::line(
+        points,
+        Stroke::new(1.5, v.theme.accent_text),
+    ));
 }
 
 fn reorder(v: &mut View, ui: &Ui, rect: Rect, columns: &[(Column, f32)], start: f32) {
@@ -329,16 +381,12 @@ fn reorder(v: &mut View, ui: &Ui, rect: Rect, columns: &[(Column, f32)], start: 
         line += w;
     }
     let p = ui.painter();
-    p.vline(line, rect.y_range(), Stroke::new(2.0, v.theme.accent));
+    p.vline(line, rect.y_range(), Stroke::new(2.0, v.theme.accent_text));
     let ghost = Rect::from_center_size(
         pos2(at.x, rect.center().y),
         vec2(120.0, rect.height() - 4.0),
     );
-    p.rect_filled(
-        ghost,
-        v.theme.rounding,
-        v.theme.selected.gamma_multiply(0.9),
-    );
+    p.rect_filled(ghost, v.theme.rounding, v.theme.raised);
     p.text(
         ghost.center(),
         egui::Align2::CENTER_CENTER,
@@ -376,19 +424,22 @@ fn move_column(settings: &mut Settings, col: Column, before: Option<Column>) {
 }
 
 fn menu(ui: &mut Ui, v: &mut View) {
-    if ui.button("Size all columns to fit").clicked() {
+    use crate::chrome::{Mark, MenuItem};
+    let t = v.theme;
+    if MenuItem::new(None, "Size all columns to fit")
+        .show(ui, &t)
+        .clicked()
+    {
         v.actions.push(Action::AutoSizeColumns);
-        ui.close();
     }
-    ui.separator();
+    crate::chrome::menu_separator(ui, &t);
     for col in ALL {
-        let mut on = v.settings.columns.iter().any(|(c, _)| *c == col);
-        if ui
-            .add_enabled(
-                col != Column::Name,
-                egui::Checkbox::new(&mut on, title(col, false)),
-            )
-            .changed()
+        let on = v.settings.columns.iter().any(|(c, _)| *c == col);
+        if MenuItem::new(None, title(col, false))
+            .mark(Mark::Check(on))
+            .enabled(col != Column::Name)
+            .show(ui, &t)
+            .clicked()
         {
             v.actions.push(Action::ToggleColumn(col));
         }
@@ -411,12 +462,13 @@ pub fn row(
     let right = rect.right().min(f.view.right());
     st.background(
         p,
-        Rect::from_x_y_ranges(left + 3.0..=right - 3.0, rect.y_range()).shrink2(vec2(0.0, 0.5)),
+        Rect::from_x_y_ranges(left + INSET..=right - INSET, rect.y_range()).shrink2(vec2(0.0, 0.5)),
+        v.theme.rounding,
         &v.theme,
     );
     let parts = grid::parts(f, rect);
     let mut cut_off = false;
-    let mut x = rect.left() + if f.checks { CHECK } else { 0.0 };
+    let mut x = rect.left() + INSET + if f.checks { CHECK } else { 0.0 };
     for &(col, width) in f.columns {
         let cell = Rect::from_min_size(pos2(x, rect.top()), vec2(width, rect.height()));
         x += width;
@@ -424,17 +476,17 @@ pub fn row(
             continue;
         }
         if col == Column::Name {
-            row.paint_icon(p, v.images, parts.icon, st.opacity());
-            super::body::overlays(p, parts.icon, e);
+            row.paint_icon(p, v.images, parts.icon, st.opacity(), st.strong(), &v.theme);
+            paint::badges(p, v.images, parts.icon, e, &v.theme);
             if !st.renaming {
-                let color = st.text_color(&v.theme);
+                let color = st.ink(&v.theme, v.theme.text);
                 let mark = f.mark(name, &v.theme);
                 let g = row.text(
                     p,
                     0,
                     Text {
                         text: name,
-                        font: f.font.clone(),
+                        font: f.name_font(st.strong()),
                         color,
                         width: parts.text.width(),
                         rows: 1,
@@ -462,8 +514,8 @@ pub fn row(
         } else {
             Align::Min
         };
-        let color = v.theme.text_dim.gamma_multiply(st.opacity());
-        let room = cell.shrink2(vec2(8.0, 0.0));
+        let color = st.ink(&v.theme, v.theme.text_dim);
+        let room = cell.shrink2(vec2(PAD, 0.0));
         let g = row.text(
             p,
             col as usize,
@@ -480,7 +532,7 @@ pub fn row(
         paint::text_in(p, room, g, color);
     }
     if let Some(c) = parts.check.filter(|_| st.selected || st.hovered) {
-        paint::check_box(p, c, st.selected, &v.theme);
+        paint::check_box(p, c, st.selected, st.strong(), &v.theme);
     }
     cut_off
 }
@@ -498,7 +550,7 @@ fn folder_size_text(v: &mut View, p: &Painter, e: &Entry) -> String {
     }
     let path = e.path(v.dir.as_deref().unwrap_or("".as_ref()));
     match v.st.sizes.get(&path, || paced_wake(p.ctx())) {
-        Some(size) => format::size_kb(size),
+        Some(size) => format::size(size),
         None => "…".to_owned(),
     }
 }

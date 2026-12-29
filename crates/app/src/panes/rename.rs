@@ -150,7 +150,7 @@ pub fn show(v: &mut View, ui: &mut Ui, f: &Frame) {
             i.consume_key(Modifiers::NONE, Key::Tab).then_some(true)
         }
     });
-    ui.painter().rect_filled(edit, 2, v.theme.bg);
+    ui.painter().rect_filled(edit, 6, v.theme.bg);
     let te = TextEdit::singleline(&mut rb.text)
         .id(id)
         .font(f.font.clone())
@@ -160,17 +160,20 @@ pub fn show(v: &mut View, ui: &mut Ui, f: &Frame) {
         .align(Align2::LEFT_CENTER)
         .min_size(edit.size())
         .lock_focus(true);
+    // The usual height of controls is more than this box has.
+    let usual = std::mem::replace(&mut ui.spacing_mut().interact_size.y, edit.height());
     let resp = ui.put(edit, te);
+    ui.spacing_mut().interact_size.y = usual;
     if resp.changed() {
         rb.error = check(v.pane, rb.idx, &rb.text);
     }
     let color = if rb.error.is_some() {
         v.theme.danger
     } else {
-        v.theme.accent
+        v.theme.accent_text
     };
     ui.painter()
-        .rect_stroke(edit, 2, Stroke::new(1.5, color), StrokeKind::Outside);
+        .rect_stroke(edit, 6, Stroke::new(1.5, color), StrokeKind::Outside);
     if let Some(error) = &rb.error {
         problem(v, ui, edit, error);
     }
@@ -234,8 +237,8 @@ fn problem(v: &View, ui: &Ui, edit: Rect, text: &str) {
     let r = Rect::from_min_size(pos2(edit.left(), top), size);
     p.rect(
         r,
-        4,
-        v.theme.bg,
+        8,
+        v.theme.raised,
         Stroke::new(1.0, v.theme.danger),
         StrokeKind::Inside,
     );

@@ -212,7 +212,7 @@ impl BulkRename {
             ui,
             t,
             Icon::Rename,
-            t.accent,
+            t.accent_text,
             &format!("Rename {}", super::statusbar::plural(n, "item", "items")),
         );
         ui.horizontal_wrapped(|ui| {
@@ -286,8 +286,8 @@ impl BulkRename {
                 field(ui, "Find", &mut self.find, "Text to look for");
                 field(ui, "Replace with", &mut self.replace, "Nothing: remove it");
                 ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut self.case_sensitive, "Match case");
-                    ui.checkbox(&mut self.include_ext, "Include the extension");
+                    widgets::check(ui, t, &mut self.case_sensitive, "Match case");
+                    widgets::check(ui, t, &mut self.include_ext, "Include the extension");
                 });
             }
             Mode::Template => {
@@ -317,7 +317,7 @@ impl BulkRename {
                         ("UPPER CASE", CaseMode::Upper),
                         ("Title Case", CaseMode::Title),
                     ] {
-                        ui.radio_value(&mut self.case, mode, text);
+                        widgets::radio(ui, t, &mut self.case, mode, text);
                     }
                 });
             }

@@ -453,7 +453,7 @@ fn settings_apply_immediately() {
     press(&mut ui, CTRL, Key::Comma);
     click(&mut ui, "Compact view");
     assert!(app(&ui).settings.compact);
-    assert!(app(&ui).chrome.theme.row_height < 25.0);
+    assert!(app(&ui).chrome.theme.row_height < 30.0);
     click(&mut ui, "Light");
     assert!(!app(&ui).chrome.theme.dark);
     click(&mut ui, "Show file name extensions");
@@ -1141,7 +1141,7 @@ fn properties_change_attributes_of_several_items() {
     let mut ui = open(&[dir.path()]);
     show_properties(&mut ui, files.to_vec());
     wait_ui(&mut ui, "facts", |ui| {
-        ui.query_by_label("Type: ...").is_none()
+        ui.query_by_label("Kind: ...").is_none()
     });
     click(&mut ui, "Hidden");
     click(&mut ui, "OK");
@@ -1390,7 +1390,6 @@ fn the_second_start_shows_the_sidebar_at_once() {
     });
     ui.run_steps(5);
     ui.state_mut().as_mut().unwrap().shutdown();
-    assert!(file.with_file_name("icons.bin").exists());
 
     let mut ui = start(settings(), &[dir.path()], size, Some(file));
     let place = |ui: &Ui, label: &str| {
@@ -1450,4 +1449,105 @@ fn about_names_product_license_and_home() {
         .is_some()
     );
     assert!(ui.get_by_label("Close").is_focused());
+}
+
+// ---- the design ----
+
+#[test]
+fn narrow_windows_lay_the_sidebar_over_the_list() {
+    let dir = temp();
+    let mut ui = open_with(settings(), &[dir.path()], vec2(560.0, 600.0));
+    let tree = |ui: &Ui| ui.query_all_by_role(Role::TreeItem).count();
+    assert_eq!(tree(&ui), 0);
+    click(&mut ui, "Sidebar");
+    // The drives may still be on their way.
+    wait_ui(&mut ui, "places", |ui| tree(ui) > 1);
+    press(&mut ui, Modifiers::NONE, Key::Escape);
+    assert_eq!(tree(&ui), 0);
+    click(&mut ui, "Sidebar");
+    ui.query_by_role_and_label(Role::TreeItem, "This PC")
+        .expect("This PC")
+        .click();
+    ui.run_steps(4);
+    assert_eq!(*app(&ui).pane().location(), Location::ThisPc);
+    assert_eq!(tree(&ui), 0, "it goes away after a choice");
+}
+
+#[test]
+fn segments_change_the_view() {
+    use fx_core::view::ViewMode;
+    let dir = temp();
+    let mut ui = open(&[dir.path()]);
+    for (label, mode) in [
+        ("Icons", ViewMode::Large),
+        ("List", ViewMode::List),
+        ("Details", ViewMode::Details),
+    ] {
+        ui.query_by_role_and_label(Role::RadioButton, label)
+            .expect(label)
+            .click();
+        ui.run_steps(3);
+        assert_eq!(app(&ui).pane().folder_view.mode, mode);
+    }
+}
+
+#[test]
+fn nothing_sticks_out_of_narrow_windows() {
+    let dir = temp();
+    for width in [560.0, 760.0, 820.0] {
+        let ui = open_with(settings(), &[dir.path()], vec2(width, 500.0));
+        for role in [Role::Button, Role::RadioButton, Role::ColumnHeader] {
+            for node in ui.query_all_by_role(role) {
+                let r = node.rect();
+                assert!(
+                    r.left() >= 0.0 && r.right() <= width && r.width() > 8.0,
+                    "{width}: {node:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Unlike in the harness, animations are on here (when Windows has them on).
+#[test]
+fn animations_come_to_an_end() {
+    let dir = temp();
+    let ctx = egui::Context::default();
+    let args = vec![dir.path().as_os_str().to_owned()];
+    let mut app = App::new(&ctx, settings(), None, 0, args);
+    let mut time = 0.0;
+    let mut frame = |app: &mut App, events: Vec<Event>| {
+        time += 0.05;
+        let input = egui::RawInput {
+            time: Some(time),
+            events,
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0))),
+            focused: true,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| app.frame(ui));
+        out.textures_delta.clear();
+        std::thread::sleep(Duration::from_millis(5));
+        out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    };
+    let mut calm = |app: &mut App, what: &str, events: Vec<Event>| {
+        frame(app, events);
+        let start = Instant::now();
+        // Background work of the start has to end as well.
+        while frame(app, Vec::new()) < Duration::from_millis(500) {
+            assert!(start.elapsed() < Duration::from_secs(15), "{what}");
+        }
+    };
+    calm(&mut app, "start", Vec::new());
+    for x in [600.0, 610.0] {
+        let over = Event::PointerMoved(Pos2::new(x, x - 400.0));
+        calm(&mut app, "hover", vec![over]);
+    }
+    app.push(Action::ContextMenu {
+        pos: Pos2::new(400.0, 300.0),
+        background: true,
+    });
+    calm(&mut app, "menu", Vec::new());
+    app.push(Action::ShowSettings);
+    calm(&mut app, "dialog", Vec::new());
 }

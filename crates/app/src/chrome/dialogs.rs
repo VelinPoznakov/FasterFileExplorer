@@ -122,29 +122,34 @@ pub fn show(ui: &Ui, app: &mut App) {
     let width = f32::min(wanted, screen.x - 60.0).max(180.0);
     let frame = egui::Frame::popup(ui.style())
         .fill(t.raised)
-        .corner_radius(10)
-        .inner_margin(18);
-    let response = Modal::new(open.id).frame(frame).show(&ctx, |ui| {
-        ui.set_width(width);
-        ui.set_max_height((screen.y - 60.0).max(100.0));
-        match &mut open.dialog {
-            Dialog::Delete { paths, permanent } => delete(ui, app, &t, fresh, paths, *permanent),
-            Dialog::UndoChanged {
-                label,
-                redo,
-                changed,
-            } => undo_changed(ui, app, &t, fresh, label, *redo, changed),
-            Dialog::EmptyBin => empty_bin(ui, app, &t, fresh),
-            Dialog::Bulk(bulk) => close_if(bulk.show(ui, app, &t, fresh)),
-            Dialog::Settings => settings(ui, app, &t, fresh),
-            Dialog::Shortcuts => shortcuts(ui, &t, fresh),
-            Dialog::About => about(ui, app, &t, fresh),
-            Dialog::Errors { title, errors } => show_errors(ui, &t, fresh, title, errors),
-            Dialog::Busy { cancelling } => busy(ui, app, &t, fresh, cancelling),
-            Dialog::Conflicts(c) => close_if(c.show(ui, &t, fresh)),
-            Dialog::Properties(p) => close_if(p.show(ui, app, &t, fresh)),
-        }
-    });
+        .corner_radius(super::theme::DIALOG_RADIUS)
+        .inner_margin(22);
+    let response = Modal::new(open.id)
+        .backdrop_color(t.veil())
+        .frame(frame)
+        .show(&ctx, |ui| {
+            ui.set_width(width);
+            ui.set_max_height((screen.y - 60.0).max(100.0));
+            match &mut open.dialog {
+                Dialog::Delete { paths, permanent } => {
+                    delete(ui, app, &t, fresh, paths, *permanent)
+                }
+                Dialog::UndoChanged {
+                    label,
+                    redo,
+                    changed,
+                } => undo_changed(ui, app, &t, fresh, label, *redo, changed),
+                Dialog::EmptyBin => empty_bin(ui, app, &t, fresh),
+                Dialog::Bulk(bulk) => close_if(bulk.show(ui, app, &t, fresh)),
+                Dialog::Settings => settings(ui, app, &t, fresh),
+                Dialog::Shortcuts => shortcuts(ui, &t, fresh),
+                Dialog::About => about(ui, app, &t, fresh),
+                Dialog::Errors { title, errors } => show_errors(ui, &t, fresh, title, errors),
+                Dialog::Busy { cancelling } => busy(ui, app, &t, fresh, cancelling),
+                Dialog::Conflicts(c) => close_if(c.show(ui, &t, fresh)),
+                Dialog::Properties(p) => close_if(p.show(ui, app, &t, fresh)),
+            }
+        });
     let escape = response.is_top_modal
         && !response.any_popup_open
         && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
@@ -187,7 +192,7 @@ pub fn buttons<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     ui.add_space(14.0);
     // An id of its own: the focus must not jump when the number of widgets above changes.
     let id = ui.scope_id().with("dialog-buttons");
-    let rect = egui::Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 32.0));
+    let rect = egui::Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 34.0));
     ui.scope_builder(
         egui::UiBuilder::new()
             .scope_id(id)
@@ -235,7 +240,7 @@ fn delete(
             "Move to Recycle Bin",
         )
     };
-    let color = if permanent { t.danger } else { t.accent };
+    let color = if permanent { t.danger } else { t.accent_text };
     title(
         ui,
         t,
@@ -403,7 +408,7 @@ fn busy(ui: &mut Ui, app: &mut App, t: &Theme, fresh: bool, cancelling: &mut boo
         ui,
         t,
         Icon::Warning,
-        t.accent,
+        t.accent_text,
         &format!("{n} still running"),
     );
     if *cancelling {
@@ -486,7 +491,7 @@ fn show_errors(ui: &mut Ui, t: &Theme, fresh: bool, heading: &str, errors: &[OpE
 const HOME_PAGE: &str = "https://github.com/VelinPoznakov/FasterFileExplorer";
 
 fn about(ui: &mut Ui, app: &mut App, t: &Theme, fresh: bool) -> After {
-    title(ui, t, Icon::Folder, t.accent, crate::NAME);
+    title(ui, t, Icon::Folder, t.accent_text, crate::NAME);
     ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
     widgets::dim(ui, t, "A fast file manager for Windows, written in Rust.");
     ui.add_space(6.0);
@@ -499,7 +504,7 @@ fn about(ui: &mut Ui, app: &mut App, t: &Theme, fresh: bool) -> After {
 }
 
 fn settings(ui: &mut Ui, app: &mut App, t: &Theme, fresh: bool) -> After {
-    title(ui, t, Icon::Settings, t.accent, "Settings");
+    title(ui, t, Icon::Settings, t.accent_text, "Settings");
     let before = app.settings.clone();
     let height = (ui.ctx().content_rect().height() - 190.0).clamp(80.0, 560.0);
     egui::ScrollArea::vertical()
@@ -516,11 +521,17 @@ fn settings(ui: &mut Ui, app: &mut App, t: &Theme, fresh: bool) -> After {
                     ("Light", ThemeChoice::Light),
                     ("Dark", ThemeChoice::Dark),
                 ] {
-                    ui.radio_value(&mut s.theme, v, text);
+                    widgets::radio(ui, t, &mut s.theme, v, text);
                 }
             });
-            ui.checkbox(&mut s.compact, "Compact view");
-            ui.checkbox(&mut s.sidebar_visible, "Navigation pane");
+            widgets::check(
+                ui,
+                t,
+                &mut s.use_system_accent,
+                "Use the Windows accent colour",
+            );
+            widgets::check(ui, t, &mut s.compact, "Compact view");
+            widgets::check(ui, t, &mut s.sidebar_visible, "Sidebar");
             widgets::section(ui, t, "Start with");
             ui.horizontal_wrapped(|ui| {
                 for (text, v) in [
@@ -528,22 +539,36 @@ fn settings(ui: &mut Ui, app: &mut App, t: &Theme, fresh: bool) -> After {
                     ("This PC", StartWith::ThisPc),
                     ("Tabs of the last session", StartWith::LastSession),
                 ] {
-                    ui.radio_value(&mut s.start_with, v, text);
+                    widgets::radio(ui, t, &mut s.start_with, v, text);
                 }
             });
             widgets::section(ui, t, "Files and folders");
-            ui.checkbox(&mut s.show_extensions, "Show file name extensions");
-            ui.checkbox(&mut s.show_hidden, "Show hidden items");
-            ui.checkbox(&mut s.show_system, "Show protected operating system files");
-            ui.checkbox(&mut s.folders_first, "List folders before files");
-            ui.checkbox(
+            widgets::check(ui, t, &mut s.show_extensions, "Show file name extensions");
+            widgets::check(ui, t, &mut s.show_hidden, "Show hidden items");
+            widgets::check(
+                ui,
+                t,
+                &mut s.show_system,
+                "Show protected operating system files",
+            );
+            widgets::check(ui, t, &mut s.folders_first, "List folders before files");
+            widgets::check(
+                ui,
+                t,
                 &mut s.folder_sizes,
                 "Calculate folder sizes in the background",
             );
-            ui.checkbox(&mut s.show_checkboxes, "Item check boxes");
+            widgets::check(ui, t, &mut s.show_checkboxes, "Item check boxes");
             widgets::section(ui, t, "Behaviour");
-            ui.checkbox(&mut s.single_click_open, "Open items with a single click");
-            ui.checkbox(
+            widgets::check(
+                ui,
+                t,
+                &mut s.single_click_open,
+                "Open items with a single click",
+            );
+            widgets::check(
+                ui,
+                t,
                 &mut s.confirm_recycle,
                 "Ask before moving items to the Recycle Bin",
             );
@@ -551,15 +576,12 @@ fn settings(ui: &mut Ui, app: &mut App, t: &Theme, fresh: bool) -> After {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Views remembered for single folders:");
                 ui.label(format::count(s.folder_views.len() as u64));
-                if ui
-                    .add_enabled(!s.folder_views.is_empty(), egui::Button::new("Forget them"))
-                    .clicked()
-                {
+                if plain_button(ui, "Forget them", !s.folder_views.is_empty()).clicked() {
                     s.folder_views.clear();
                     s.folder_view_order.clear();
                 }
             });
-            if ui.button("Use the current view for all folders").clicked() {
+            if plain_button(ui, "Use the current view for all folders", true).clicked() {
                 app.settings.default_view = app.pane().folder_view.clone();
                 app.settings.folder_views.clear();
                 app.settings.folder_view_order.clear();
@@ -587,7 +609,9 @@ fn settings(ui: &mut Ui, app: &mut App, t: &Theme, fresh: bool) -> After {
 /// Bring everything in line with changed settings and save them.
 pub fn settings_changed(app: &mut App, before: &fx_core::settings::Settings) {
     let s = &app.settings;
-    let look = s.theme != before.theme || s.compact != before.compact;
+    let look = s.theme != before.theme
+        || s.compact != before.compact
+        || s.use_system_accent != before.use_system_accent;
     let tree = s.show_hidden != before.show_hidden || s.show_system != before.show_system;
     let lists = tree
         || s.folders_first != before.folders_first
@@ -596,7 +620,7 @@ pub fn settings_changed(app: &mut App, before: &fx_core::settings::Settings) {
         || s.show_checkboxes != before.show_checkboxes;
     if look {
         app.chrome
-            .apply_look(&app.ctx.clone(), app.hwnd, &app.settings.clone());
+            .apply_look(&app.ctx.clone(), &app.settings.clone());
     }
     if lists {
         panes::rebuild_all(app);
@@ -664,7 +688,7 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
 ];
 
 fn shortcuts(ui: &mut Ui, t: &Theme, fresh: bool) -> After {
-    title(ui, t, Icon::Keyboard, t.accent, "Keyboard shortcuts");
+    title(ui, t, Icon::Keyboard, t.accent_text, "Keyboard shortcuts");
     let height = (ui.ctx().content_rect().height() - 180.0).clamp(80.0, 620.0);
     let two = ui.available_width() > 520.0;
     egui::ScrollArea::vertical()
@@ -672,12 +696,13 @@ fn shortcuts(ui: &mut Ui, t: &Theme, fresh: bool) -> After {
         .min_scrolled_height(height)
         .auto_shrink([false, true])
         .show(ui, |ui| {
+            ui.spacing_mut().interact_size.y = 20.0;
             let column = |ui: &mut Ui, groups: &[(&str, &[(&str, &str)])]| {
                 for (name, keys) in groups {
                     widgets::section(ui, t, name);
                     for (key, what) in *keys {
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(egui::RichText::new(*key).color(t.accent));
+                            ui.label(egui::RichText::new(*key).color(t.accent_text));
                             widgets::dim(ui, t, *what);
                         });
                     }

@@ -66,16 +66,21 @@ pub struct Layout {
     pub cross: f32,
 }
 
-/// Icon edge length in points.
-pub fn icon_size(mode: ViewMode) -> f32 {
+/// Icon edge length in points. `row`: height of a Details row.
+pub fn icon_size(mode: ViewMode, row: f32) -> f32 {
     match mode {
         ViewMode::ExtraLarge => 256.0,
         ViewMode::Large => 96.0,
         ViewMode::Medium | ViewMode::Tiles => 48.0,
-        ViewMode::Content => 32.0,
-        ViewMode::Small | ViewMode::List | ViewMode::Details => 16.0,
+        ViewMode::Content => 40.0,
+        ViewMode::Small | ViewMode::List | ViewMode::Details if row < 30.0 => 18.0,
+        ViewMode::Small | ViewMode::List | ViewMode::Details => 22.0,
     }
 }
+
+/// Space around the icon inside its tile, and around the tile inside its cell.
+pub const TILE_PAD: f32 = 12.0;
+pub const TILE_GAP: f32 = 6.0;
 
 /// Icon above a centred name.
 pub fn is_icon_grid(mode: ViewMode) -> bool {
@@ -85,7 +90,7 @@ pub fn is_icon_grid(mode: ViewMode) -> bool {
     )
 }
 
-pub const HEADER: f32 = 30.0;
+pub const HEADER: f32 = 34.0;
 
 impl Layout {
     pub fn new(
@@ -98,17 +103,20 @@ impl Layout {
         let horizontal = mode == ViewMode::List;
         let grouped = !groups.is_empty();
         let head = if grouped { HEADER } else { 0.0 };
-        let icon = icon_size(mode);
+        let icon = icon_size(mode, m.row);
+        // Tile, name below it, a little air.
+        let tile = icon + 2.0 * TILE_PAD;
+        let high = TILE_GAP + tile + 5.0 + m.text * 2.0 + TILE_GAP;
         let two_lines = m.text * 2.0;
         let wanted = match mode {
-            ViewMode::ExtraLarge => vec2(icon + 20.0, icon + 18.0 + two_lines),
-            ViewMode::Large => vec2(icon + 28.0, icon + 18.0 + two_lines),
-            ViewMode::Medium => vec2(icon + 56.0, icon + 18.0 + two_lines),
+            ViewMode::ExtraLarge => vec2(tile + 2.0 * TILE_GAP, high),
+            ViewMode::Large => vec2(tile + 4.0 * TILE_GAP, high),
+            ViewMode::Medium => vec2(tile + 6.0 * TILE_GAP, high),
             ViewMode::Small => vec2(m.list_width.min(240.0), m.row.max(20.0)),
             ViewMode::List => vec2(m.list_width, m.row.max(20.0)),
             ViewMode::Details => vec2(m.details_width.max(m.size.x), m.row),
-            ViewMode::Tiles => vec2(270.0, (m.text * 3.0 + 12.0).max(icon + 14.0)),
-            ViewMode::Content => vec2(m.size.x, (two_lines + 14.0).max(icon + 14.0)),
+            ViewMode::Tiles => vec2(270.0, (m.text * 3.0 + 16.0).max(icon + 20.0)),
+            ViewMode::Content => vec2(m.size.x, (two_lines + 18.0).max(icon + 18.0)),
         };
         let (per_line, cell) = match mode {
             ViewMode::Details | ViewMode::Content => (1, wanted),
@@ -551,7 +559,7 @@ mod tests {
 
     #[test]
     fn grid_steps_clamp_to_short_lines() {
-        let l = Layout::new(ViewMode::Large, 10, &[], &|_| false, metrics(500.0, 600.0));
+        let l = Layout::new(ViewMode::Large, 10, &[], &|_| false, metrics(580.0, 600.0));
         assert_eq!(l.per_line, 4);
         assert_eq!(l.step(3, Step::Down, 600.0), Some(7));
         assert_eq!(l.step(7, Step::Down, 600.0), Some(9));
@@ -571,7 +579,7 @@ mod tests {
 
     #[test]
     fn rectangle_selection() {
-        let l = Layout::new(ViewMode::Large, 10, &[], &|_| false, metrics(500.0, 600.0));
+        let l = Layout::new(ViewMode::Large, 10, &[], &|_| false, metrics(580.0, 600.0));
         let (w, h) = (f64::from(l.cell.x), f64::from(l.cell.y));
         assert_eq!(
             l.in_rect(10.0..h + 20.0, w + 10.0..2.0 * w + 20.0, 4.0),

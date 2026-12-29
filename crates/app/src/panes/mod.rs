@@ -38,6 +38,7 @@ mod fake {
 mod races;
 
 pub use ops::{Engine, OpInner};
+pub(crate) use paint::thumbnail;
 
 use crate::state::{App, ImageCache, Pane};
 use crate::{Action, chrome};
@@ -482,7 +483,7 @@ fn show_pane(ui: &mut egui::Ui, app: &mut App, index: usize, rect: Rect, keys: b
         return;
     };
     let (id, loc) = (pane.id, pane.location().clone());
-    ui.painter().rect_filled(rect, 0, theme.surface);
+    ui.painter().rect_filled(rect, 0, theme.bg);
     let mut rect = rect;
     if dual {
         let title = rect.with_max_y(rect.top() + 26.0);
@@ -506,7 +507,7 @@ fn pane_title(ui: &egui::Ui, app: &App, index: usize, rect: Rect, loc: &Location
     let active = app.tab().active == index;
     let p = ui.painter().with_clip_rect(rect);
     p.rect_filled(rect, 0, theme.bg);
-    let line = if active { theme.accent } else { theme.border };
+    let line = if active { theme.accent } else { theme.line };
     p.rect_filled(rect.with_max_y(rect.top() + 2.0), 0, line);
     let text = paint::Text {
         text: &loc.address(),

@@ -4,7 +4,7 @@
 //! * `sidebar` + `tree`, `sidepane`, `start`: the areas around and instead of the file list;
 //! * `menu`, `dialogs` + `bulk`, `palette`, `ops_panel`, `toasts`: what floats above it;
 //! * `keys`: global shortcuts, `startup`: arguments, session and window geometry;
-//! * `theme`, `icons`, `widgets`: the look; `places`, `worker`: background work.
+//! * `theme`, `icons` (glyphs), `widgets`, `motion`: the look; `places`, `worker`: background work.
 mod address;
 mod bulk;
 mod conflicts;
@@ -13,6 +13,7 @@ mod fonts;
 mod icons;
 mod keys;
 mod menu;
+mod motion;
 mod nav;
 mod ops_panel;
 mod palette;
@@ -35,6 +36,10 @@ mod worker;
 
 pub use startup::{before_exit, initial_locations};
 pub use theme::Theme;
+// Also used by the file panes.
+pub(crate) use fonts::medium;
+pub(crate) use icons::{Icon, paint as paint_glyph};
+pub(crate) use widgets::{Mark, MenuItem, menu_separator};
 
 use crate::state::{App, LoadState};
 use crate::{Action, panes};
@@ -63,8 +68,10 @@ struct Call {
 pub struct ChromeState {
     pub theme: Theme,
     system: SystemLook,
-    /// Theme and title bar still have to be told to the native window.
-    title_bar: Option<bool>,
+    /// The native window still has to be told the colours of its title bar.
+    color_title_bar: bool,
+    /// Version of the places whose pictures are in the image cache.
+    pictures_of: u32,
     window_title: String,
     tabs: tabs::TabStrip,
     address: address::Address,
@@ -112,7 +119,7 @@ impl ChromeState {
         fonts::install(ctx);
         let system = SystemLook::read();
         let theme = Theme::new(settings, system);
-        theme::apply(ctx, &theme, settings.compact);
+        theme::apply(ctx, &theme, settings.compact, system.animations);
         // The window geometry is stored at the first exit, so without one this is the first start.
         let seed_pins = settings.pinned.is_empty() && settings.window.is_none();
         let remembered = settings_file.and_then(remember::Remembered::load);
@@ -120,7 +127,8 @@ impl ChromeState {
         Self {
             theme,
             system,
-            title_bar: Some(theme.dark),
+            color_title_bar: true,
+            pictures_of: 0,
             window_title: String::new(),
             tabs: Default::default(),
             address: Default::default(),
@@ -213,27 +221,31 @@ impl ChromeState {
     }
 
     /// Recompute the theme after a change of the settings or of the system.
-    fn apply_look(&mut self, ctx: &egui::Context, hwnd: isize, settings: &Settings) {
+    fn apply_look(&mut self, ctx: &egui::Context, settings: &Settings) {
         self.theme = Theme::new(settings, self.system);
-        theme::apply(ctx, &self.theme, settings.compact);
-        if hwnd != 0 {
-            fx_shell::system::set_title_bar_dark(hwnd, self.theme.dark);
-        }
+        theme::apply(ctx, &self.theme, settings.compact, self.system.animations);
+        self.color_title_bar = true;
         ctx.request_repaint();
     }
 }
 
 pub fn pump(ctx: &egui::Context, app: &mut App) {
-    if let Some(dark) = app.chrome.title_bar.take()
-        && app.hwnd != 0
-    {
-        fx_shell::system::set_title_bar_dark(app.hwnd, dark);
+    if std::mem::take(&mut app.chrome.color_title_bar) && app.hwnd != 0 {
+        let t = &app.chrome.theme;
+        // Also decides the colour of the buttons.
+        fx_shell::system::set_title_bar_dark(app.hwnd, t.dark);
+        crate::native::color_title_bar(app.hwnd, t.sidebar, t.text, t.line);
     }
     app.chrome.geometry.update(ctx);
     system_changes(ctx, app);
     app.chrome.can_paste = panes::can_paste(app);
     if app.chrome.places.pump(ctx) {
         seed_pins(app);
+    }
+    let version = app.chrome.places.version();
+    if app.chrome.pictures_of != version {
+        app.chrome.pictures_of = version;
+        app.images.specials = std::sync::Arc::new(app.chrome.places.pictures());
     }
     remember_places(ctx, app);
     app.chrome.sidebar.pump();
@@ -264,7 +276,7 @@ fn system_changes(ctx: &egui::Context, app: &mut App) {
             places::Change::Look(look) => {
                 app.chrome.system = look;
                 let settings = app.settings.clone();
-                app.chrome.apply_look(ctx, app.hwnd, &settings);
+                app.chrome.apply_look(ctx, &settings);
             }
         }
     }
@@ -298,7 +310,7 @@ fn remember_places(ctx: &egui::Context, app: &mut App) {
     }
 }
 
-/// At exit: the last numbers and the icons.
+/// At exit: the last numbers.
 fn remember_at_exit(app: &mut App) {
     if let Some(job) = app.chrome.remember_job.take() {
         job.wait();
@@ -311,16 +323,6 @@ fn remember_at_exit(app: &mut App) {
     {
         let _ = now.save(&file);
     }
-    if let Some(icons) = app.images.new_lasting() {
-        let _ = remember::save_icons(&file, &icons);
-    }
-}
-
-pub use remember::unix_now;
-
-/// Icons of the last run, for the first frame.
-pub fn remembered_icons(settings_file: &Path) -> Vec<remember::Icon> {
-    remember::load_icons(settings_file)
 }
 
 /// Very first start: take over the folders pinned in Explorer.
@@ -451,11 +453,8 @@ pub fn shortcuts(ui: &mut egui::Ui, app: &mut App) {
     keys::handle(ui, app);
 }
 
-/// Tab strip, toolbar, address bar, search box.
+/// Tab strip, path row and command row.
 pub fn top(ui: &mut egui::Ui, app: &mut App) {
-    // Seams between the panels must not show the clear colour of the window.
-    ui.painter()
-        .rect_filled(ui.max_rect(), 0.0, app.chrome.theme.bg);
     tabs::show(ui, app);
     nav::show(ui, app);
     toolbar::show(ui, app);
@@ -465,7 +464,11 @@ pub fn status_bar(ui: &mut egui::Ui, app: &mut App) {
     statusbar::show(ui, app);
 }
 
+/// Comes first: it takes the full height.
 pub fn sidebar(ui: &mut egui::Ui, app: &mut App) {
+    // Seams between the panels must not show the clear colour of the window.
+    ui.painter()
+        .rect_filled(ui.max_rect(), 0.0, app.chrome.theme.bg);
     sidebar::show(ui, app);
 }
 
@@ -487,19 +490,26 @@ pub fn start_page(ui: &mut egui::Ui, app: &mut App) {
     start::show(ui, app, &loc);
 }
 
-/// Context menus, dialogs, palette, operations panel, toasts.
 /// Any dialog is on screen.
 pub fn dialog_open(app: &App) -> bool {
     app.chrome.dialogs.is_open()
 }
 
+/// Ordinary button; returns true when it was clicked.
+pub(crate) fn plain_button(ui: &mut egui::Ui, text: &str) -> bool {
+    widgets::plain_button(ui, text, true).clicked()
+}
+
+/// Context menus, dialogs, palette, operations panel, toasts.
 pub fn overlays(ui: &mut egui::Ui, app: &mut App) {
     sidebar::intercept_drops(app);
+    sidebar::show_floating(ui, app);
     menu::show(ui, app);
     ops_panel::show(ui, app);
     toasts::show(ui, app);
     palette::show(ui, app);
     dialogs::show(ui, app);
+    motion::slide_in(ui.ctx());
     app.chrome.captured = app.chrome.captures_now(ui.ctx());
 }
 
