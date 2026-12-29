@@ -687,3 +687,30 @@ fn escape_still_closes() {
     ui.run_steps(3);
     assert!(ui.query_by_label("Облик").is_none());
 }
+
+#[test]
+fn new_files_and_folders_have_bulgarian_names() {
+    bulgarian();
+    let dir = temp();
+    let mut ui = open(settings(), Some(dir.path()), USUAL);
+    push(&mut ui, Action::NewFolder);
+    for label in ["Текстов документ", "Документ на Markdown", "Празен файл"]
+    {
+        push(&mut ui, Action::SelectNone);
+        ui.get_by_label("Ново").click();
+        ui.run_steps(3);
+        ui.get_by_label(label).click();
+        ui.run_steps(3);
+        wait(&mut ui, "new file", |ui| {
+            fx_app::panes::working(app(ui)) == 0
+        });
+    }
+    for name in [
+        "Нова папка",
+        "Нов текстов документ.txt",
+        "Нов документ.md",
+        "Нов файл",
+    ] {
+        assert!(dir.path().join(name).exists(), "{name}");
+    }
+}

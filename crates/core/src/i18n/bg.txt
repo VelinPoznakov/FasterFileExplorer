@@ -462,6 +462,22 @@ tr: Файл JSON
 en: Empty file
 tr: Празен файл
 
+# Names of new files, as Windows calls them.
+en: New Text Document.txt
+tr: Нов текстов документ.txt
+
+en: New Document.md
+tr: Нов документ.md
+
+en: New Table.csv
+tr: Нова таблица.csv
+
+en: New File.json
+tr: Нов файл.json
+
+en: New File
+tr: Нов файл
+
 # ---- Rename ----
 
 en: Bulk rename
