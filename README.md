@@ -1,4 +1,4 @@
-# New File Explorer
+# Faster File Explorer
 
 A fast, native desktop file explorer for Windows 11, written in Rust. One executable, no browser engine.
 
@@ -40,3 +40,9 @@ cargo test --workspace
 
 The tests only touch temporary folders. Benchmarks are marked `#[ignore]`; run them with
 `cargo test --release -- --ignored --nocapture`.
+
+## Policies
+
+[MIT license](LICENSE) · [Contributing](CONTRIBUTING.md) · [Code of conduct](CODE_OF_CONDUCT.md) · [Security](SECURITY.md)
+
+The app has no telemetry and makes no network connections of its own. Not affiliated with Microsoft.
