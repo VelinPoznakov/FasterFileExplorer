@@ -12,6 +12,7 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A folder things are moved out of, and the one they go into. Both paths are free of links.
@@ -25,7 +26,7 @@ struct Place {
     /// `to` grants other rights than `from`.
     other_rights: bool,
     /// What there is in `to`, if there are many items to go there.
-    names: Option<NameSet>,
+    names: Option<Arc<NameSet>>,
     /// The selected item, if `from` is that or a folder inside it, whose contents go into an existing folder.
     merged: Option<usize>,
 }
@@ -89,7 +90,8 @@ impl<'a> Moving<'a> {
             collisions: Vec::new(),
         };
         let mut names = NameSet::default();
-        let count = items.len();
+        // Once for all the folders the items come from.
+        let there = held::Listing::names(&dest, items.len()).map(Arc::new);
         let mut parents: HashMap<PathBuf, usize> = HashMap::new();
         for Item {
             source,
@@ -116,7 +118,7 @@ impl<'a> Moving<'a> {
                         (dest.clone(), dest_id),
                         given.to_owned(),
                         None,
-                        count,
+                        there.clone(),
                     );
                     parents.insert(given.to_owned(), place);
                     place
@@ -131,7 +133,8 @@ impl<'a> Moving<'a> {
                 let on_disk = taken_in(&dest);
                 let listed = this.places[place].names.as_ref();
                 name = free_name(&name, facts.is_dir(), &|n| {
-                    names.contains(n) || (listed.is_none_or(|l| l.contains(n)) && on_disk(n))
+                    names.contains(n)
+                        || ((facts.is_dir() || listed.is_none_or(|l| l.contains(n))) && on_disk(n))
                 });
                 names.insert(&name);
             }
@@ -165,9 +168,8 @@ impl<'a> Moving<'a> {
         (to, to_id): (PathBuf, Id),
         shown: PathBuf,
         merged: Option<usize>,
-        items: usize,
+        names: Option<Arc<NameSet>>,
     ) -> usize {
-        let names = held::Listing::names(&to, items);
         let other_rights = match (disk::passed_on(&from), disk::passed_on(&to)) {
             (Some(old), Some(new)) => old != new,
             _ => true,
@@ -264,13 +266,10 @@ impl<'a> Moving<'a> {
                         self.roots[step.root].merged = true;
                     }
                     let merged = Some(step.root);
-                    let place = self.add_place(
-                        (from, step.facts.id),
-                        (real(&to), into.id),
-                        known,
-                        merged,
-                        children.len(),
-                    );
+                    let to = real(&to);
+                    let names = held::Listing::names(&to, children.len()).map(Arc::new);
+                    let place =
+                        self.add_place((from, step.facts.id), (to, into.id), known, merged, names);
                     for child in children {
                         open.push(Step {
                             place,

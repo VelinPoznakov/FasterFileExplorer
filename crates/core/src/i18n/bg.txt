@@ -1935,6 +1935,9 @@ tr: Няма достатъчно място: нужни са {needed}, своб
 msg: The destination disk is full. Not everything was copied.
 tr: Целевият диск е пълен. Не всичко е копирано.
 
+msg: The item had to keep the temporary name “{name}”: {error}
+tr: Елементът остана с временното име „{name}“: {error}
+
 msg: The item was copied, but the original could not be deleted: {error}
 tr: Елементът е копиран, но оригиналът не можа да бъде изтрит: {error}
 
