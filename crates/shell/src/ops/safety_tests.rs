@@ -194,6 +194,8 @@ fn a_target_that_vanishes_during_the_wait_is_no_error() {
         let (_t, d) = temp();
         let source = write(&d.join("s/f.txt"), "new");
         let target = write(&d.join("t/f.txt"), "");
+        // Otherwise the wait could be over before the file is deleted, and it would be the new one.
+        wait_for_an_odd_second();
         save_with_coarse_time(&target, "old", 2);
         let gone = {
             let target = target.clone();
@@ -540,20 +542,34 @@ fn an_unfinished_copy_has_no_final_name() {
     fs::create_dir_all(d.join("t")).unwrap();
     let data = vec![0xAB; if elsewhere() { 80 << 20 } else { 500 << 20 }];
     fs::write(d.join("s/big.bin"), &data).unwrap();
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "ops::safety_tests::copy_process"])
-        .env("FX_COPY_DIR", &d)
-        .stdout(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let start = Instant::now();
-    while names(&d.join("t")).is_empty() && start.elapsed() < PATIENCE {
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    std::thread::sleep(Duration::from_millis(30));
-    child.kill().unwrap();
-    child.wait().unwrap();
-    let left = names(&d.join("t"));
+    // An empty file is only the probe for two folders being the same one; the copy has its full length from the beginning.
+    let begun = || {
+        names(&d.join("t"))
+            .iter()
+            .any(|name| fs::metadata(d.join("t").join(name)).is_ok_and(|m| m.len() > 0))
+    };
+    // Again if it gives up the fast way at that very moment: then there is nothing at all.
+    let interrupted = || {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "ops::safety_tests::copy_process"])
+            .env("FX_COPY_DIR", &d)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        while !begun() && start.elapsed() < PATIENCE {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        names(&d.join("t"))
+    };
+    let left = (0..10)
+        .map(|_| interrupted())
+        .inspect(|left| println!("left: {left:?}"))
+        .find(|left| !left.is_empty())
+        .unwrap_or_default();
     if left == ["big.bin"] {
         assert!(fs::read(d.join("t/big.bin")).unwrap() == data, "incomplete");
         println!("the copy was faster than the kill");
