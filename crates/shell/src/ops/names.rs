@@ -1,6 +1,8 @@
+use super::held;
 use crate::places::attributes;
 use crate::util::{from_buf, plain, verbatim};
-use std::collections::HashSet;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
@@ -15,12 +17,68 @@ use windows::core::{PWSTR, w};
 /// Longest name on NTFS, in UTF-16 units.
 const MAX_NAME: usize = 255;
 
-/// Case-insensitive identity of a path, with or without `\\?\` and separators at the end.
+/// Text with every character passed through `f`. Halves of surrogate pairs, which names may contain, stay different from
+/// each other: they become a zero character, which no name contains, and their number.
+fn map_text(text: &OsStr, f: impl Fn(char) -> char) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in char::decode_utf16(text.encode_wide()) {
+        match c {
+            Ok(c) => out.push(f(c)),
+            Err(e) => out.push_str(&format!("\0{:x}", e.unpaired_surrogate())),
+        }
+    }
+    out
+}
+
+fn text_of(path: &Path, f: impl Fn(char) -> char) -> String {
+    let mut text = map_text(plain(path).as_os_str(), f);
+    text.truncate(text.trim_end_matches('\\').len());
+    text
+}
+
+/// Identity of a path the way Windows normally compares names (without regard to case, by its own table), with or without
+/// `\\?\` and separators at the end. In case-sensitive folders different items can have the same key: see
+/// `held::same_entry`.
 pub fn key(path: &Path) -> String {
-    plain(path)
-        .to_string_lossy()
-        .trim_end_matches('\\')
-        .to_lowercase()
+    text_of(path, fx_core::text::fold_name)
+}
+
+/// The path as it is written, except for `\\?\` and separators at the end.
+pub fn exact(path: &Path) -> String {
+    text_of(path, |c| c)
+}
+
+/// `key`, but `exact` where case matters.
+#[derive(Default)]
+pub struct EntryKeys(HashMap<PathBuf, bool>);
+
+impl EntryKeys {
+    pub fn of(&mut self, path: &Path) -> String {
+        if path.parent().is_some_and(|p| self.case_matters(p)) {
+            exact(path)
+        } else {
+            key(path)
+        }
+    }
+    fn case_matters(&mut self, folder: &Path) -> bool {
+        if let Some(known) = self.0.get(folder) {
+            return *known;
+        }
+        let matters = held::is_case_sensitive(folder)
+            || folder.parent().is_some_and(|p| self.case_matters(p));
+        self.0.insert(folder.to_owned(), matters);
+        matters
+    }
+}
+
+/// Tells whether a name is taken in `folder`. What cannot be examined counts as taken, but not for ever: where nothing can
+/// be examined, no name would ever be free.
+pub fn taken_in(folder: &Path) -> impl Fn(&OsStr) -> bool + '_ {
+    let asked = Cell::new(0);
+    move |name| {
+        asked.set(asked.get() + 1);
+        asked.get() < 10_000 && !held::is_gone(&folder.join(name))
+    }
 }
 
 /// Last component with its long name, also when the shell handed out a short (8.3) path for an overlong one.
@@ -40,16 +98,16 @@ pub fn leaf(path: &Path) -> Option<OsString> {
         .map(OsStr::to_owned)
 }
 
-/// Names in one folder, regardless of case.
+/// Names in one folder, compared as Windows normally does.
 #[derive(Default)]
 pub struct NameSet(HashSet<String>);
 
 impl NameSet {
     pub fn contains(&self, name: &OsStr) -> bool {
-        self.0.contains(&name.to_string_lossy().to_lowercase())
+        self.0.contains(&map_text(name, fx_core::text::fold_name))
     }
     pub fn insert(&mut self, name: &OsStr) {
-        self.0.insert(name.to_string_lossy().to_lowercase());
+        self.0.insert(map_text(name, fx_core::text::fold_name));
     }
 }
 
@@ -177,4 +235,42 @@ pub fn unique(path: &Path, is_dir: bool) -> PathBuf {
         })
         .find(|p| attributes(p).is_none())
         .unwrap_or_else(|| path.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_compare_like_windows() {
+        let same = |a: &str, b: &str| key(Path::new(a)) == key(Path::new(b));
+        assert!(same(r"C:\Straße\ÄÖ.txt", r"\\?\c:\sTRAßE\äö.TXT\"));
+        for (a, b) in [
+            ("k", "\u{212A}"),
+            ("ß", "\u{1E9E}"),
+            ("ω", "\u{2126}"),
+            ("å", "\u{212B}"),
+            ("i", "İ"),
+        ] {
+            assert!(!same(a, b), "{a} {b}");
+            let mut names = NameSet::default();
+            names.insert(a.as_ref());
+            assert!(
+                names.contains(a.as_ref()) && !names.contains(b.as_ref()),
+                "{a}"
+            );
+        }
+        // Names that are no valid text.
+        let odd = |unit: u16| PathBuf::from(OsString::from_wide(&[0x61, unit]));
+        assert_ne!(key(&odd(0xD800)), key(&odd(0xD801)));
+        assert_ne!(key(&odd(0xD800)), key(Path::new("a\u{FFFD}")));
+        assert_ne!(exact(Path::new("A")), exact(Path::new("a")));
+    }
+
+    #[test]
+    fn searching_for_a_name_ends() {
+        // Nothing can be said about any name here.
+        let asked = taken_in(Path::new("C:\\in:valid*"));
+        assert!(!free_name("x".as_ref(), false, &asked).is_empty());
+    }
 }

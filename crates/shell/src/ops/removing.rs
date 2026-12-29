@@ -9,7 +9,8 @@ use crate::util::pump_pending;
 use fx_core::ops::OpRecord;
 use parking_lot::Mutex;
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 struct Folder {
     /// Free of links.
@@ -91,9 +92,10 @@ pub fn run(engine: &Engine, paths: Vec<PathBuf>) {
     let failed = |shown: PathBuf, path: PathBuf, id: Id, trouble: Trouble| match trouble {
         Trouble::Denied => denied.lock().push((shown, path, id)),
         // Somebody else was faster.
-        _ if std::fs::symlink_metadata(&path).is_err() => {}
+        _ if held::is_gone(&path) => {}
         other => shared.error(&shown, &other.text()),
     };
+    let deleted = AtomicBool::new(false);
     // Each folder is held while its contents are deleted, so that the way to them cannot be redirected.
     let holds = Holds::new(
         tree.folders.len(),
@@ -117,7 +119,9 @@ pub fn run(engine: &Engine, paths: Vec<PathBuf>) {
             {
                 shared.error(&tree.folders[folder].shown, &trouble.text());
             }
-        } else if let Err(trouble) = held::delete(&path, &leaf.id) {
+        } else if let Err(trouble) =
+            held::delete(&path, &leaf.id).inspect(|()| deleted.store(true, Ordering::Relaxed))
+        {
             let shown = leaf.folder.map_or_else(
                 || {
                     roots
@@ -165,6 +169,7 @@ pub fn run(engine: &Engine, paths: Vec<PathBuf>) {
         crew.each(threads, level.len(), |n| {
             let folder = &tree.folders[level[n]];
             if let Err(trouble) = held::delete(&folder.path, &folder.id)
+                .inspect(|()| deleted.store(true, Ordering::Relaxed))
                 && (!incomplete || trouble == Trouble::Denied)
             {
                 failed(
@@ -184,19 +189,18 @@ pub fn run(engine: &Engine, paths: Vec<PathBuf>) {
 
     let mut all = true;
     for (path, item, _) in roots {
-        if gone(&item) {
+        if held::is_gone(&item) {
             shared.record(OpRecord::DeletedForever { path });
         } else {
             all = false;
         }
     }
+    if !all && deleted.into_inner() {
+        shared.unrecorded();
+    }
     if !all && shared.control().is_cancelled() {
         shared.set_cancelled();
     }
-}
-
-fn gone(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
 impl Tree {

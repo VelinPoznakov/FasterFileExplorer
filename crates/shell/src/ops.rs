@@ -42,7 +42,7 @@ use names::{NameSet, key};
 use parking_lot::Mutex;
 use sink::{Job, Shared, engine_message, is_cancel};
 use std::cell::{OnceCell, RefCell};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -91,16 +91,9 @@ fn start_engine(req: OpRequest, hwnd: isize, wake: Wake, other_volume: bool) -> 
     let started = std::thread::Builder::new()
         .name("fx-op".into())
         .spawn(move || {
-            let ran = catch_unwind(AssertUnwindSafe(|| {
+            let _ = tx.send(outcome_of(&shared, || {
                 Engine::new(shared.clone(), hwnd, other_volume).run(req);
             }));
-            if ran.is_err() {
-                shared.error(
-                    Path::new(""),
-                    "The operation stopped because of an internal error.",
-                );
-            }
-            let _ = tx.send(shared.take_outcome());
             wake();
         });
     if started.is_err() {
@@ -114,6 +107,19 @@ fn start_engine(req: OpRequest, hwnd: isize, wake: Wake, other_volume: bool) -> 
         });
     }
     handle
+}
+
+/// What `work` has achieved, also if it panics.
+fn outcome_of(shared: &Shared, work: impl FnOnce()) -> OpOutcome {
+    if catch_unwind(AssertUnwindSafe(work)).is_err() {
+        // What has been recorded so far is reported, but may not be all.
+        shared.unrecorded();
+        shared.error(
+            Path::new(""),
+            "The operation stopped because of an internal error.",
+        );
+    }
+    shared.take_outcome()
 }
 
 struct Engine {
@@ -157,8 +163,8 @@ struct Leftover {
     /// Where it goes, and its name there.
     folder: PathBuf,
     name: OsString,
-
-    /// One of the items of the request, so that success is worth a record.
+    /// One of the items of the request, so that success is worth a record. For others the outcome says that not
+    /// everything can be undone.
     selected: bool,
 }
 
@@ -396,13 +402,10 @@ impl Engine {
             let resolve = attrs & ATTR_DIRECTORY != 0 && !(is_link && moving);
             let inside = is_inside(dest_dir, &source, resolve);
             if let Some(parent) = source.parent().filter(|p| **p != last_parent.0) {
-                let folder = real(parent);
-                let id = |path: &Path| held::facts(path, true).ok().map(|f| f.id);
-                let same = folder == dest_real
-                    || id(&folder)
-                        .zip(id(&dest_real))
-                        .is_some_and(|(a, b)| a.is_same(&b));
-                last_parent = (parent.to_owned(), same);
+                last_parent = (
+                    parent.to_owned(),
+                    held::is_same_folder(&real(parent), &dest_real),
+                );
             }
             if inside {
                 self.shared.error(&source, INTO_ITSELF);
@@ -471,7 +474,11 @@ impl Engine {
         let (Some(source), Some(folder)) = (literal(source), literal(folder)) else {
             return false;
         };
+        // The copy of a drive can have the same number.
         !self.other_volume
+            && source
+                .parent()
+                .is_some_and(|p| held::drive(&real(p)) == held::drive(&real(&folder)))
             && match (held::facts(&source, false), held::facts(&folder, true)) {
                 (Ok(a), Ok(b)) => a.id.volume == b.id.volume,
                 _ => false,
@@ -535,6 +542,7 @@ impl Engine {
         let mut name = OsString::from(name);
         for _ in 0..100 {
             let path = folder.join(&name);
+            let on_disk = names::taken_in(&folder);
             let made = if is_dir {
                 disk::make_folder(&path)
             } else {
@@ -550,8 +558,7 @@ impl Engine {
                     });
                 }
                 Err(_) if std::fs::symlink_metadata(&path).is_ok() => {
-                    let taken = |n: &OsStr| std::fs::symlink_metadata(folder.join(n)).is_ok();
-                    name = names::free_name(&name, is_dir, &taken);
+                    name = names::free_name(&name, is_dir, &on_disk);
                 }
                 Err(disk::Trouble::Denied) => return self.create_by_shell(parent, &name, is_dir),
                 Err(e) => return self.shared.error(&parent.join(name), &e.text()),
@@ -606,6 +613,7 @@ impl Engine {
     fn empty_recycle_bin(&self) {
         #[cfg(test)]
         tests::require_windows();
+        self.com.get_or_init(Apartment::ole);
         if recycle_bin_info().0 == 0 {
             return;
         }
@@ -619,6 +627,8 @@ impl Engine {
             )
         };
         match result {
+            // No records tell about it, and nothing can bring the items back.
+            Ok(()) => self.shared.unrecorded(),
             Err(e) if is_cancel(e.code()) => self.shared.set_cancelled(),
             Err(e) if recycle_bin_info().0 != 0 => {
                 self.shared.error(Path::new("Recycle Bin"), &message(&e))
@@ -630,8 +640,22 @@ impl Engine {
 
 /// Whether `dir` is `item` or lies below it. `resolve` also looks through links and substituted drives.
 fn is_inside(dir: &Path, item: &Path, resolve: bool) -> bool {
-    let (d, i) = (key(dir), key(item));
-    d == i || d.starts_with(&(i + "\\")) || (resolve && real(dir).starts_with(real(item)))
+    let below = |dir: String, item: String| dir == item || dir.starts_with(&(item + "\\"));
+    if below(names::exact(dir), names::exact(item)) {
+        return true;
+    }
+    if below(key(dir), key(item)) {
+        // Usually the same place written differently, but in case-sensitive folders "a" and "A" are two. `dir` may not
+        // exist yet, but some folder above it does.
+        let own = dir
+            .ancestors()
+            .find_map(held::own_path)
+            .zip(held::own_path(item));
+        if own.is_none_or(|(dir, item)| dir.starts_with(item)) {
+            return true;
+        }
+    }
+    resolve && real(dir).starts_with(real(item))
 }
 
 /// Tells Explorer windows that the contents of a folder have changed.
@@ -640,6 +664,7 @@ fn notify_folder(path: &Path) {
         return;
     }
     let path = HSTRING::from(plain(path).as_path());
+    let _com = Apartment::enter();
     // SAFETY: with SHCNF_PATHW the item is a NUL-terminated string, read during the call.
     unsafe {
         SHChangeNotify(
@@ -658,22 +683,45 @@ fn real(path: &Path) -> PathBuf {
         .unwrap_or_else(|_| literal(path).unwrap_or_else(|| path.to_owned()))
 }
 
+/// Drops paths that certainly lead to the same item as an earlier one. Whatever is in doubt stays, and is worked on or
+/// reported.
 fn without_duplicates(paths: &[PathBuf]) -> Vec<PathBuf> {
-    let mut seen = HashSet::new();
-    paths
-        .iter()
-        .filter(|p| seen.insert(key(p)))
-        .cloned()
-        .collect()
+    let mut seen: HashMap<String, Vec<&PathBuf>> = HashMap::new();
+    let mut out = Vec::new();
+    for path in paths {
+        let alike = seen.entry(key(path)).or_default();
+        if !alike
+            .iter()
+            .any(|p| held::same_entry(p, path) == Some(true))
+        {
+            alike.push(path);
+            out.push(path.clone());
+        }
+    }
+    out
 }
 
-/// Drops duplicates and items inside other selected folders: those are taken along with the folder.
+/// Drops duplicates and items inside other selected folders: those are taken along with the folder. What is reached
+/// through a selected link is not, because only the link itself is worked on.
 fn without_nested(paths: &[PathBuf]) -> Vec<PathBuf> {
-    let keys: HashSet<String> = paths.iter().map(|p| key(p)).collect();
-    without_duplicates(paths)
-        .into_iter()
-        .filter(|p| !p.ancestors().skip(1).any(|a| keys.contains(&key(a))))
-        .collect()
+    let mut selected: HashMap<String, Vec<&PathBuf>> = HashMap::new();
+    for path in paths {
+        selected.entry(key(path)).or_default().push(path);
+    }
+    let takes_along = |folder: &Path, ancestor: &Path| {
+        held::same_entry(folder, ancestor) == Some(true)
+            && !literal(folder).is_some_and(|p| held::facts(&p, false).is_ok_and(|f| f.is_link))
+    };
+    let is_nested = |path: &Path| {
+        path.ancestors().skip(1).any(|a| {
+            selected
+                .get(&key(a))
+                .is_some_and(|s| s.iter().any(|folder| takes_along(folder, a)))
+        })
+    };
+    let mut out = without_duplicates(paths);
+    out.retain(|p| !is_nested(p));
+    out
 }
 
 /// `X:\$Recycle.Bin\<SID>\$R...`

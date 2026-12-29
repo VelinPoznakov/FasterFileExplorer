@@ -166,13 +166,15 @@ struct State {
 struct Worker {
     id: u32,
     busy_since: Option<Instant>,
+    /// Takes no more work, but may still be using COM.
+    leaving: bool,
 }
 
 impl State {
     fn healthy(&self) -> usize {
         self.workers
             .iter()
-            .filter(|w| w.busy_since.is_none_or(|t| t.elapsed() < STUCK))
+            .filter(|w| !w.leaving && w.busy_since.is_none_or(|t| t.elapsed() < STUCK))
             .count()
     }
 }
@@ -235,11 +237,16 @@ impl Pool {
             state.workers.push(Worker {
                 id,
                 busy_since: None,
+                leaving: false,
             });
             let pool = self.clone();
             if std::thread::Builder::new()
                 .name(self.name.into())
-                .spawn(move || pool.work(id))
+                .spawn(move || {
+                    pool.work(id);
+                    // Only now has the thread left COM, so whoever waits for it may go on.
+                    pool.state.lock().workers.retain(|w| w.id != id);
+                })
                 .is_err()
             {
                 state.workers.pop();
@@ -280,13 +287,14 @@ impl Pool {
             let job = {
                 let mut state = self.state.lock();
                 // A written-off worker that came back after all is surplus once it has been replaced.
-                if state.closed || state.healthy() > self.size {
-                    state.workers.retain(|w| w.id != id);
-                    return;
-                }
-                let job = state.queue.pop();
+                let surplus = state.closed || state.healthy() > self.size;
+                let job = if surplus { None } else { state.queue.pop() };
                 if let Some(me) = state.workers.iter_mut().find(|w| w.id == id) {
                     me.busy_since = job.is_some().then(Instant::now);
+                    me.leaving = surplus;
+                }
+                if surplus {
+                    return;
                 }
                 job
             };

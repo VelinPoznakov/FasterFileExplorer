@@ -3,10 +3,10 @@ use super::copying::{Item, Taken};
 use super::crew::Crew;
 use super::disk::{self, Trouble};
 use super::held::{self, Facts, Id, Pinned};
-use super::names::{NameSet, free_name};
+use super::names::{NameSet, free_name, taken_in};
 use super::sink::Shared;
 use super::{Engine, How, Leftover, NOT_FOUND, Shown, real};
-use crate::util::literal;
+
 use fx_core::ops::{Conflict, ConflictSide, OpRecord, Resolution};
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -24,8 +24,8 @@ struct Place {
     shown: PathBuf,
     /// `to` grants other rights than `from`.
     other_rights: bool,
-    /// `from` is a selected folder, or inside one, whose contents go into an existing folder.
-    merged: bool,
+    /// The selected item, if `from` is that or a folder inside it, whose contents go into an existing folder.
+    merged: Option<usize>,
 }
 
 /// One change of place.
@@ -39,6 +39,8 @@ struct Step {
     /// The file in the way as it was shown to the user, who has agreed to replace it.
     shown: Option<Facts>,
     replace: bool,
+    /// How often its name was taken by something that then could not be found.
+    tries: u8,
 }
 
 struct Root {
@@ -107,7 +109,7 @@ impl<'a> Moving<'a> {
                         dest.clone(),
                         dest_id,
                         given.to_owned(),
-                        false,
+                        None,
                     );
                     parents.insert(given.to_owned(), place);
                     place
@@ -118,9 +120,8 @@ impl<'a> Moving<'a> {
                 continue;
             };
             if taken == Taken::NewName {
-                name = free_name(&name, facts.is_dir(), &|n| {
-                    names.contains(n) || std::fs::symlink_metadata(dest.join(n)).is_ok()
-                });
+                let on_disk = taken_in(&dest);
+                name = free_name(&name, facts.is_dir(), &|n| names.contains(n) || on_disk(n));
                 names.insert(&name);
             }
             let root = this.roots.len();
@@ -140,6 +141,7 @@ impl<'a> Moving<'a> {
                 root,
                 shown: None,
                 replace: false,
+                tries: 0,
             });
         }
         let denied = this.work();
@@ -153,7 +155,7 @@ impl<'a> Moving<'a> {
         to: PathBuf,
         to_id: Id,
         shown: PathBuf,
-        merged: bool,
+        merged: Option<usize>,
     ) -> usize {
         let other_rights = match (disk::passed_on(&from), disk::passed_on(&to)) {
             (Some(old), Some(new)) => old != new,
@@ -182,10 +184,22 @@ impl<'a> Moving<'a> {
             let (from, to) = (place.from.join(&step.old_name), place.to.join(&step.name));
             let known = place.shown.join(&step.old_name);
             (step.shown, step.replace) = (None, false);
-            let Ok(there) = held::facts(&to, false) else {
-                self.steps.push(step);
-                continue;
+            let there = match held::occupant(&to) {
+                Ok(Some(there)) => there,
+                Ok(None) if step.tries == 0 || held::try_again(&mut step.tries) => {
+                    self.steps.push(step);
+                    continue;
+                }
+                Ok(None) => {
+                    self.shared.error(&known, super::EXISTS);
+                    continue;
+                }
+                Err(e) => {
+                    self.shared.error(&known, &e.text());
+                    continue;
+                }
             };
+            step.tries = 0;
             let into = held::facts(&to, true).ok().filter(Facts::is_dir);
             let is_real_folder = step.facts.is_dir() && !step.facts.is_link;
             let Some(into) = into.filter(|_| is_real_folder) else {
@@ -218,11 +232,12 @@ impl<'a> Moving<'a> {
                 .and_then(|pinned| pinned.entries(&from));
             match read {
                 Ok(children) => {
-                    if !place.merged {
+                    if place.merged.is_none() {
                         self.roots[step.root].merged = true;
                     }
+                    let merged = Some(step.root);
                     let place =
-                        self.add_place(from, step.facts.id, real(&to), into.id, known, true);
+                        self.add_place(from, step.facts.id, real(&to), into.id, known, merged);
                     for child in children {
                         open.push(Step {
                             place,
@@ -232,6 +247,7 @@ impl<'a> Moving<'a> {
                             root: step.root,
                             shown: None,
                             replace: false,
+                            tries: 0,
                         });
                     }
                 }
@@ -265,12 +281,11 @@ impl<'a> Moving<'a> {
                 Resolution::KeepBoth => {
                     let folder = &self.places[step.place].to;
                     let coming = coming.entry(folder.clone()).or_default();
-                    let taken = |n: &OsStr| {
-                        coming.contains(n) || std::fs::symlink_metadata(folder.join(n)).is_ok()
-                    };
+                    let on_disk = taken_in(folder);
+                    let taken = |n: &OsStr| coming.contains(n) || on_disk(n);
                     step.name = free_name(&step.name, step.facts.is_dir(), &taken);
                     coming.insert(&step.name);
-                    if !self.places[step.place].merged {
+                    if self.places[step.place].merged.is_none() {
                         self.roots[step.root].name.clone_from(&step.name);
                     }
                 }
@@ -328,7 +343,8 @@ impl<'a> Moving<'a> {
                             Ok(facts) => {
                                 let first = self.steps.len();
                                 let (old_name, name) = (step.old_name.clone(), step.name.clone());
-                                let (place, root) = (step.place, step.root);
+                                let (place, root, tries) =
+                                    (step.place, step.root, step.tries.max(1));
                                 self.gather(Step {
                                     place,
                                     old_name,
@@ -337,7 +353,10 @@ impl<'a> Moving<'a> {
                                     root,
                                     shown: None,
                                     replace: false,
+                                    tries,
                                 });
+                                // Then it has not been looked at.
+                                unfinished |= shared.control().is_cancelled();
                                 waiting.extend(first..self.steps.len());
                             }
                             Err(e) => shared.error(&self.known(&self.steps[i]), &e.text()),
@@ -365,7 +384,7 @@ impl<'a> Moving<'a> {
         }
         self.record();
         super::notify_folder(self.dest_dir);
-        for place in self.places.iter().filter(|p| !p.merged) {
+        for place in self.places.iter().filter(|p| p.merged.is_none()) {
             super::notify_folder(&place.shown);
         }
         if shared.cancelled() {
@@ -426,7 +445,12 @@ impl<'a> Moving<'a> {
     /// Source folders whose contents have found their place elsewhere. Innermost first; those that still contain something
     /// refuse to go, which is what we want.
     fn remove_merged(&self) {
-        for place in self.places.iter().rev().filter(|p| p.merged) {
+        for (place, root) in self
+            .places
+            .iter()
+            .rev()
+            .filter_map(|p| Some((p, &self.roots[p.merged?])))
+        {
             if self.shared.control().is_cancelled() {
                 self.shared.set_cancelled();
                 break;
@@ -437,6 +461,7 @@ impl<'a> Moving<'a> {
                     return Ok(());
                 }
                 let _to = held::pin_target(&place.to, &place.to_id)?;
+                root.touched.store(true, Ordering::Relaxed);
                 disk::carry_streams(&place.from, &place.to)
             };
             if let Err(e) = carry() {
@@ -447,11 +472,8 @@ impl<'a> Moving<'a> {
                 self.shared.error(&place.shown, &text);
                 continue;
             }
-            let _ = held::delete(&place.from, &place.from_id);
-        }
-        for root in self.roots.iter().filter(|r| r.merged) {
             // An empty folder has no contents to move, but is gone all the same.
-            if literal(&root.source).is_some_and(|p| std::fs::symlink_metadata(p).is_err()) {
+            if held::delete(&place.from, &place.from_id).is_ok() {
                 root.touched.store(true, Ordering::Relaxed);
             }
         }
@@ -479,7 +501,7 @@ impl<'a> Moving<'a> {
                 source: self.known(step),
                 folder: place.to.clone(),
                 name: step.name.clone(),
-                selected: !place.merged,
+                selected: place.merged.is_none(),
             }
         });
         left.collect()

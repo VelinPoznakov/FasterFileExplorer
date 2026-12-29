@@ -1,14 +1,15 @@
 //! Operations with an exact target name that must never overwrite: rename, undo moves, restore.
 use super::copying::{Copying, Item, Taken};
 use super::disk::{self, Trouble};
-use super::names::{key, unique};
+use super::held;
+use super::names::{EntryKeys, key, unique};
 use super::sink::Job;
 use super::{
     EXISTS, Engine, How, INTO_ITSELF, Leftover, NOT_FOUND, forget_recycled, in_recycle_bin,
-    is_inside, real,
+    is_inside,
 };
 use crate::places::attributes;
-use crate::util::{disk_path, plain};
+use crate::util::{Apartment, disk_path, plain};
 use fx_core::entry::{ATTR_DIRECTORY, ATTR_REPARSE_POINT};
 use fx_core::ops::OpRecord;
 use fx_core::rename::validate_name;
@@ -37,6 +38,7 @@ fn move_raw(from: &Path, to: &Path) -> Result<(), Trouble> {
     } else {
         SHCNE_RENAMEITEM
     };
+    let _com = Apartment::enter();
     // SAFETY: with SHCNF_PATHW both items are NUL-terminated strings, read during the call.
     unsafe {
         SHChangeNotify(
@@ -51,12 +53,7 @@ fn move_raw(from: &Path, to: &Path) -> Result<(), Trouble> {
 
 /// Both paths name the same directory entry (differing in letter case, prefix or the way the folder is written).
 fn same_item(a: &Path, b: &Path) -> bool {
-    let same_name = || Some(key(Path::new(a.file_name()?)) == key(Path::new(b.file_name()?)));
-    key(a) == key(b)
-        || same_name() == Some(true)
-            && a.parent()
-                .zip(b.parent())
-                .is_some_and(|(a, b)| real(a) == real(b))
+    held::same_entry(a, b).unwrap_or_else(|| key(a) == key(b))
 }
 
 /// An item waiting under an intermediate name for a later step of the same request.
@@ -100,6 +97,10 @@ impl Engine {
         steps: Vec<(PathBuf, Result<PathBuf, String>)>,
         record: fn(PathBuf, PathBuf) -> OpRecord,
     ) {
+        // For all the notifications together.
+        let _com = (!cfg!(test)).then(Apartment::enter);
+        let mut keys = EntryKeys::default();
+        let mut key = |path: &Path| keys.of(path);
         let last_use: HashMap<String, usize> = steps
             .iter()
             .enumerate()
@@ -201,8 +202,29 @@ impl Engine {
         if let Some(refusal) = self.guard().refusal(from) {
             return Err(refusal.to_owned());
         }
+        if attributes(parent).is_some() {
+            return self.relocate_into(from, attrs, to, parent, name);
+        }
         std::fs::create_dir_all(disk_path(parent)).map_err(|e| Trouble::from(e).text())?;
-        let same_folder = from.parent().is_some_and(|p| key(p) == key(parent));
+        let result = self.relocate_into(from, attrs, to, parent, name);
+        if !matches!(result, Ok(Some(_))) {
+            // The new folder stays, without a record.
+            self.shared.unrecorded();
+        }
+        result
+    }
+
+    fn relocate_into(
+        &self,
+        from: &Path,
+        attrs: u32,
+        to: &Path,
+        parent: &Path,
+        name: &OsStr,
+    ) -> Result<Option<PathBuf>, String> {
+        let same_folder = from
+            .parent()
+            .is_some_and(|p| held::same_entry(p, parent) == Some(true));
         if attrs & ATTR_DIRECTORY != 0 && self.guard().is_known_folder(from) {
             return Ok(self.relocate_by_shell(from, to, same_folder));
         }

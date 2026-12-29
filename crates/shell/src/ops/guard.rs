@@ -1,6 +1,6 @@
 //! Places whose loss would ruin the system or the user's account.
 use super::names::key;
-use crate::util::CoStr;
+use crate::util::{Apartment, CoStr};
 use std::path::{Path, PathBuf};
 use windows::Win32::UI::Shell::{
     FOLDERID_Contacts, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads,
@@ -12,6 +12,7 @@ use windows::Win32::UI::Shell::{
 use windows::core::GUID;
 
 fn paths(ids: &[GUID]) -> Vec<PathBuf> {
+    let _com = Apartment::enter();
     ids.iter()
         .filter_map(|id| {
             // SAFETY: plain call; CoStr frees the returned string.

@@ -931,7 +931,7 @@ fn leftovers_are_finished_by_windows() {
         engine.by_shell(how, work, &dest, false);
         let out = engine.shared.take_outcome();
         assert!(out.errors.is_empty(), "{out:?}");
-        assert_eq!(out.records.len(), 1, "{out:?}");
+        assert!(out.records.len() == 1 && out.not_undoable, "{out:?}");
         assert_eq!(read(dest.join("dir/sub/nested.txt")), "nested");
         assert_eq!(read(dest.join("renamed.txt")), "top");
         assert_eq!(top.exists(), how == How::Copy);
