@@ -128,13 +128,26 @@ impl<V: Visitor> Pool<'_, V> {
             drop(state);
             if std::thread::Builder::new()
                 .name("fx-walk".into())
-                .spawn_scoped(scope, || self.work(scope))
+                .spawn_scoped(scope, || {
+                    yield_to_other_programs();
+                    self.work(scope)
+                })
                 .is_err()
             {
                 self.state.lock().threads -= 1;
             }
         }
     }
+}
+
+/// Helpers use idle processor time only, so that a search or a size calculation over a whole drive does not slow down
+/// whatever else is running. The calling thread keeps its priority, so the walk always makes progress.
+fn yield_to_other_programs() {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    };
+    // SAFETY: the pseudo handle of the current thread is always valid.
+    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
 }
 
 #[cfg(test)]
