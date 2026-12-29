@@ -51,6 +51,7 @@ pub fn run(args: Vec<std::ffi::OsString>) {
         .map(fx_core::settings::Settings::load)
         .unwrap_or_default();
     chrome::set_language(&settings);
+    let startup = state::Startup::begin(&settings, &args);
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(NAME)
         .with_min_inner_size([560.0, 360.0])
@@ -82,7 +83,7 @@ pub fn run(args: Vec<std::ffi::OsString>) {
                 Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
                 _ => 0,
             };
-            let mut app = App::new(&cc.egui_ctx, settings, file, hwnd, args);
+            let mut app = App::start(&cc.egui_ctx, settings, file, hwnd, startup);
             app.update_notice = notice;
             Ok(Box::new(app))
         }),

@@ -834,3 +834,54 @@ fn operations_with_unknown_effects_stop_undo_from_reaching_further_back() {
     start(&mut t);
     assert_eq!(t.app().undo.undo_id(), None);
 }
+
+#[test]
+fn the_first_listing_is_taken_over_from_before_the_window() {
+    use fx_core::settings::Settings;
+    let dir = tempfile::tempdir().unwrap();
+    for n in 0..50 {
+        std::fs::write(dir.path().join(format!("{n}.txt")), "").unwrap();
+    }
+    let settings = Settings::default();
+    let begin = || crate::state::Startup::begin(&settings, &[dir.path().into()]);
+    let run = |startup: crate::state::Startup, change: fn(&mut Settings)| {
+        let mut settings = settings.clone();
+        change(&mut settings);
+        let ctx = eframe::egui::Context::default();
+        let mut app = App::start(&ctx, settings, None, 0, startup);
+        for _ in 0..2000 {
+            ctx.run_ui(Default::default(), |ui| app.frame(ui))
+                .textures_delta
+                .clear();
+            if app.pane().load == LoadState::Ready {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+        assert_eq!(app.pane().view.order.len(), 50);
+        assert!(app.panes.first.is_none());
+        app
+    };
+    // Finished long before anybody can look.
+    let startup = begin();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let mut app = run(startup, |_| {});
+    // It goes on being watched.
+    std::fs::write(dir.path().join("new.txt"), "").unwrap();
+    let ctx = app.ctx.clone();
+    for _ in 0..2000 {
+        ctx.run_ui(Default::default(), |ui| app.frame(ui))
+            .textures_delta
+            .clear();
+        if app.pane().entries.len() == 51 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(3));
+    }
+    assert_eq!(app.pane().entries.len(), 51);
+    std::fs::remove_file(dir.path().join("new.txt")).unwrap();
+    // Not finished yet.
+    run(begin(), |_| {});
+    // Made for other settings: read again.
+    run(begin(), |s| s.show_hidden = !s.show_hidden);
+}

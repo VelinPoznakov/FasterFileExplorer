@@ -47,6 +47,8 @@ struct LaidOut {
     style: (FontId, Color32, f32, usize, Align),
     mark: Option<(Range<usize>, Color32)>,
     galley: Arc<Galley>,
+    /// All of the name, if only a part of it is on screen and in `galley`.
+    full: Option<String>,
 }
 
 #[derive(Default)]
@@ -144,7 +146,7 @@ impl Row {
         }
     }
 
-    /// Lay out a text of this row, or take it from the last frame. `slot` tells the texts of a row apart.
+    /// Lay out a text of this row, or take it from the last frame. `slot` tells the texts of a row apart; 0 is the name.
     pub fn text(&self, p: &Painter, slot: usize, t: Text) -> Arc<Galley> {
         let style = (t.font.clone(), t.color, t.width, t.rows, t.align);
         let mut slots = self.laid_out.borrow_mut();
@@ -161,9 +163,33 @@ impl Row {
         *slot = Some(LaidOut {
             style,
             mark,
+            full: None,
             galley: galley.clone(),
         });
         galley
+    }
+
+    /// The same for the name, which gives way in the middle. `true` = not all of it can be seen.
+    pub fn name(&self, p: &Painter, t: Text) -> (Arc<Galley>, bool) {
+        let style = (t.font.clone(), t.color, t.width, t.rows, t.align);
+        let mut slots = self.laid_out.borrow_mut();
+        if let Some(old) = &slots[0]
+            && old.style == style
+            && old.mark == t.mark
+            && old.full.as_deref().unwrap_or(&old.galley.job.text) == t.text
+        {
+            return (old.galley.clone(), old.full.is_some());
+        }
+        let text = t.text;
+        let mark = t.mark.clone();
+        let (galley, cut_off) = paint::name(p, t);
+        slots[0] = Some(LaidOut {
+            style,
+            mark,
+            full: cut_off.then(|| text.to_owned()),
+            galley: galley.clone(),
+        });
+        (galley, cut_off)
     }
 
     /// Size of a file as shown in Tiles and Content.

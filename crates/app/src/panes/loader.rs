@@ -12,6 +12,7 @@ use fx_core::{CancelToken, Entry, Location};
 use fx_fs::search::SearchOptions;
 use fx_fs::watch::{DirWatcher, WatchEvent};
 use fx_shell::{places, system};
+use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io;
@@ -216,6 +217,7 @@ struct Collector<'a> {
     tx: &'a Sender<Msg>,
     wake: &'a Wake,
     cancel: &'a CancelToken,
+    late: Option<&'a LateWake>,
     stage: Stage,
     last: Instant,
     interval: Duration,
@@ -224,7 +226,8 @@ struct Collector<'a> {
 impl Collector<'_> {
     fn add(&mut self, batch: Vec<Entry>) {
         self.acc.extend(batch);
-        if self.acc.is_empty() {
+        // Without a window, sorting a part of the list only delays the whole.
+        if self.acc.is_empty() || self.late.is_some_and(|l| !l.is_connected()) {
             return;
         }
         match self.stage {
@@ -286,6 +289,47 @@ pub struct Request {
     pub loc: Location,
     pub spec: ViewSpec,
     pub watch: Option<Sender<WatchEvent>>,
+    /// Set if nobody can look at results yet.
+    pub late: Option<LateWake>,
+}
+
+/// Wakes a user interface that does not exist yet when the work begins.
+#[derive(Clone, Default)]
+pub struct LateWake(Arc<Mutex<Bell>>);
+
+#[derive(Default)]
+struct Bell {
+    ui: Option<Wake>,
+    /// Somebody rang before there was one.
+    rung: bool,
+}
+
+impl LateWake {
+    pub fn wake(&self) -> Wake {
+        let bell = self.0.clone();
+        Arc::new(move || {
+            let mut bell = bell.lock();
+            bell.rung = true;
+            let ui = bell.ui.clone();
+            // It may do anything, so not while we hold the lock.
+            drop(bell);
+            if let Some(ui) = ui {
+                ui();
+            }
+        })
+    }
+    pub fn connect(&self, ui: Wake) {
+        let mut bell = self.0.lock();
+        bell.ui = Some(ui.clone());
+        let rung = bell.rung;
+        drop(bell);
+        if rung {
+            ui();
+        }
+    }
+    fn is_connected(&self) -> bool {
+        self.0.lock().ui.is_some()
+    }
 }
 
 pub fn start(req: Request, wake: Wake) -> Load {
@@ -309,6 +353,7 @@ pub fn start(req: Request, wake: Wake) -> Load {
             tx: &tx,
             wake: &wake,
             cancel: &cancel,
+            late: req.late.as_ref(),
             stage: Stage::Empty,
             last: Instant::now(),
             interval: Duration::from_millis(80),

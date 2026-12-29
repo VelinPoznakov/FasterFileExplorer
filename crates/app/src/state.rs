@@ -285,6 +285,23 @@ pub struct App {
     next_id: u64,
 }
 
+/// What to open, and the first listing if it is under way already.
+pub struct Startup {
+    locations: Vec<Location>,
+    first: Option<panes::First>,
+}
+
+impl Startup {
+    /// Before the window exists: creating it takes long enough to read a folder meanwhile.
+    pub fn begin(settings: &Settings, args: &[std::ffi::OsString]) -> Self {
+        let locations = chrome::initial_locations(settings, args);
+        let first = locations
+            .first()
+            .and_then(|loc| panes::First::begin(settings, loc));
+        Self { locations, first }
+    }
+}
+
 impl App {
     pub fn new(
         ctx: &egui::Context,
@@ -292,6 +309,20 @@ impl App {
         settings_file: Option<PathBuf>,
         hwnd: isize,
         args: Vec<std::ffi::OsString>,
+    ) -> Self {
+        let startup = Startup {
+            locations: chrome::initial_locations(&settings, &args),
+            first: None,
+        };
+        Self::start(ctx, settings, settings_file, hwnd, startup)
+    }
+
+    pub fn start(
+        ctx: &egui::Context,
+        settings: Settings,
+        settings_file: Option<PathBuf>,
+        hwnd: isize,
+        startup: Startup,
     ) -> Self {
         crate::native::keep_com_loaded();
         let wake = wake(ctx);
@@ -311,7 +342,8 @@ impl App {
             update_notice: None,
             next_id: 1,
         };
-        for loc in chrome::initial_locations(&app.settings, &args) {
+        app.panes.first = startup.first;
+        for loc in startup.locations {
             let tab = app.make_tab(loc);
             app.tabs.push(tab);
         }
@@ -352,7 +384,7 @@ impl App {
             searching: false,
             inner: panes::PaneInner::default(),
         };
-        panes::start_load(&self.ctx, &self.settings, &mut pane);
+        panes::start_load(&self.ctx, &self.settings, &mut self.panes, &mut pane);
         pane
     }
     pub fn push(&mut self, action: Action) {
@@ -388,6 +420,8 @@ impl App {
         {
             eprintln!("Could not save settings: {e}");
         }
+        // Less important, so it comes after the settings.
+        chrome::remember_at_exit(self);
     }
 }
 
