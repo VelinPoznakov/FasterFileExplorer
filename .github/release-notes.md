@@ -14,6 +14,21 @@ Faster File Explorer is a native desktop file manager for Windows 11, written in
 
 It does not update itself where you may not change files (for example in `Program Files`), on network drives and while it runs as administrator.
 
+## New: also
+- **Bulgarian.** The app follows the language of Windows; Settings has a switch
+- **Previews of videos and PDF files.** They are made by a separate process with very few rights, so a broken file cannot take the app down. The one for PDFs has no access to your files or the network
+- **Moving and copying many files is faster**, and large folders open a little sooner
+- Long names are shortened in the middle, so the end and the extension stay visible
+- A warning before a rename changes the kind of a file
+- "Open in Faster File Explorer" for the right-click menu of File Explorer (off by default, in Settings)
+- `/select,<file>` on the command line, zoom and the last tab are remembered, dates and sizes sort newest and largest first
+
+## Fixed
+- F5 and Refresh did nothing on Home, This PC and Network
+- In small windows the last entries of the menus could not be reached
+- Changing only upper and lower case in a name did nothing on USB sticks with exFAT
+- On drives that keep times in whole seconds (USB sticks with FAT or exFAT), a file that was saved twice within two seconds with the same length while the question "Replace?" was open could be replaced without asking again
+
 ## Please note
 This is a beta. Keep backups of important files.
 - Not tested yet: a second hard disk, network drives, files kept online only, administrator prompts, and automatic updates of a program that stands on a USB stick.
