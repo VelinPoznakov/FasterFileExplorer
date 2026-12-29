@@ -234,7 +234,8 @@ fn list(v: &mut View, ui: &mut Ui, rect: Rect) {
     .id_salt("list")
     .auto_shrink(false)
     .content_margin(egui::Margin::ZERO);
-    if let Some((x, y)) = scroll_target(v, &f) {
+    let target = scroll_target(v, &f);
+    if let Some((x, y)) = target {
         area = area.scroll_offset(vec2(x as f32, y as f32));
     }
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(view));
@@ -258,7 +259,20 @@ fn list(v: &mut View, ui: &mut Ui, rect: Rect) {
     });
     let offset = out.state.clamped_offset();
     if v.live {
-        v.pane.inner.offset = (f64::from(offset.x), f64::from(offset.y));
+        let (x, y) = (f64::from(offset.x), f64::from(offset.y));
+        let before = v.pane.inner.offset;
+        let main = |(x, y): (f64, f64)| if layout.horizontal { x } else { y };
+        let page = if layout.horizontal {
+            view.width()
+        } else {
+            view.height()
+        };
+        // Otherwise the list has become shorter, which is not the user's doing.
+        let still_possible = main(before) <= (layout.total - f64::from(page)).max(0.0) + 1.0;
+        if target.is_none() && still_possible && (main((x, y)) - main(before)).abs() > 0.5 {
+            v.pane.inner.user_moved();
+        }
+        v.pane.inner.offset = (x, y);
         v.pane.inner.body = Some(view);
     }
     if mode == ViewMode::Details {
@@ -434,6 +448,7 @@ fn items(v: &mut View, ui: &mut Ui, f: &Frame) {
             egui::WidgetInfo::selected(egui::accesskit::Role::ListItem, true, selected, &*e.name)
         });
         if v.live && wanted_click.is_some_and(|w| w == item.id.accesskit_id()) {
+            v.pane.inner.new_selection();
             v.pane.selection.select_only(idx);
             super::util::recount(v.pane);
         }

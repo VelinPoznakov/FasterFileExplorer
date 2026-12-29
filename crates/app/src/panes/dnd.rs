@@ -349,7 +349,16 @@ fn hand_over(app: &mut App) {
     app.panes.dnd.events.lock().clear();
     match result {
         Ok(DragResult::ReturnedToWindow) => return,
-        Ok(DragResult::Dropped(_)) => ops::touch_paths(app, paths.iter()),
+        Ok(DragResult::Dropped(action)) => {
+            if action == DropAction::Move {
+                // Done by another program, which alone can take it back.
+                app.undo.barrier(format!(
+                    "Move {} to another program",
+                    super::transfer::what(&paths)
+                ));
+            }
+            ops::touch_paths(app, paths.iter());
+        }
         Ok(DragResult::Cancelled) => {}
         Err(e) => app.push(Action::Toast {
             text: format!("Dragging failed: {e}"),

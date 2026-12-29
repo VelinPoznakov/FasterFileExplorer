@@ -1,18 +1,42 @@
 use crate::location::identity;
 use crate::ops::{OpOutcome, OpRecord, OpRequest};
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const MAX_ENTRIES: usize = 100;
+
+/// Facts that tell whether an item is still what an operation left behind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stamp {
+    pub is_dir: bool,
+    pub size: u64,
+    /// FILETIME; 0 for folders, whose time also changes for reasons that don't matter here.
+    pub modified: u64,
+    /// Folders: digest of what they contain (possibly only of the first few thousand items).
+    pub contents: u64,
+}
+
+/// `None`: there was nothing at this path.
+pub type Stamps = Vec<(PathBuf, Option<Stamp>)>;
 
 /// Only the side that matches the stack the entry came from carries work: `undo` after `pop_undo`, `redo` after
 /// `pop_redo`. The other one is an empty batch, because its real content is known only once this side has run.
 #[derive(Clone, Debug)]
 pub struct UndoEntry {
+    /// Never used twice. Labels are not unique: two operations are often called the same.
+    pub id: u64,
     /// "Rename", "Move 3 items", ...
     pub label: String,
     pub undo: OpRequest,
     pub redo: OpRequest,
+    /// The operation can't be undone at all. The entry only keeps Ctrl+Z from reaching for something older unnoticed.
+    pub barrier: bool,
+    /// Items of the operation that can't be brought back (replaced, merged or deleted for good).
+    pub lost: usize,
+    /// State of the `at_risk` paths when the operation had ended. `None`: still being collected.
+    pub stamps: Option<Stamps>,
+    /// Has been tried and achieved nothing.
+    pub failed: bool,
 }
 
 /// Bounded undo/redo stacks (100 entries).
@@ -20,6 +44,107 @@ pub struct UndoEntry {
 pub struct UndoStack {
     undo: Vec<UndoEntry>,
     redo: Vec<UndoEntry>,
+    last_id: u64,
+    changes: u64,
+}
+
+/// Items that this request recycles or moves away from where they are.
+pub fn at_risk(request: &OpRequest) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    visit(request, &mut |step| match step {
+        OpRequest::Delete { paths, .. } => out.extend(paths.iter().cloned()),
+        OpRequest::MoveExact { pairs } => out.extend(pairs.iter().map(|(from, _)| from.clone())),
+        _ => {}
+    });
+    out
+}
+
+fn visit<'a>(request: &'a OpRequest, f: &mut dyn FnMut(&'a OpRequest)) {
+    match request {
+        OpRequest::Batch(steps) => steps.iter().for_each(|s| visit(s, f)),
+        other => f(other),
+    }
+}
+
+/// Every path that an undo or redo request reads or writes.
+fn paths_of(request: &OpRequest) -> Vec<&Path> {
+    let mut out: Vec<&Path> = Vec::new();
+    visit(request, &mut |step| match step {
+        OpRequest::Delete { paths, .. } => out.extend(paths.iter().map(PathBuf::as_path)),
+        OpRequest::MoveExact { pairs } | OpRequest::Restore { items: pairs } => {
+            out.extend(pairs.iter().flat_map(|(a, b)| [a.as_path(), b.as_path()]));
+        }
+        _ => {}
+    });
+    out
+}
+
+/// Places whose former content is gone for good.
+struct Destroyed {
+    exact: HashSet<Vec<u8>>,
+    /// Their ancestors.
+    above: HashSet<Vec<u8>>,
+}
+
+impl Destroyed {
+    fn by(outcome: &OpOutcome) -> Self {
+        let mut all = Self {
+            exact: HashSet::new(),
+            above: HashSet::new(),
+        };
+        for record in &outcome.records {
+            match record {
+                OpRecord::Copied {
+                    to, replaced: true, ..
+                } => all.add(to),
+                // The source is gone as well, and there is no way back to it.
+                OpRecord::Moved {
+                    from,
+                    to,
+                    replaced: true,
+                } => {
+                    all.add(from);
+                    all.add(to);
+                }
+                OpRecord::DeletedForever { path } => all.add(path),
+                _ => {}
+            }
+        }
+        all
+    }
+    fn add(&mut self, path: &Path) {
+        let key = flat_key(path);
+        for end in prefixes(&key) {
+            self.above.insert(key[..end].to_vec());
+        }
+        self.exact.insert(key);
+    }
+    /// Is this place one of them, inside one of them, or around one of them?
+    fn concerns(&self, path: &Path) -> bool {
+        let key = flat_key(path);
+        self.above.contains(&key)
+            || self.exact.contains(&key)
+            || prefixes(&key).any(|end| self.exact.contains(&key[..end]))
+    }
+}
+
+/// Components, each closed by a zero byte (which no name can contain).
+fn flat_key(path: &Path) -> Vec<u8> {
+    let mut key = Vec::new();
+    for component in identity(path) {
+        key.extend(component);
+        key.push(0);
+    }
+    key
+}
+
+/// Lengths of the keys of all real ancestors.
+fn prefixes(key: &[u8]) -> impl Iterator<Item = usize> + '_ {
+    key.iter()
+        .enumerate()
+        .filter(|(_, b)| **b == 0)
+        .map(|(i, _)| i + 1)
+        .filter(|&end| end < key.len())
 }
 
 /// Derive the inverse of what actually happened. Rules:
@@ -96,45 +221,93 @@ pub fn invert(outcome: &OpOutcome) -> Option<OpRequest> {
 
 impl UndoStack {
     /// Record a finished user operation (clears redo). An operation that changed nothing leaves both stacks alone.
-    pub fn push(&mut self, label: String, outcome: &OpOutcome) {
+    /// Older entries that reach into places whose content was replaced or destroyed are dropped: they would now act on
+    /// something else. Returns the id of the new entry if the operation can be undone, at least in part.
+    pub fn push(&mut self, label: String, outcome: &OpOutcome) -> Option<u64> {
         if outcome.records.is_empty() {
-            return;
+            return None;
         }
+        self.changes += 1;
         self.redo.clear();
-        self.redone(label, outcome);
+        let destroyed = Destroyed::by(outcome);
+        if !destroyed.exact.is_empty() {
+            self.undo
+                .retain(|e| !paths_of(&e.undo).iter().any(|p| destroyed.concerns(p)));
+        }
+        let id = self.redone(label.clone(), outcome);
+        if id.is_none() {
+            self.barrier(label);
+        }
+        id
+    }
+    /// Grows with every new operation, but not with undo and redo. An entry that was taken out must not come back, nor be
+    /// carried out, when this has changed in the meantime: it would be out of turn.
+    pub fn changes(&self) -> u64 {
+        self.changes
+    }
+    /// Something was done that can't be undone. The next Ctrl+Z says so instead of undoing something older.
+    pub fn barrier(&mut self, label: String) {
+        self.changes += 1;
+        self.redo.clear();
+        let entry = UndoEntry {
+            barrier: true,
+            stamps: Some(Vec::new()),
+            ..self.entry(label)
+        };
+        push_bounded(&mut self.undo, entry);
+    }
+    /// Nothing can be restored from the Recycle Bin any more.
+    pub fn bin_emptied(&mut self, label: String) {
+        self.undo.retain(|e| {
+            let mut restores = false;
+            visit(&e.undo, &mut |step| {
+                restores |= matches!(step, OpRequest::Restore { .. })
+            });
+            !restores
+        });
+        self.barrier(label);
+    }
+    fn entry(&mut self, label: String) -> UndoEntry {
+        self.last_id += 1;
+        UndoEntry {
+            id: self.last_id,
+            label,
+            undo: nothing(),
+            redo: nothing(),
+            barrier: false,
+            lost: 0,
+            stamps: None,
+            failed: false,
+        }
     }
     /// Take the request to run for Ctrl+Z. After it finishes call `undone` with its real outcome.
     pub fn pop_undo(&mut self) -> Option<UndoEntry> {
         self.undo.pop()
     }
     /// The undo ran: derive the redo step from its actual outcome (paths, e.g. in the Recycle Bin, differ every time).
-    pub fn undone(&mut self, label: String, outcome: &OpOutcome) {
-        if let Some(redo) = invert(outcome) {
-            push_bounded(
-                &mut self.redo,
-                UndoEntry {
-                    label,
-                    undo: nothing(),
-                    redo,
-                },
-            );
-        }
+    /// Returns the id of the redo entry.
+    pub fn undone(&mut self, label: String, outcome: &OpOutcome) -> Option<u64> {
+        let redo = invert(outcome)?;
+        let entry = UndoEntry {
+            redo,
+            ..self.entry(label)
+        };
+        push_bounded(&mut self.redo, entry);
+        Some(self.last_id)
     }
     pub fn pop_redo(&mut self) -> Option<UndoEntry> {
         self.redo.pop()
     }
-    /// The redo ran: put its inverse back on the undo stack, keeping the remaining redo entries.
-    pub fn redone(&mut self, label: String, outcome: &OpOutcome) {
-        if let Some(undo) = invert(outcome) {
-            push_bounded(
-                &mut self.undo,
-                UndoEntry {
-                    label,
-                    undo,
-                    redo: nothing(),
-                },
-            );
-        }
+    /// The redo ran: put its inverse back on the undo stack, keeping the remaining redo entries. Returns the id of the entry.
+    pub fn redone(&mut self, label: String, outcome: &OpOutcome) -> Option<u64> {
+        let undo = invert(outcome)?;
+        let entry = UndoEntry {
+            undo,
+            lost: lost(outcome),
+            ..self.entry(label)
+        };
+        push_bounded(&mut self.undo, entry);
+        Some(self.last_id)
     }
     /// Put back an entry from `pop_undo` whose request achieved nothing (cancelled or failed), so it can be retried.
     pub fn restore_undo(&mut self, entry: UndoEntry) {
@@ -144,12 +317,45 @@ impl UndoStack {
     pub fn restore_redo(&mut self, entry: UndoEntry) {
         push_bounded(&mut self.redo, entry);
     }
+    /// The `at_risk` paths of an entry that still needs its stamps.
+    pub fn to_stamp(&self, id: u64) -> Option<Vec<PathBuf>> {
+        let undo = self.undo.iter().find(|e| e.id == id).map(|e| &e.undo);
+        undo.or_else(|| self.redo.iter().find(|e| e.id == id).map(|e| &e.redo))
+            .map(at_risk)
+    }
+    pub fn set_stamps(&mut self, id: u64, stamps: Stamps) {
+        if let Some(e) = self
+            .undo
+            .iter_mut()
+            .chain(&mut self.redo)
+            .find(|e| e.id == id)
+        {
+            e.stamps = Some(stamps);
+        }
+    }
     pub fn undo_label(&self) -> Option<&str> {
         self.undo.last().map(|e| e.label.as_str())
     }
     pub fn redo_label(&self) -> Option<&str> {
         self.redo.last().map(|e| e.label.as_str())
     }
+    /// The operation that Ctrl+Z would undo now. `None` also if the newest one can't be undone.
+    pub fn undo_id(&self) -> Option<u64> {
+        self.undo.last().filter(|e| !e.barrier).map(|e| e.id)
+    }
+}
+
+/// Number of items an undo can't bring back.
+fn lost(outcome: &OpOutcome) -> usize {
+    let gone = |r: &&OpRecord| {
+        matches!(
+            r,
+            OpRecord::Copied { replaced: true, .. }
+                | OpRecord::Moved { replaced: true, .. }
+                | OpRecord::DeletedForever { .. }
+        )
+    };
+    outcome.records.iter().filter(gone).count()
 }
 
 fn nothing() -> OpRequest {
@@ -167,7 +373,6 @@ fn push_bounded(stack: &mut Vec<UndoEntry>, entry: UndoEntry) {
 mod tests {
     use super::*;
     use crate::testutil::Rng;
-    use std::path::PathBuf;
 
     fn p(s: &str) -> PathBuf {
         Path::new(r"C:\t").join(s)
@@ -440,8 +645,116 @@ mod tests {
         );
         assert_eq!(
             (stack.undo_label(), stack.redo_label()),
-            (Some("New folder"), None)
+            (Some("Delete"), None)
         );
+        assert_eq!(stack.undo_id(), None);
+        assert!(
+            stack.pop_undo().unwrap().barrier,
+            "says that it can't be undone"
+        );
+        assert_eq!(
+            stack.undo_label(),
+            Some("New folder"),
+            "unrelated, so still there"
+        );
+    }
+
+    #[test]
+    fn older_entries_never_act_on_other_content() {
+        let old = |records| {
+            let mut stack = UndoStack::default();
+            stack.push("old".into(), &outcome(records));
+            stack
+        };
+        let survives = |old_records: Vec<OpRecord>, new: OpRecord| {
+            let mut stack = old(old_records);
+            stack.push("new".into(), &outcome(vec![new]));
+            stack.undo.iter().any(|e| e.label == "old")
+        };
+        let gone = |s: &str| OpRecord::DeletedForever { path: p(s) };
+        // Merged: the folder now holds files of both.
+        assert!(!survives(
+            vec![moved(r"a\F", r"dest\F", false)],
+            moved(r"b\F", r"DEST\f", true)
+        ));
+        // Renamed a -> x, then x was replaced.
+        assert!(!survives(
+            vec![renamed("a", "x")],
+            moved(r"in\x", "x", true)
+        ));
+        // The place an item would go back to counts as well, and so does the way of a replacing item.
+        assert!(!survives(vec![renamed("a", "x")], gone("A")));
+        assert!(!survives(
+            vec![OpRecord::Created { path: p("c") }],
+            moved("c", "z", true)
+        ));
+        // Inside and around.
+        assert!(!survives(vec![renamed(r"d\a", r"d\b")], gone("d")));
+        assert!(!survives(
+            vec![OpRecord::Created { path: p("d") }],
+            gone(r"d\e\f")
+        ));
+        let recycled = |s: &str| OpRecord::Recycled {
+            original: p(s),
+            physical: p(r"bin\$R1"),
+        };
+        assert!(!survives(vec![recycled("q")], gone(r"bin\$R1")));
+        // Similar names are something else.
+        assert!(survives(vec![renamed("ab", "cd")], gone("a")));
+        assert!(survives(vec![renamed(r"d\a", r"d\b")], gone(r"d\c")));
+        // An operation that can be undone itself does not hurt older ones.
+        assert!(survives(vec![renamed("a", "x")], renamed("x", "y")));
+    }
+
+    #[test]
+    fn partly_undoable() {
+        let mut stack = UndoStack::default();
+        let records = vec![moved("a", "x", true), moved("b", "y", false)];
+        let id = stack
+            .push("Move 2 items".into(), &outcome(records))
+            .unwrap();
+        assert_eq!(stack.undo_id(), Some(id));
+        assert_eq!(stack.to_stamp(id), Some(vec![p("y")]));
+        stack.set_stamps(id, vec![(p("y"), None)]);
+        let entry = stack.pop_undo().unwrap();
+        assert_eq!(
+            (entry.lost, entry.barrier, entry.stamps.is_some()),
+            (1, false, true)
+        );
+    }
+
+    #[test]
+    fn empty_recycle_bin_is_the_end_of_restoring() {
+        let mut stack = UndoStack::default();
+        stack.push("Rename".into(), &outcome(vec![renamed("a", "b")]));
+        let recycled = OpRecord::Recycled {
+            original: p("q"),
+            physical: p("$R1"),
+        };
+        stack.push("Delete q".into(), &outcome(vec![recycled]));
+        stack.bin_emptied("Empty Recycle Bin".into());
+        assert!(stack.pop_undo().unwrap().barrier);
+        assert_eq!(stack.undo_label(), Some("Rename"));
+    }
+
+    #[test]
+    fn ids_tell_equal_labels_apart() {
+        let mut stack = UndoStack::default();
+        let made = |s: &str| outcome(vec![OpRecord::Created { path: p(s) }]);
+        let first = stack.push("Copy r.docx".into(), &made("a"));
+        let second = stack.push("Copy r.docx".into(), &made("b"));
+        assert_ne!(first, second);
+        assert_eq!(stack.undo_id(), second);
+        // The newest can't be undone: a button that belongs to the older one must not work now.
+        stack.push(
+            "Copy r.docx".into(),
+            &outcome(vec![OpRecord::Copied {
+                from: p("s"),
+                to: p("t"),
+                replaced: true,
+            }]),
+        );
+        assert_eq!(stack.undo_id(), None);
     }
 
     #[test]

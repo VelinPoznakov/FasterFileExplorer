@@ -5,12 +5,12 @@ use super::ops::{self, Kind, OpInner, background, toast, try_in_background};
 use super::pool;
 use super::transfer::{self, Transfer, archive_selection, target_folder, what};
 use super::util::{pos_of, recount};
-use super::{PanesState, Then, details, input, merge, nav, rename, sync};
+use super::{PanesState, Then, details, input, merge, nav, rename, sync, temps, undoing};
 use crate::state::{App, LoadState, Pane};
 use crate::{Action, chrome};
 use eframe::egui;
 use fx_core::Location;
-use fx_core::entry::ATTR_HIDDEN;
+use fx_core::entry::{ATTR_HIDDEN, ATTR_READONLY};
 use fx_core::ops::{OpRecord, OpRequest};
 use fx_core::rename::unique_name;
 use fx_core::settings::Settings;
@@ -28,6 +28,14 @@ pub fn handle(ctx: &egui::Context, app: &mut App, action: Action) -> Option<Acti
     if pane.inner.all && pane.inner.load.is_some() && uses_selection(&action) {
         pane.inner.deferred.push(action);
         return None;
+    }
+    // What a menu, a dialog or this action is about must stay what it is.
+    let menu = matches!(
+        action,
+        Action::ContextMenu { .. } | Action::NativeMenu { .. } | Action::ShowPalette
+    );
+    if menu || uses_selection(&action) || matches!(action, Action::SetFilter(_)) {
+        pane.inner.user_moved();
     }
     match action {
         Action::Navigate(loc) => nav::navigate(ctx, app, id, loc),
@@ -77,33 +85,22 @@ pub fn handle(ctx: &egui::Context, app: &mut App, action: Action) -> Option<Acti
         Action::RestoreSelection => restore(app, false),
         Action::RestoreAll => restore(app, true),
         Action::EmptyRecycleBinConfirmed => {
-            ops::start(
-                app,
-                "Empty Recycle Bin".into(),
-                OpRequest::EmptyRecycleBin,
-                OpInner::default(),
-            );
+            let label = "Empty Recycle Bin".to_owned();
+            let then: ops::Finish = Box::new(|app, outcome| {
+                if outcome.errors.is_empty() && !outcome.aborted {
+                    app.undo.bin_emptied("Empty Recycle Bin".into());
+                }
+            });
+            let inner = OpInner {
+                then: Some(then),
+                ..Default::default()
+            };
+            ops::start(app, label, OpRequest::EmptyRecycleBin, inner);
         }
-        Action::Undo => {
-            if let Some(e) = app.undo.pop_undo() {
-                let inner = OpInner {
-                    kind: Kind::Undo,
-                    entry: Some(e.clone()),
-                    ..OpInner::for_pane(id)
-                };
-                ops::start(app, e.label, e.undo, inner);
-            }
-        }
-        Action::Redo => {
-            if let Some(e) = app.undo.pop_redo() {
-                let inner = OpInner {
-                    kind: Kind::Redo,
-                    entry: Some(e.clone()),
-                    ..OpInner::for_pane(id)
-                };
-                ops::start(app, e.label, e.redo, inner);
-            }
-        }
+        Action::Undo => undoing::request(app, false, None),
+        Action::UndoOperation(id) => undoing::request(app, false, Some(id)),
+        Action::UndoConfirmed(yes) => undoing::answer(app, yes),
+        Action::Redo => undoing::request(app, true, None),
         Action::RunOp { label, request } => ops::start(app, label, request, OpInner::for_pane(id)),
         Action::SelectAll => {
             let pane = app.pane_mut();
@@ -253,23 +250,24 @@ fn open_path(app: &mut App, pane: u64, path: PathBuf) {
     });
 }
 
-/// Programs can't read inside a .zip: open a temporary copy, as Explorer does.
+/// Programs can't read inside a .zip: open a temporary copy. Changes to it would never get back into the archive, so it is
+/// read-only, and the user is told.
 fn open_from_archive(app: &mut App, zip: PathBuf, item: String) {
     background(app, move || {
-        let unique = format!("{}-{}", std::process::id(), fx_core::format::now_filetime());
-        let dir = std::env::temp_dir().join("FasterFileExplorer").join(unique);
-        if let Err(e) = std::fs::create_dir_all(&dir) {
-            return Some(Box::new(move |_, app| {
-                app.push(toast(format!("Could not create a temporary folder: {e}")))
-            }));
-        }
+        let dir = match temps::create(&temps::base()) {
+            Ok(dir) => dir,
+            Err(e) => {
+                let text = format!("Could not create a temporary folder: {e}");
+                return Some(Box::new(move |_, app| app.push(toast(text))));
+            }
+        };
         Some(Box::new(move |_, app| {
+            app.panes.temps.add(dir.clone());
             let label = format!("Open {}", item.rsplit('/').next().unwrap_or(&item));
-            let then = Box::new(|app: &mut App, outcome: &fx_core::ops::OpOutcome| {
+            let archive = what(&[&zip]);
+            let then: ops::Finish = Box::new(move |app, outcome| {
                 if let Some(OpRecord::Created { path }) = outcome.records.first() {
-                    let path = path.clone();
-                    let open = app.panes.engine.open.clone();
-                    try_in_background(app, move || open(&path));
+                    open_read_only(app, path.clone(), archive);
                 }
             });
             let inner = OpInner {
@@ -277,16 +275,40 @@ fn open_from_archive(app: &mut App, zip: PathBuf, item: String) {
                 then: Some(then),
                 ..Default::default()
             };
+            let entries = Some(vec![item]);
             ops::start(
                 app,
                 label,
                 OpRequest::Extract {
                     zip,
                     dest_dir: dir,
-                    entries: Some(vec![item]),
+                    entries,
                 },
                 inner,
             );
+        }))
+    });
+}
+
+fn open_read_only(app: &App, path: PathBuf, archive: String) {
+    let open = app.panes.engine.open.clone();
+    background(app, move || {
+        if let Err(e) = launch::set_attributes(&path, ATTR_READONLY, 0) {
+            // Better not at all than a copy in which work gets lost.
+            let text = format!("Could not open a read-only copy from {archive}: {e}");
+            return Some(Box::new(move |_, app| app.push(toast(text))));
+        }
+        let result = open(&path);
+        Some(Box::new(move |_, app| {
+            app.push(match result {
+                Ok(()) => Action::Toast {
+                    text: format!(
+                        "Opened a read-only copy from {archive}. Extract it to make changes."
+                    ),
+                    error: false,
+                },
+                Err(e) => toast(e),
+            });
         }))
     });
 }
@@ -715,10 +737,10 @@ fn toggle_hidden(app: &mut App) {
         .iter()
         .filter_map(|i| pane.entries.get(i as usize))
         .all(|e| e.is_hidden());
-    let (set, clear) = if all_hidden {
-        (0, ATTR_HIDDEN)
+    let (set, clear, verb) = if all_hidden {
+        (0, ATTR_HIDDEN, "Show")
     } else {
-        (ATTR_HIDDEN, 0)
+        (ATTR_HIDDEN, 0, "Hide")
     };
     background(app, move || {
         let error = paths
@@ -727,8 +749,9 @@ fn toggle_hidden(app: &mut App) {
             .next();
         Some(Box::new(move |_, app| {
             ops::touch_paths(app, paths.iter());
-            if let Some(e) = error {
-                app.push(toast(e));
+            match error {
+                Some(e) => app.push(toast(e)),
+                None => app.undo.barrier(format!("{verb} {}", what(&paths))),
             }
         }))
     });

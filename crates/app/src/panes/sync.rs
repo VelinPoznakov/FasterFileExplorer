@@ -71,6 +71,7 @@ pub fn start_load(ctx: &egui::Context, settings: &Settings, pane: &mut Pane) {
         places: old.places,
         restore: old.restore,
         select_after: old.select_after,
+        moves: old.moves + 1,
         shown: Some(nav::source_of(&loc)),
         offset: (0.0, 0.0),
         scroll_to: Some((0.0, 0.0)),
@@ -129,7 +130,8 @@ fn view_changed(pane: &mut Pane, spec: ViewSpec) {
     recount(pane);
 }
 
-pub fn pump(ctx: &egui::Context, app: &mut App) {
+/// `hold`: new entries and views have to wait, see `acting`.
+pub fn pump(ctx: &egui::Context, app: &mut App, hold: bool) {
     let focused = ctx.input(|i| {
         i.events
             .iter()
@@ -160,8 +162,10 @@ pub fn pump(ctx: &egui::Context, app: &mut App) {
                 panes.sizes.forget_requests();
             }
             p.watch_events();
-            p.load();
-            p.job();
+            if !hold {
+                p.load();
+                p.job();
+            }
             p.next_job();
         }
     }

@@ -15,8 +15,8 @@ struct Toast {
     id: u64,
     text: String,
     error: bool,
-    /// Offers "Undo" as long as this is still the newest undoable operation.
-    undo: Option<String>,
+    /// Offers "Undo" as long as this operation is still the one that Ctrl+Z would undo.
+    undo: Option<u64>,
     /// egui time; set when first shown.
     until: Option<f64>,
 }
@@ -28,7 +28,7 @@ pub struct Toasts {
 }
 
 impl Toasts {
-    pub fn add(&mut self, text: String, error: bool, undo: Option<String>) {
+    pub fn add(&mut self, text: String, error: bool, undo: Option<u64>) {
         // The same message again only restarts its time.
         self.list.retain(|t| t.text != text);
         self.next += 1;
@@ -50,7 +50,13 @@ impl Toasts {
 }
 
 /// Tell the user how an operation ended. Successful small steps that are visible anyway stay silent.
-pub fn op_finished(app: &mut App, label: &str, outcome: &OpOutcome, was_undo: bool) {
+pub fn op_finished(
+    app: &mut App,
+    label: &str,
+    outcome: &OpOutcome,
+    was_undo: bool,
+    undo: Option<u64>,
+) {
     let done = outcome.records.len();
     if !outcome.errors.is_empty() {
         let n = super::statusbar::plural(outcome.errors.len(), "problem", "problems");
@@ -62,11 +68,9 @@ pub fn op_finished(app: &mut App, label: &str, outcome: &OpOutcome, was_undo: bo
         };
         show_errors(app, text, &outcome.errors);
     } else if outcome.aborted {
-        app.chrome.toasts.add(
-            format!("{label} cancelled"),
-            false,
-            undo_for(app, label, done, was_undo),
-        );
+        app.chrome
+            .toasts
+            .add(format!("{label} cancelled"), false, undo);
     } else if was_undo {
         app.chrome
             .toasts
@@ -75,16 +79,10 @@ pub fn op_finished(app: &mut App, label: &str, outcome: &OpOutcome, was_undo: bo
         outcome.records.as_slice(),
         [] | [OpRecord::Renamed { .. } | OpRecord::Created { .. }]
     ) {
-        app.chrome.toasts.add(
-            format!("{label} finished"),
-            false,
-            undo_for(app, label, done, was_undo),
-        );
+        app.chrome
+            .toasts
+            .add(format!("{label} finished"), false, undo);
     }
-}
-
-fn undo_for(app: &App, label: &str, done: usize, was_undo: bool) -> Option<String> {
-    (done > 0 && !was_undo && app.undo.undo_label() == Some(label)).then(|| label.to_owned())
 }
 
 fn show_errors(app: &mut App, title: String, errors: &[OpError]) {
@@ -106,7 +104,7 @@ pub fn show(ui: &Ui, app: &mut App) {
     let t = app.chrome.theme;
     let now = ui.input(|i| i.time);
     let mut list = std::mem::take(&mut app.chrome.toasts.list);
-    let undo_label = app.undo.undo_label().map(str::to_owned);
+    let newest = app.undo.undo_id();
     let mut hovered = false;
     let mut next: Option<f64> = None;
     // In the middle, clear of the operations panel unless the window is too narrow for both.
@@ -127,7 +125,7 @@ pub fn show(ui: &Ui, app: &mut App) {
             // Newest on top: the older ones keep their place.
             let mut gone = Vec::new();
             for toast in list.iter().rev() {
-                if card(ui, app, &t, toast, width, undo_label.as_deref()) {
+                if card(ui, app, &t, toast, width, newest) {
                     gone.push(toast.id);
                 }
             }
@@ -168,7 +166,7 @@ fn card(
     t: &Theme,
     toast: &Toast,
     width: f32,
-    undo_label: Option<&str>,
+    newest: Option<u64>,
 ) -> bool {
     let mut remove = false;
     let frame = egui::Frame::new()
@@ -192,8 +190,8 @@ fn card(
                     (Icon::Check, t.accent)
                 };
                 icons::paint(ui.painter(), rect.center(), icon, 14.0, color);
-                let can_undo = toast.undo.is_some() && toast.undo.as_deref() == undo_label;
-                let reserve = 34.0 + if can_undo { 70.0 } else { 0.0 };
+                let undo = toast.undo.filter(|id| newest == Some(*id));
+                let reserve = 34.0 + if undo.is_some() { 70.0 } else { 0.0 };
                 ui.scope(|ui| {
                     ui.set_max_width((ui.available_width() - reserve).max(60.0));
                     ui.add(egui::Label::new(toast.text.as_str()).wrap());
@@ -206,11 +204,11 @@ fn card(
                     {
                         remove = true;
                     }
-                    if can_undo {
-                        let undo = ui.button("Undo");
-                        widgets::note_focus(&undo);
-                        if undo.clicked() {
-                            app.push(Action::Undo);
+                    if let Some(id) = undo {
+                        let button = ui.button("Undo");
+                        widgets::note_focus(&button);
+                        if button.clicked() {
+                            app.push(Action::UndoOperation(id));
                             remove = true;
                         }
                     }

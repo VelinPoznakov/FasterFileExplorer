@@ -1,7 +1,7 @@
 //! Running file operations and everything that has to happen when one is finished.
 use super::loader::Pending;
 use super::util::paced_wake;
-use super::{Then, merge, pool, rename, sync};
+use super::{Then, merge, pool, rename, sync, undoing};
 use crate::Action;
 use crate::state::{App, RunningOp};
 use crossbeam_channel::TryRecvError;
@@ -59,9 +59,11 @@ pub struct OpInner {
     pub(super) then: Option<Finish>,
     /// What an undo or redo was asked to do.
     pub(super) entry: Option<UndoEntry>,
+    /// `PaneInner::moves` of every pane when the operation was started.
+    pub(super) moves: Vec<(u64, u64)>,
 }
 
-type Finish = Box<dyn FnOnce(&mut App, &OpOutcome) + Send>;
+pub(super) type Finish = Box<dyn FnOnce(&mut App, &OpOutcome) + Send>;
 
 impl OpInner {
     pub fn for_pane(id: u64) -> Self {
@@ -72,8 +74,10 @@ impl OpInner {
     }
 }
 
-pub fn start(app: &mut App, label: String, request: OpRequest, inner: OpInner) {
+pub fn start(app: &mut App, label: String, request: OpRequest, mut inner: OpInner) {
     expect_renames(app, &request);
+    let panes = app.tabs.iter().flat_map(|t| &t.panes);
+    inner.moves = panes.map(|p| (p.id, p.inner.moves)).collect();
     let wake = paced_wake(&app.ctx);
     let handle = match request {
         OpRequest::Compress { sources, zip } => fx_fs::archive::start_compress(sources, zip, wake),
@@ -173,31 +177,56 @@ fn finish(app: &mut App, op: RunningOp, outcome: OpOutcome) {
     let RunningOp {
         label, mut inner, ..
     } = op;
-    match inner.kind {
-        Kind::Normal => app.undo.push(label.clone(), &outcome),
+    let entry = inner.entry.take();
+    // Where the toast's "Undo" leads; the new entry on either stack still has to learn what it is about.
+    let (mut undo, mut new) = (None, None);
+    match (inner.kind, entry) {
+        (Kind::Normal, _) => {
+            undo = app.undo.push(label.clone(), &outcome);
+            new = undo;
+        }
         // What was done can be reversed again; what was not can be tried again.
-        Kind::Undo => {
-            app.undo.undone(label.clone(), &outcome);
-            if let Some(undo) = inner.entry.take().and_then(|e| remaining(e.undo, &outcome)) {
-                app.undo.restore_undo(UndoEntry {
-                    label: label.clone(),
-                    undo,
-                    redo: OpRequest::Batch(Vec::new()),
-                });
+        (Kind::Undo, entry) => {
+            // Redoing this after a newer operation would be out of turn.
+            if !undoing::overtaken(app) {
+                new = app.undo.undone(label.clone(), &outcome);
+            }
+            if let Some(entry) = entry {
+                if !outcome.records.is_empty() {
+                    undoing::report_lost(app, &label, entry.lost);
+                }
+                if let Some(rest) = remaining(entry.undo.clone(), &outcome) {
+                    try_again(
+                        app,
+                        UndoEntry {
+                            undo: rest,
+                            ..entry
+                        },
+                        false,
+                        &outcome,
+                    );
+                }
             }
         }
-        Kind::Redo => {
-            app.undo.redone(label.clone(), &outcome);
-            if let Some(redo) = inner.entry.take().and_then(|e| remaining(e.redo, &outcome)) {
-                app.undo.restore_redo(UndoEntry {
-                    label: label.clone(),
-                    undo: OpRequest::Batch(Vec::new()),
-                    redo,
-                });
+        (Kind::Redo, entry) => {
+            new = app.undo.redone(label.clone(), &outcome);
+            if let Some(entry) = entry
+                && let Some(rest) = remaining(entry.redo.clone(), &outcome)
+            {
+                try_again(
+                    app,
+                    UndoEntry {
+                        redo: rest,
+                        ..entry
+                    },
+                    true,
+                    &outcome,
+                );
             }
         }
-        Kind::Quiet => {}
+        (Kind::Quiet, _) => {}
     }
+    undoing::stamp(app, new);
     if inner.cut && !outcome.records.is_empty() {
         fx_shell::clipboard::finish_cut();
         app.panes.cut = None;
@@ -224,8 +253,27 @@ fn finish(app: &mut App, op: RunningOp, outcome: OpOutcome) {
             label,
             outcome,
             was_undo: inner.kind == Kind::Undo,
+            undo,
         });
     }
+    if matches!(inner.kind, Kind::Undo | Kind::Redo) {
+        undoing::finished(app);
+    }
+}
+
+/// An undo or redo was cancelled or failed. If trying again does not help either, it must not block the way to older ones.
+fn try_again(app: &mut App, mut entry: UndoEntry, redo: bool, outcome: &OpOutcome) {
+    let useless = outcome.records.is_empty() && !outcome.aborted;
+    if useless && entry.failed {
+        let text = format!(
+            "“{}” has been given up and removed from the list.",
+            entry.label
+        );
+        app.push(toast(text));
+        return;
+    }
+    entry.failed = useless;
+    undoing::put_back(app, entry, redo);
 }
 
 /// Select what was created, in the pane that asked for it and in the panes on screen (e.g. the target of a drop).
@@ -239,6 +287,11 @@ fn select_new(app: &mut App, outcome: &OpOutcome, inner: &OpInner) {
     for (t, tab) in app.tabs.iter_mut().enumerate() {
         for pane in &mut tab.panes {
             if pane.id != origin && t != active {
+                continue;
+            }
+            // The user has turned to something else: keys pressed now are meant for that.
+            let untouched = inner.moves.contains(&(pane.id, pane.inner.moves));
+            if !untouched || pane.inner.rename.is_some() {
                 continue;
             }
             let Some(dir) = pane.location().folder().map(folder_key) else {

@@ -19,6 +19,12 @@ pub enum Dialog {
         paths: Vec<PathBuf>,
         permanent: bool,
     },
+    /// Undo would recycle or move items that are not what the operation left behind.
+    UndoChanged {
+        label: String,
+        redo: bool,
+        changed: Vec<PathBuf>,
+    },
     EmptyBin,
     Bulk(Box<BulkRename>),
     Settings,
@@ -123,6 +129,11 @@ pub fn show(ui: &Ui, app: &mut App) {
         ui.set_max_height((screen.y - 60.0).max(100.0));
         match &mut open.dialog {
             Dialog::Delete { paths, permanent } => delete(ui, app, &t, fresh, paths, *permanent),
+            Dialog::UndoChanged {
+                label,
+                redo,
+                changed,
+            } => undo_changed(ui, app, &t, fresh, label, *redo, changed),
             Dialog::EmptyBin => empty_bin(ui, app, &t, fresh),
             Dialog::Bulk(bulk) => close_if(bulk.show(ui, app, &t, fresh)),
             Dialog::Settings => settings(ui, app, &t, fresh),
@@ -277,6 +288,62 @@ fn delete(
     } else {
         After::Keep
     }
+}
+
+fn undo_changed(
+    ui: &mut Ui,
+    app: &mut App,
+    t: &Theme,
+    fresh: bool,
+    label: &str,
+    redo: bool,
+    changed: &[PathBuf],
+) -> After {
+    let verb = if redo { "Redo" } else { "Undo" };
+    let what = match changed {
+        [one] => format!("\"{}\" has", display_name(app, one)),
+        _ => format!("{} items have", format::count(changed.len() as u64)),
+    };
+    title(
+        ui,
+        t,
+        Icon::Warning,
+        t.danger,
+        &format!("{what} changed since \"{label}\""),
+    );
+    if changed.len() > 1 {
+        egui::ScrollArea::vertical()
+            .max_height(150.0)
+            .min_scrolled_height(150.0)
+            .show_rows(ui, 20.0, changed.len().min(1000), |ui, range| {
+                for p in &changed[range] {
+                    ui.add(egui::Label::new(display_name(app, p)).truncate());
+                }
+            });
+    } else if let Some(dir) = changed.first().and_then(|p| p.parent()) {
+        widgets::dim(ui, t, format!("In {}", dir.display()));
+    }
+    ui.add_space(6.0);
+    ui.label(format!(
+        "{verb} would move this newer content to the Recycle Bin or to another folder."
+    ));
+    let (confirm, cancel) = buttons(ui, |ui| {
+        let cancel = plain_button(ui, "Cancel", true);
+        (
+            danger_button(ui, t, &format!("{verb} anyway"), true),
+            cancel,
+        )
+    });
+    focus_if(fresh, &cancel);
+    if confirm.clicked() {
+        app.push(Action::UndoConfirmed(true));
+        return After::Close;
+    }
+    if cancel.clicked() {
+        app.push(Action::UndoConfirmed(false));
+        return After::Close;
+    }
+    After::Keep
 }
 
 /// Items in the Recycle Bin are known by their original name, not by the physical `$R...` one.
