@@ -1,3 +1,4 @@
+use crate::helper::Outcome;
 use crate::util::{Apartment, Items, pump_pending, shell_item};
 use fx_core::ops::Wake;
 use parking_lot::Mutex;
@@ -92,10 +93,10 @@ impl ImageLoader {
         let decoders =
             std::thread::available_parallelism().map_or(2, |n| (n.get() / 4).clamp(1, 4));
         Self {
-            icons: Pool::new("fx-icons", 2, true, wake.clone()),
-            thumbs: Pool::new("fx-thumbs", decoders, false, wake.clone()),
+            icons: Pool::new("fx-icons", 2, Work::Shell, wake.clone()),
+            thumbs: Pool::new("fx-thumbs", decoders, Work::Decoding, wake.clone()),
             // The helper does one thing at a time.
-            foreign: Pool::new("fx-foreign", 1, false, wake),
+            foreign: Pool::new("fx-foreign", 1, Work::Waiting, wake),
         }
     }
     /// Non-blocking; a key already queued or in flight is ignored.
@@ -117,8 +118,14 @@ impl ImageLoader {
     pub fn clear_pending(&self) {
         for pool in [&self.thumbs, &self.foreign] {
             let mut state = pool.state.lock();
-            let State { queue, known, .. } = &mut *state;
+            let State {
+                queue,
+                known,
+                again,
+                ..
+            } = &mut *state;
             for key in queue.drain(..) {
+                again.remove(&key);
                 known.remove(&key);
             }
         }
@@ -149,16 +156,35 @@ impl Drop for ImageLoader {
     }
 }
 
-/// A worker busy with one image for this long is written off and replaced.
-const STUCK: Duration = Duration::from_secs(20);
+/// What the threads of a pool do.
+#[derive(Clone, Copy, PartialEq)]
+enum Work {
+    /// Calls into the shell, which need COM.
+    Shell,
+    /// Computation, which gives way to everything else.
+    Decoding,
+    /// Waiting for the helper process.
+    Waiting,
+}
+
+impl Work {
+    /// A worker busy with one image for this long is written off and replaced.
+    fn stuck(self) -> Duration {
+        match self {
+            Self::Shell | Self::Decoding => Duration::from_secs(20),
+            // The helper has limits of its own, and a second thread could only wait as well.
+            Self::Waiting => Duration::from_secs(600),
+        }
+    }
+}
+
 /// Including those written off.
 const MAX_THREADS: usize = 4;
 
 struct Pool {
     name: &'static str,
     size: usize,
-    /// The work needs COM; otherwise it is computation, which gives way to everything else.
-    com: bool,
+    work: Work,
     wake: Wake,
     /// Counts queued keys. A kernel object (not a Condvar) because waiting STA threads have to pump messages.
     signal: Signal,
@@ -169,6 +195,8 @@ struct Pool {
 struct State {
     /// Newest last.
     queue: Vec<ImageKey>,
+    /// Did not work the first time, for reasons that may have passed when the rest is done. Only tried once more.
+    again: HashSet<ImageKey>,
     /// Queued, in flight or finished but not polled yet.
     known: HashSet<ImageKey>,
     done: Vec<(ImageKey, Option<Image>)>,
@@ -185,10 +213,25 @@ struct Worker {
 }
 
 impl State {
-    fn healthy(&self) -> usize {
+    /// Returns true if the image is to be tried once more, behind everything else.
+    fn finish(&mut self, key: ImageKey, outcome: Outcome) -> bool {
+        let image = match outcome {
+            Outcome::Done(image) => image,
+            Outcome::Later if !self.closed && self.again.insert(key.clone()) => {
+                self.queue.insert(0, key);
+                return true;
+            }
+            Outcome::Later => None,
+        };
+        self.again.remove(&key);
+        self.done.push((key, image));
+        false
+    }
+
+    fn healthy(&self, work: Work) -> usize {
         self.workers
             .iter()
-            .filter(|w| !w.leaving && w.busy_since.is_none_or(|t| t.elapsed() < STUCK))
+            .filter(|w| !w.leaving && w.busy_since.is_none_or(|t| t.elapsed() < work.stuck()))
             .count()
     }
 }
@@ -224,7 +267,7 @@ impl Drop for Signal {
 }
 
 impl Pool {
-    fn new(name: &'static str, size: usize, com: bool, wake: Wake) -> Arc<Self> {
+    fn new(name: &'static str, size: usize, work: Work, wake: Wake) -> Arc<Self> {
         // SAFETY: plain call. Without a semaphore `wait` degrades to polling every 20 ms.
         let signal = Signal(
             unsafe { CreateSemaphoreW(None, 0, i32::MAX, PCWSTR::null()) }.unwrap_or_default(),
@@ -232,7 +275,7 @@ impl Pool {
         Arc::new(Self {
             name,
             size,
-            com,
+            work,
             wake,
             signal,
             state: Mutex::default(),
@@ -245,7 +288,7 @@ impl Pool {
             return;
         }
         state.queue.push(key);
-        while state.healthy() < self.size && state.workers.len() < MAX_THREADS {
+        while state.healthy(self.work) < self.size && state.workers.len() < MAX_THREADS {
             let id = state.next_id;
             state.next_id += 1;
             state.workers.push(Worker {
@@ -290,8 +333,8 @@ impl Pool {
     }
 
     fn work(&self, id: u32) {
-        let _com = self.com.then(Apartment::enter);
-        if !self.com {
+        let _com = (self.work == Work::Shell).then(Apartment::enter);
+        if self.work == Work::Decoding {
             // SAFETY: affects this thread only.
             let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
         }
@@ -301,7 +344,7 @@ impl Pool {
             let job = {
                 let mut state = self.state.lock();
                 // A written-off worker that came back after all is surplus once it has been replaced.
-                let surplus = state.closed || state.healthy() > self.size;
+                let surplus = state.closed || state.healthy(self.work) > self.size;
                 let job = if surplus { None } else { state.queue.pop() };
                 if let Some(me) = state.workers.iter_mut().find(|w| w.id == id) {
                     me.busy_since = job.is_some().then(Instant::now);
@@ -317,10 +360,16 @@ impl Pool {
                 pump_pending();
                 continue;
             };
-            let image = catch_unwind(AssertUnwindSafe(|| load_here(&key, &mut items, &stopped)))
-                .unwrap_or(None);
+            let result = catch_unwind(AssertUnwindSafe(|| load_here(&key, &mut items, &stopped)));
             pump_pending();
-            self.state.lock().done.push((key, image));
+            let again = self
+                .state
+                .lock()
+                .finish(key, result.unwrap_or(Outcome::Done(None)));
+            if again {
+                self.signal.post(1);
+                continue;
+            }
             (self.wake)();
         }
     }
@@ -329,11 +378,27 @@ impl Pool {
 /// Synchronous variant (tests, one-offs).
 pub fn load(key: &ImageKey) -> Option<Image> {
     let _com = Apartment::enter();
-    load_here(key, &mut Items::default(), &|| false)
+    match load_here(key, &mut Items::default(), &|| false) {
+        Outcome::Done(image) => image,
+        Outcome::Later => None,
+    }
 }
 
 /// Needs COM on the current thread.
-fn load_here(key: &ImageKey, items: &mut Items, stopped: &dyn Fn() -> bool) -> Option<Image> {
+fn load_here(key: &ImageKey, items: &mut Items, stopped: &dyn Fn() -> bool) -> Outcome {
+    match key {
+        // There is no cache on disk: what is asked for "only if cached" is not there.
+        ImageKey::Thumb {
+            path,
+            px,
+            cached_only: false,
+            ..
+        } => crate::thumbnail::try_load(path, *px, stopped),
+        _ => Outcome::Done(icon(key, items)),
+    }
+}
+
+fn icon(key: &ImageKey, items: &mut Items) -> Option<Image> {
     match key {
         ImageKey::Ext { ext, px } => type_icon(ext, *px),
         ImageKey::Folder { px } => folder_icon(*px),
@@ -355,18 +420,7 @@ fn load_here(key: &ImageKey, items: &mut Items, stopped: &dyn Fn() -> bool) -> O
             }
             factory_image(&item_factory(items, path)?, *px)
         }
-        ImageKey::Thumb {
-            path,
-            px,
-            stamp: _,
-            cached_only,
-        } => {
-            // There is no cache on disk: what is asked for "only if cached" is not there.
-            if *cached_only {
-                return None;
-            }
-            crate::thumbnail::load(path, *px, stopped)
-        }
+        ImageKey::Thumb { .. } => None,
         ImageKey::ThisPc { px } => stock_icon(SIID_DESKTOPPC, *px),
         ImageKey::RecycleBin { px, full } => stock_icon(
             if *full {
@@ -847,6 +901,26 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn one_more_try() {
+        let key = |px| ImageKey::Folder { px };
+        let mut state = State {
+            queue: vec![key(1)],
+            ..State::default()
+        };
+        assert!(state.finish(key(2), Outcome::Later));
+        assert!(state.queue == [key(2), key(1)] && state.done.is_empty());
+        state.queue.clear();
+        assert!(!state.finish(key(2), Outcome::Later), "a third time");
+        assert!(state.queue.is_empty() && state.done.len() == 1);
+        // Asked for anew, it has both chances again.
+        assert!(state.finish(key(2), Outcome::Later));
+        assert!(!state.finish(key(2), Outcome::Done(None)));
+        state.closed = true;
+        assert!(!state.finish(key(3), Outcome::Later));
+        assert!(state.again.is_empty());
     }
 
     #[test]
