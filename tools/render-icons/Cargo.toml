@@ -1,0 +1,12 @@
+# Developer tool, not part of the app: cargo run --release -- <svg folder> <png folder>
+[workspace]
+
+[package]
+name = "render-icons"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+resvg = { version = "0.51", default-features = false }
