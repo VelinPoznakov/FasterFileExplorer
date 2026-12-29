@@ -1,3 +1,4 @@
 /target
 *.pdb
 /tools/render-icons/target
+/test.log
