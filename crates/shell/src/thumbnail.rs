@@ -1,0 +1,516 @@
+//! Thumbnails of pictures, decoded by ourselves. Neither Windows' thumbnail service nor any shell extension is involved:
+//! that service is shared by the whole system, and a jam in it slows down every program.
+use crate::images::Image;
+use fx_core::entry::{ATTR_OFFLINE, ATTR_RECALL_ON_DATA_ACCESS, ATTR_RECALL_ON_OPEN};
+use image::metadata::Orientation;
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage, imageops};
+use parking_lot::Mutex;
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Cursor, Read, Seek};
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::path::Path;
+use std::time::Duration;
+
+/// Pictures larger than this are not worth the time and memory (a decoded pixel takes three to eight bytes).
+const MAX_MEMORY: u64 = 400 << 20;
+/// Only one picture that takes more than this is decoded at a time.
+const LARGE_MEMORY: u64 = 100 << 20;
+const MAX_SIDE: u32 = 40_000;
+const MAX_FILE: u64 = 500 << 20;
+/// Up to this size a file is read at once, so that it is open only for a moment.
+const READ_AT_ONCE: u64 = 48 << 20;
+
+/// Types with a picture we can decode, by extension (any case).
+pub fn is_supported(ext: &str) -> bool {
+    const TYPES: [&str; 13] = [
+        "png", "jpg", "jpeg", "jpe", "jfif", "gif", "bmp", "dib", "webp", "ico", "tif", "tiff",
+        "apng",
+    ];
+    TYPES.iter().any(|t| t.eq_ignore_ascii_case(ext))
+}
+
+/// Picture fitted into `px` x `px`, never enlarged. `stopped` is asked between the steps.
+pub fn load(path: &Path, px: u32, stopped: &dyn Fn() -> bool) -> Option<Image> {
+    let ext = path.extension()?.to_str()?;
+    if !is_supported(ext) || px == 0 {
+        return None;
+    }
+    let path = crate::util::disk_path(path);
+    let meta = std::fs::metadata(&path).ok()?;
+    let cloud = ATTR_RECALL_ON_DATA_ACCESS | ATTR_RECALL_ON_OPEN | ATTR_OFFLINE;
+    // Reading a file that is only in the cloud would download it.
+    if !meta.is_file() || meta.file_attributes() & cloud != 0 || meta.len() > MAX_FILE {
+        return None;
+    }
+    // Others may read, write, rename and delete the file all the while.
+    let mut file = OpenOptions::new()
+        .read(true)
+        .share_mode(0x7)
+        .open(&path)
+        .ok()?;
+    if meta.len() > READ_AT_ONCE {
+        return decode(BufReader::<File>::with_capacity(1 << 20, file), px, stopped);
+    }
+    let mut data = Vec::with_capacity(meta.len() as usize + 1);
+    file.by_ref()
+        .take(READ_AT_ONCE + 1)
+        .read_to_end(&mut data)
+        .ok()?;
+    drop(file);
+    if stopped() {
+        None
+    } else {
+        decode(Cursor::new(data), px, stopped)
+    }
+}
+
+fn limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
+    limits.max_alloc = Some(MAX_MEMORY);
+    limits
+}
+
+fn decode(source: impl BufRead + Seek, px: u32, stopped: &dyn Fn() -> bool) -> Option<Image> {
+    let mut reader = ImageReader::new(source).with_guessed_format().ok()?;
+    reader.limits(limits());
+    reader.format()?;
+    let mut decoder = reader.into_decoder().ok()?;
+    let (width, height) = decoder.dimensions();
+    // Decoders do not all respect the limits themselves.
+    if decoder.total_bytes() > MAX_MEMORY || width == 0 || height == 0 {
+        return None;
+    }
+    let exif = decoder.exif_metadata().ok().flatten();
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let small = exif.as_deref().and_then(|e| embedded(e, width, height, px));
+    if stopped() {
+        return None;
+    }
+    // Several threads decode at the same time, but only one of them a very large picture.
+    static LARGE: Mutex<()> = Mutex::new(());
+    let mut _turn = None;
+    while small.is_none() && _turn.is_none() && decoder.total_bytes() > LARGE_MEMORY {
+        _turn = LARGE.try_lock_for(Duration::from_millis(50));
+        if stopped() {
+            return None;
+        }
+    }
+    let picture = match small {
+        Some(small) => small,
+        None => DynamicImage::from_decoder(decoder).ok()?,
+    };
+    if stopped() {
+        return None;
+    }
+    let mut picture = DynamicImage::ImageRgba8(shrink(picture, px));
+    picture.apply_orientation(orientation);
+    let picture = picture.into_rgba8();
+    Some(Image {
+        width: picture.width(),
+        height: picture.height(),
+        rgba: picture.into_raw(),
+    })
+}
+
+/// Fits a picture into `px` x `px`; the result has premultiplied alpha.
+fn shrink(picture: DynamicImage, px: u32) -> RgbaImage {
+    let (width, height) = (picture.width(), picture.height());
+    let has_alpha = picture.color().has_alpha();
+    let largest = width.max(height);
+    let fit = |side: u32, target: u32| {
+        ((u64::from(side) * u64::from(target) + u64::from(largest) / 2) / u64::from(largest)).max(1)
+            as u32
+    };
+    // Averaging whole blocks is fast, but coarse near 1:1. So it only does the greater part of the way.
+    let twice = (largest / 2 > px * 2).then(|| (fit(width, px * 2), fit(height, px * 2)));
+    let mut rgba = match twice {
+        // In the original format, because converting all of a large picture takes longer than shrinking it.
+        Some((w, h)) if !has_alpha => picture.thumbnail_exact(w, h).into_rgba8(),
+        _ => picture.into_rgba8(),
+    };
+    if has_alpha {
+        // Before scaling, or the colour of transparent pixels would bleed into the edges.
+        premultiply(&mut rgba);
+        if let Some((w, h)) = twice {
+            rgba = imageops::thumbnail(&rgba, w, h);
+        }
+    }
+    if largest <= px {
+        return rgba;
+    }
+    imageops::resize(
+        &rgba,
+        fit(width, px),
+        fit(height, px),
+        imageops::FilterType::Triangle,
+    )
+}
+
+fn premultiply(picture: &mut RgbaImage) {
+    for p in picture.as_chunks_mut::<4>().0 {
+        let a = u16::from(p[3]);
+        if a != 255 {
+            for c in &mut p[..3] {
+                *c = ((u16::from(*c) * a + 127) / 255) as u8;
+            }
+        }
+    }
+}
+
+/// The preview many cameras store with the picture, if it is large enough and shows the same section.
+fn embedded(exif: &[u8], width: u32, height: u32, px: u32) -> Option<DynamicImage> {
+    let data = Exif::new(exif)?.preview()?;
+    let mut reader = ImageReader::with_format(Cursor::new(data), ImageFormat::Jpeg);
+    reader.limits(limits());
+    let small = reader.decode().ok()?;
+    let (w, h) = (small.width(), small.height());
+    // Some are letterboxed to a fixed 4:3 frame.
+    let ratio = (f64::from(w) * f64::from(height)) / (f64::from(h) * f64::from(width));
+    (w.max(h) >= px && (0.98..1.02).contains(&ratio)).then_some(small)
+}
+
+/// Just enough of the EXIF (TIFF) structure to find the preview. Every access is checked: the data may be anything.
+struct Exif<'a> {
+    data: &'a [u8],
+    little: bool,
+}
+
+impl<'a> Exif<'a> {
+    fn new(data: &'a [u8]) -> Option<Self> {
+        let data = data.strip_prefix(b"Exif\0\0").unwrap_or(data);
+        let little = match data.get(..2)? {
+            b"II" => true,
+            b"MM" => false,
+            _ => return None,
+        };
+        Some(Self { data, little })
+    }
+    fn u16(&self, at: usize) -> Option<u16> {
+        let bytes = self.data.get(at..at.checked_add(2)?)?.try_into().ok()?;
+        Some(if self.little {
+            u16::from_le_bytes(bytes)
+        } else {
+            u16::from_be_bytes(bytes)
+        })
+    }
+    fn u32(&self, at: usize) -> Option<u32> {
+        let bytes = self.data.get(at..at.checked_add(4)?)?.try_into().ok()?;
+        Some(if self.little {
+            u32::from_le_bytes(bytes)
+        } else {
+            u32::from_be_bytes(bytes)
+        })
+    }
+    /// The JPEG file described by the second directory.
+    fn preview(&self) -> Option<&'a [u8]> {
+        let first = self.u32(4)? as usize;
+        let entries = usize::from(self.u16(first)?);
+        let second = self.u32(first.checked_add(2 + entries * 12)?)? as usize;
+        if second == 0 {
+            return None;
+        }
+        let (mut start, mut len) = (None, None);
+        for i in 0..usize::from(self.u16(second)?) {
+            let entry = second.checked_add(2 + i * 12)?;
+            let value = self.u32(entry.checked_add(8)?)? as usize;
+            match self.u16(entry)? {
+                0x0201 => start = Some(value),
+                0x0202 => len = Some(value),
+                _ => {}
+            }
+        }
+        let start = start?;
+        self.data
+            .get(start..start.checked_add(len?)?)
+            .filter(|d| d.starts_with(&[0xFF, 0xD8]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::codecs::jpeg::JpegEncoder;
+    use image::{ExtendedColorType, ImageEncoder, Rgb, RgbImage, Rgba};
+    use std::path::PathBuf;
+
+    const RED: [u8; 3] = [220, 20, 20];
+    const BLUE: [u8; 3] = [20, 20, 220];
+
+    /// Left half red, right half blue.
+    fn picture(w: u32, h: u32) -> RgbImage {
+        RgbImage::from_fn(w, h, |x, _| Rgb(if x < w / 2 { RED } else { BLUE }))
+    }
+
+    fn always() -> impl Fn() -> bool {
+        || false
+    }
+
+    fn near(image: &Image, x: u32, y: u32, color: [u8; 3]) -> bool {
+        let at = ((y * image.width + x) * 4) as usize;
+        image.rgba[at + 3] == 255
+            && image.rgba[at..at + 3]
+                .iter()
+                .zip(color)
+                .all(|(a, b)| a.abs_diff(b) < 30)
+    }
+
+    fn save(dir: &Path, name: &str, data: &[u8]) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, data).unwrap();
+        path
+    }
+
+    fn jpeg(picture: &RgbImage) -> Vec<u8> {
+        let mut out = Vec::new();
+        JpegEncoder::new_with_quality(&mut out, 90)
+            .encode_image(picture)
+            .unwrap();
+        out
+    }
+
+    /// EXIF block with an orientation and optionally a preview, inserted behind the start marker of a JPEG file.
+    fn with_exif(jpeg: &[u8], orientation: u16, preview: Option<&[u8]>, big: bool) -> Vec<u8> {
+        let u16b = |v: u16| {
+            if big {
+                v.to_be_bytes()
+            } else {
+                v.to_le_bytes()
+            }
+        };
+        let u32b = |v: u32| {
+            if big {
+                v.to_be_bytes()
+            } else {
+                v.to_le_bytes()
+            }
+        };
+        let mut tiff = if big {
+            b"MM\0*".to_vec()
+        } else {
+            b"II*\0".to_vec()
+        };
+        tiff.extend(u32b(8));
+        tiff.extend(u16b(1));
+        tiff.extend([u16b(0x0112), u16b(3)].concat());
+        tiff.extend(u32b(1));
+        tiff.extend([u16b(orientation), [0; 2]].concat());
+        tiff.extend(u32b(if preview.is_some() { 26 } else { 0 }));
+        if let Some(preview) = preview {
+            tiff.extend(u16b(2));
+            for (tag, value) in [(0x0201, 26 + 2 + 24 + 4), (0x0202, preview.len() as u32)] {
+                tiff.extend([u16b(tag), u16b(4)].concat());
+                tiff.extend([u32b(1), u32b(value)].concat());
+            }
+            tiff.extend(u32b(0));
+            tiff.extend(preview);
+        }
+        let mut out = jpeg[..2].to_vec();
+        out.extend([0xFF, 0xE1]);
+        out.extend((tiff.len() as u16 + 8).to_be_bytes());
+        out.extend(b"Exif\0\0");
+        out.extend(tiff);
+        out.extend(&jpeg[2..]);
+        out
+    }
+
+    #[test]
+    fn all_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        for ext in ["png", "jpg", "gif", "bmp", "webp", "tiff", "ico"] {
+            let (w, h) = if ext == "ico" { (256, 128) } else { (640, 320) };
+            let path = dir.path().join(format!("p.{ext}"));
+            let picture = DynamicImage::ImageRgb8(picture(w, h));
+            // These encoders want an alpha channel.
+            if ext == "ico" || ext == "webp" {
+                DynamicImage::ImageRgba8(picture.into_rgba8())
+            } else {
+                picture
+            }
+            .save(&path)
+            .unwrap();
+            let image = load(&path, 96, &always()).unwrap_or_else(|| panic!("{ext}"));
+            assert_eq!(
+                (image.width, image.height, image.rgba.len()),
+                (96, 48, 96 * 48 * 4),
+                "{ext}"
+            );
+            assert!(
+                near(&image, 10, 10, RED) && near(&image, 85, 40, BLUE),
+                "{ext}"
+            );
+            // The contents decide, not the extension.
+            let other = save(dir.path(), "renamed.png", &std::fs::read(&path).unwrap());
+            assert!(
+                load(&other, 96, &always()).is_some() || ext == "ico",
+                "{ext} as png"
+            );
+        }
+        let small = dir.path().join("small.png");
+        picture(20, 10).save(&small).unwrap();
+        assert_eq!(
+            load(&small, 96, &always()).map(|i| (i.width, i.height)),
+            Some((20, 10))
+        );
+        let thin = dir.path().join("thin.png");
+        picture(2000, 2).save(&thin).unwrap();
+        assert_eq!(
+            load(&thin, 64, &always()).map(|i| (i.width, i.height)),
+            Some((64, 1))
+        );
+    }
+
+    #[test]
+    fn alpha_is_premultiplied_without_fringes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.png");
+        // Transparent green next to opaque red: no green may show up anywhere.
+        RgbaImage::from_fn(400, 400, |x, _| {
+            if x < 201 {
+                Rgba([0, 255, 0, 0])
+            } else {
+                Rgba([255, 0, 0, 255])
+            }
+        })
+        .save(&path)
+        .unwrap();
+        let image = load(&path, 50, &always()).unwrap();
+        assert!(
+            image
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| p[1] == 0 && p[0] <= p[3])
+        );
+        assert_eq!(&image.rgba[..4], [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn orientation_and_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let full = jpeg(&picture(800, 400));
+        // Preview with swapped colours, to tell it from the real picture.
+        let swapped = |w, h| {
+            jpeg(&RgbImage::from_fn(w, h, |x, _| {
+                Rgb(if x < w / 2 { BLUE } else { RED })
+            }))
+        };
+        for big in [false, true] {
+            // 6: turn right by 90 degrees; what was left is on top then.
+            let path = save(dir.path(), "o.jpg", &with_exif(&full, 6, None, big));
+            let image = load(&path, 100, &always()).unwrap();
+            assert_eq!((image.width, image.height), (50, 100));
+            assert!(near(&image, 25, 10, RED) && near(&image, 25, 90, BLUE));
+
+            let path = save(
+                dir.path(),
+                "p.jpg",
+                &with_exif(&full, 1, Some(&swapped(160, 80)), big),
+            );
+            assert!(
+                near(&load(&path, 100, &always()).unwrap(), 5, 5, BLUE),
+                "preview not used"
+            );
+            assert!(
+                near(&load(&path, 200, &always()).unwrap(), 5, 5, RED),
+                "too small preview used"
+            );
+            let path = save(
+                dir.path(),
+                "q.jpg",
+                &with_exif(&full, 1, Some(&swapped(160, 120)), big),
+            );
+            assert!(
+                near(&load(&path, 100, &always()).unwrap(), 5, 5, RED),
+                "letterboxed preview used"
+            );
+        }
+    }
+
+    #[test]
+    fn damaged_and_hostile_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = with_exif(
+            &jpeg(&picture(300, 200)),
+            3,
+            Some(&jpeg(&picture(150, 100))),
+            true,
+        );
+        let mut random = 12345u32;
+        for i in 0..300 {
+            let mut bad = good.clone();
+            for _ in 0..1 + i % 6 {
+                random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let at = (random >> 8) as usize % bad.len().min(400);
+                bad[at] = random as u8;
+            }
+            bad.truncate(bad.len() - i * 7);
+            let path = save(dir.path(), "bad.jpg", &bad);
+            // Any answer is fine, as long as there is one.
+            let _ = std::panic::catch_unwind(|| load(&path, 64, &always())).expect("panic");
+        }
+        for (name, data) in [
+            ("empty.png", &b""[..]),
+            ("text.jpg", b"hello"),
+            ("half.gif", b"GIF89a"),
+        ] {
+            assert!(load(&save(dir.path(), name, data), 64, &always()).is_none());
+        }
+        // A few bytes that claim to be 60000 x 60000 pixels.
+        let mut bomb = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut bomb)
+            .write_image(&[0; 3], 1, 1, ExtendedColorType::Rgb8)
+            .unwrap();
+        bomb[16..24].copy_from_slice(&[0, 0, 0xEA, 0x60, 0, 0, 0xEA, 0x60]);
+        assert!(load(&save(dir.path(), "bomb.png", &bomb), 64, &always()).is_none());
+    }
+
+    #[test]
+    fn leaves_files_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p.png");
+        picture(300, 200).save(&path).unwrap();
+        assert!(load(&path, 64, &|| true).is_none(), "not stopped");
+        // Open for writing elsewhere, by somebody who shares everything.
+        let writer = OpenOptions::new()
+            .write(true)
+            .share_mode(7)
+            .open(&path)
+            .unwrap();
+        assert!(load(&path, 64, &always()).is_some());
+        drop(writer);
+        crate::launch::set_attributes(&path, 1, 0).unwrap();
+        assert!(load(&path, 64, &always()).is_some());
+        crate::launch::set_attributes(&path, 0, 1).unwrap();
+        // Only in the cloud.
+        // SAFETY: valid path.
+        unsafe {
+            use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_OFFLINE, SetFileAttributesW};
+            SetFileAttributesW(&crate::util::verbatim(&path), FILE_ATTRIBUTE_OFFLINE).unwrap();
+        }
+        assert!(load(&path, 64, &always()).is_none());
+        assert!(load(&dir.path().join("none.png"), 64, &always()).is_none());
+        assert!(load(dir.path(), 64, &always()).is_none());
+    }
+
+    #[test]
+    #[ignore = "measurement"]
+    fn speed() {
+        let dir = tempfile::tempdir().unwrap();
+        let noise = RgbImage::from_fn(6000, 4000, |x, y| {
+            let v = (x.wrapping_mul(31) ^ y.wrapping_mul(17)) as u8;
+            Rgb([v / 4 + (x / 40) as u8, v / 4 + (y / 40) as u8, 128])
+        });
+        for ext in ["jpg", "png", "webp"] {
+            let path = dir.path().join(format!("big.{ext}"));
+            noise.save(&path).unwrap();
+            let start = std::time::Instant::now();
+            for _ in 0..5 {
+                load(&path, 256, &always()).unwrap();
+            }
+            println!("24 MP {ext}: {:?} each", start.elapsed() / 5);
+        }
+    }
+}
