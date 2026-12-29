@@ -95,7 +95,7 @@ pub struct Config {
 
 impl Config {
     pub fn of_this_program() -> Self {
-        let exe = std::env::current_exe().unwrap_or_default();
+        let exe = Self::running_program();
         let folder = |name| {
             std::env::var_os(name)
                 .map(PathBuf::from)
@@ -136,6 +136,13 @@ impl Config {
             links: true,
             reached: |_| (),
         }
+    }
+
+    /// Path under which the state is kept.
+    pub fn running_program() -> PathBuf {
+        std::env::current_exe()
+            .map(|exe| win::long_path(&exe))
+            .unwrap_or_default()
     }
 
     #[cfg(not(feature = "rehearsal"))]

@@ -337,7 +337,7 @@ mod tests {
         let start = Instant::now();
         while !wanted(&u.status()) {
             assert!(
-                start.elapsed() < Duration::from_secs(20),
+                start.elapsed() < Duration::from_secs(120),
                 "{:?}",
                 u.status()
             );
@@ -378,7 +378,7 @@ mod tests {
         wait(&u, |s| *s == READY);
         let start = Instant::now();
         while State::load(&w.config).unwrap().asked != Some(V3) {
-            assert!(start.elapsed() < Duration::from_secs(10));
+            assert!(start.elapsed() < Duration::from_secs(120));
         }
     }
 

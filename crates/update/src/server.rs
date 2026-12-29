@@ -1,8 +1,9 @@
 //! A web server for tests.
 use crate::http::WinHttp;
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
+use std::net::{Shutdown, TcpListener};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 struct Page {
     path: String,
@@ -60,6 +61,11 @@ impl Server {
                 };
                 // The client may have hung up already.
                 let _ = stream.write_all(&answer);
+                drop(pages);
+                // Closing at once can cut off what is still on its way: end our side, then wait until the client has closed.
+                let _ = stream.shutdown(Shutdown::Write);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+                let _ = std::io::copy(&mut reader, &mut std::io::sink());
             }
         });
         server

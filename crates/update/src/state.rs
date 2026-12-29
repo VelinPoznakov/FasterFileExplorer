@@ -258,7 +258,10 @@ mod tests {
                 let config = &config;
                 s.spawn(move || {
                     for k in 0..4 {
-                        State::update(config, |s| s.refuse(Version(i, k, 0))).unwrap();
+                        // On a slow disk the others may take longer than anybody waits. That must be reported; nothing may get lost.
+                        while let Err(e) = State::update(config, |s| s.refuse(Version(i, k, 0))) {
+                            assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+                        }
                     }
                 });
             }
