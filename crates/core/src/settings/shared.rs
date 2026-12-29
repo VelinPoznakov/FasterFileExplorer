@@ -118,6 +118,15 @@ pub(super) fn merge(
         &mine.recent_folders,
         &theirs.recent_folders,
     );
+    // Forgotten here, for all windows. In a full list, entries also disappear because newer ones push them out.
+    if mine.folder_views.len() < super::MAX_FOLDER_VIEWS {
+        for key in base.folder_views.keys() {
+            if !mine.folder_views.contains_key(key) {
+                lists.folder_views.remove(key);
+                lists.folder_view_order.retain(|k| k != key);
+            }
+        }
+    }
     for key in &mine.folder_view_order {
         let view = mine.folder_views.get(key);
         if view != base.folder_views.get(key)

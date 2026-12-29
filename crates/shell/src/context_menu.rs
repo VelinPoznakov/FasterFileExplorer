@@ -254,7 +254,8 @@ fn session(
             }
             MenuResult::Invoked(verb)
         }
-        Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => MenuResult::Dismissed,
+        // Cancelled on the way: part of it may have been done, so it counts as carried out.
+        Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => MenuResult::Invoked(verb),
         Err(e) => MenuResult::Failed(message(&e)),
     }
 }

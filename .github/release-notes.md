@@ -12,6 +12,7 @@ The first public beta of Faster File Explorer: a native desktop file manager for
 ## Please note
 This is a beta. Keep backups of important files.
 - Not tested yet: USB sticks and other FAT/exFAT drives, a second hard disk, network drives, files kept online only, and administrator prompts.
+- Dragging files to and from other programs and the shortcuts for copy and paste were only tested automatically, not by hand.
 - Video, PDF and Office files show an icon instead of a preview.
 - If the PC crashes while copying, a new file under 1 MB can be left incomplete. The original and existing files are not affected.
 - The Recycle Bin still works through Windows, so deleting many files to it is not faster than in File Explorer.

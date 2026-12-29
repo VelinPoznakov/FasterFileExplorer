@@ -70,6 +70,14 @@ impl Links {
 }
 
 fn target_of(lnk: &Path) -> Target {
+    // Merely showing a folder must not make Windows sign in to the server that some downloaded shortcut names. So such
+    // a target is judged by its name, and Windows is not asked for its icon either.
+    if let Some(target) = fx_shell::launch::shortcut_on_server(lnk) {
+        return Target::Other(match target.extension() {
+            Some(ext) => kinds::picture(&ext.to_string_lossy()),
+            None => Pic::Folder,
+        });
+    }
     // Store apps and parts of the system have no path.
     let Some(target) = fx_shell::launch::resolve_shortcut(lnk) else {
         return Target::Program;

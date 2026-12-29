@@ -19,7 +19,7 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
       - name: Test
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
       - name: Build
         run: cargo build --release --locked -p new_file_explorer
       - name: Publish

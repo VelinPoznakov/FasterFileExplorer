@@ -551,6 +551,11 @@ fn command_name(verb: Option<&str>) -> String {
     format!("{name} (Windows' menu)")
 }
 
+/// The result of Windows' menu is still to come.
+pub fn waiting(app: &App) -> bool {
+    app.chrome.menus.native.is_some()
+}
+
 /// A command of Windows' menu is at work in this process and would be cut off if it ended now.
 pub fn busy(app: &App) -> bool {
     app.chrome.menus.native.is_some() || fx_shell::context_menu::busy()

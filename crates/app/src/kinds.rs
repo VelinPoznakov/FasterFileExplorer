@@ -249,7 +249,7 @@ pub fn name(ext: &str, is_dir: bool) -> String {
 
 /// The file brings its own picture: programs and what starts them, and pictures that are icons.
 pub fn has_own_icon(ext: &str) -> bool {
-    ["exe", "lnk", "ico", "cur", "url", "scr", "msc"]
+    ["exe", "lnk", "ico", "cur", "scr", "msc"]
         .iter()
         .any(|e| ext.eq_ignore_ascii_case(e))
 }

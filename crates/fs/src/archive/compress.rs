@@ -157,7 +157,8 @@ fn scan(job: &Job, sources: &[PathBuf], temporary: Option<&OsStr>) -> Vec<Source
     let mut seen = HashSet::new();
     let mut names = HashSet::new();
     for source in sources {
-        if !seen.insert(name_key(&verbatim(source).to_string_lossy())) {
+        // Only the very same path is a repetition: names that differ in case can be different files.
+        if !seen.insert(verbatim(source)) {
             continue;
         }
         let entry = match list::stat(source) {
