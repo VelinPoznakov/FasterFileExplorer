@@ -17,7 +17,8 @@ It does not update itself where you may not change files (for example in `Progra
 ## New: also
 - **Bulgarian.** The app follows the language of Windows; Settings has a switch
 - **Previews of videos and PDF files.** They are made by a separate process with very few rights, so a broken file cannot take the app down. The one for PDFs has no access to your files or the network
-- **Moving and copying many files is faster**, and large folders open a little sooner
+- **Large files copy faster.** From 64 MB on, on fast built-in drives (NVMe) and if Windows already has the file in memory. When the copy is reported as done, it is really on the drive
+- **Moving and unzipping many files is faster.** With 20,000 files, moving took 12.0 instead of 18.8 seconds and unzipping 3.7 instead of 5.1 seconds on our test PC
 - Long names are shortened in the middle, so the end and the extension stay visible
 - A warning before a rename changes the kind of a file
 - "Open in Faster File Explorer" for the right-click menu of File Explorer (off by default, in Settings)
@@ -28,6 +29,7 @@ It does not update itself where you may not change files (for example in `Progra
 - In small windows the last entries of the menus could not be reached
 - Changing only upper and lower case in a name did nothing on USB sticks with exFAT
 - On drives that keep times in whole seconds (USB sticks with FAT or exFAT), a file that was saved twice within two seconds with the same length while the question "Replace?" was open could be replaced without asking again
+- After a power failure right at the end of a move to another drive, a file could be lost. The new names are now written to the drive before the originals are deleted
 
 ## Please note
 This is a beta. Keep backups of important files.
