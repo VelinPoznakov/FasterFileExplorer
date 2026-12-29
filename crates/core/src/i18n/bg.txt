@@ -635,6 +635,15 @@ tr: Адрес
 en: Address, click to edit
 tr: Адрес, щракнете за редактиране
 
+en: Ctrl + mouse wheel
+tr: Ctrl + колелцето на мишката
+
+en: Size of the icons, view
+tr: Размер на иконите, изглед
+
+en: Size of the whole interface
+tr: Размер на целия интерфейс
+
 en: Edit the address
 tr: Редактиране на адреса
 
@@ -1020,7 +1029,7 @@ tr: Сортиране по име
 en: Sort by date modified
 tr: Сортиране по дата на промяна
 
-en: Sort by type
+en: Sort by kind
 tr: Сортиране по вид
 
 en: Sort by size
@@ -1047,7 +1056,7 @@ tr: Групиране по име
 en: Group by date modified
 tr: Групиране по дата на промяна
 
-en: Group by type
+en: Group by kind
 tr: Групиране по вид
 
 en: Group by size
@@ -1086,17 +1095,11 @@ tr: Атрибути
 en: Panes
 tr: Панели
 
-en: Navigation pane
-tr: Странична лента
-
 en: Preview pane
 tr: Визуализация
 
 en: Details pane
 tr: Подробности
-
-en: Second file pane
-tr: Втори панел с файлове
 
 en: Dual pane
 tr: Два панела
@@ -1119,7 +1122,7 @@ tr: Полета за отметка
 en: Compact view
 tr: Сбит изглед
 
-en: Toggle second file pane
+en: Toggle dual pane
 tr: Втори панел с файлове: показване или скриване
 
 en: Show preview pane
@@ -1131,7 +1134,7 @@ tr: Показване на подробностите
 en: Hide side pane
 tr: Скриване на страничния панел
 
-en: Toggle navigation pane
+en: Toggle sidebar
 tr: Странична лента: показване или скриване
 
 en: Toggle hidden items
@@ -2085,6 +2088,280 @@ tr: Отказано: „{part}“ не е валидно име. {error}
 msg: The item is not in the archive
 tr: Елементът не е в архива
 
+# ---- Names of operations (also in Undo and in messages) ----
+
+en: Copy {name}
+tr: Копиране на {name}
+
+en1: Copy {n} item
+en: Copy {n} items
+tr1: Копиране на {n} елемент
+tr: Копиране на {n} елемента
+
+en: Move {name}
+tr: Преместване на {name}
+
+en: Delete {name}
+tr: Преместване на {name} в кошчето
+
+en: Permanently delete {name}
+tr: Изтриване завинаги на {name}
+
+en1: Permanently delete {n} item
+en: Permanently delete {n} items
+tr1: Изтриване завинаги на {n} елемент
+tr: Изтриване завинаги на {n} елемента
+
+en: Duplicate {name}
+tr: Дублиране на {name}
+
+en1: Duplicate {n} item
+en: Duplicate {n} items
+tr1: Дублиране на {n} елемент
+tr: Дублиране на {n} елемента
+
+en: Create shortcut to {name}
+tr: Създаване на пряк път до {name}
+
+en1: Create shortcut to {n} item
+en: Create shortcut to {n} items
+tr1: Създаване на пряк път до {n} елемент
+tr: Създаване на преки пътища до {n} елемента
+
+en: Extract {name}
+tr: Извличане на {name}
+
+en1: Extract {n} item
+en: Extract {n} items
+tr1: Извличане на {n} елемент
+tr: Извличане на {n} елемента
+
+en: Compress {name}
+tr: Компресиране на {name}
+
+en1: Compress {n} item
+en: Compress {n} items
+tr1: Компресиране на {n} елемент
+tr: Компресиране на {n} елемента
+
+en: Restore {name}
+tr: Възстановяване на {name}
+
+en1: Restore {n} item
+en: Restore {n} items
+tr1: Възстановяване на {n} елемент
+tr: Възстановяване на {n} елемента
+
+en: Hide {name}
+tr: Скриване на {name}
+
+en1: Hide {n} item
+en: Hide {n} items
+tr1: Скриване на {n} елемент
+tr: Скриване на {n} елемента
+
+en: Show {name}
+tr: Показване на {name}
+
+en1: Show {n} item
+en: Show {n} items
+tr1: Показване на {n} елемент
+tr: Показване на {n} елемента
+
+en: Open {name}
+tr: Отваряне на {name}
+
+en: Create {name}
+tr: Създаване на {name}
+
+en: Move {name} to another program
+tr: Преместване на {name} в друга програма
+
+en1: Move {n} item to another program
+en: Move {n} items to another program
+tr1: Преместване на {n} елемент в друга програма
+tr: Преместване на {n} елемента в друга програма
+
+# ---- Dragging ----
+
+en: Copy to {folder}
+tr: Копиране в {folder}
+
+en: Move to {folder}
+tr: Преместване в {folder}
+
+en: Create link in {folder}
+tr: Създаване на връзка в {folder}
+
+en: Pinned folders
+tr: Закачени папки
+
+en: Dragging failed: {error}
+tr: Плъзгането не успя: {error}
+
+# ---- File lists ----
+
+en: Searching… {n} items checked
+tr: Търсене… Проверени елементи: {n}
+
+en: Loading…
+tr: Зареждане…
+
+en: No items match “{filter}”.
+tr: Няма елементи, които отговарят на „{filter}“.
+
+en: Show all items
+tr: Показване на всички елементи
+
+en: No items match your search.
+tr: Няма елементи, които отговарят на търсенето.
+
+en: Change the search
+tr: Промяна на търсенето
+
+en: The Recycle Bin is empty.
+tr: Кошчето е празно.
+
+en: Go to Home
+tr: Към „Начало“
+
+en: All items in this folder are hidden.
+tr: Всички елементи в тази папка са скрити.
+
+en: This folder is empty.
+tr: Тази папка е празна.
+
+en: Folder not found
+tr: Папката не е намерена
+
+en: Access denied
+tr: Достъпът е отказан
+
+en: Location not available
+tr: Мястото не е достъпно
+
+en: Can't show this location
+tr: Това място не може да се покаже
+
+en: Try again
+tr: Нов опит
+
+en: Go to the nearest folder
+tr: Към най-близката папка
+
+en: {path} is not available. Check that the drive or network is connected.
+tr: {path} не е достъпно. Проверете дали устройството или мрежата са свързани.
+
+en: You don't have permission to open {path}.
+tr: Нямате право да отворите {path}.
+
+en: {path} could not be found. It may have been moved, renamed or deleted.
+tr: {path} не е намерено. Може да е преместено, преименувано или изтрито.
+
+en: {path} could not be opened: {error}
+tr: {path} не може да се отвори: {error}
+
+en: {path} is a file.
+tr: {path} е файл.
+
+en: Reading this location was interrupted unexpectedly.
+tr: Четенето на това място беше неочаквано прекъснато.
+
+en: Only the first {n} results are shown.
+tr: Показани са само първите {n} резултата.
+
+en: There is already an item with this name.
+tr: Вече има елемент с това име.
+
+# ---- Why something does not work right now ----
+
+en: The list is still being read, and there is nothing in it yet. Try again in a moment.
+tr: Списъкът още се чете и в него все още няма нищо. Опитайте отново след малко.
+
+en1: The list is still growing. Only the {n} item found so far is included.
+en: The list is still growing. Only the {n} items found so far are included.
+tr1: Списъкът още се зарежда. Включен е само намереният досега {n} елемент.
+tr: Списъкът още се зарежда. Включени са само намерените досега {n} елемента.
+
+en: Restore the item to open it.
+tr: Възстановете елемента, за да го отворите.
+
+en: Restore items of the Recycle Bin first.
+tr: Първо възстановете елементите от кошчето.
+
+en: Restore items of the Recycle Bin before copying them.
+tr: Възстановете елементите от кошчето, преди да ги копирате.
+
+en: Select at most {max} items to open them together.
+tr: Изберете най-много {max} елемента, за да ги отворите заедно.
+
+en: Select at most {max} folders to open them together.
+tr: Изберете най-много {max} папки, за да ги отворите заедно.
+
+en: Select a single item in a folder to do this.
+tr: За това изберете само един елемент в папка.
+
+en: Open a folder first.
+tr: Първо отворете папка.
+
+en: Items can't be created here. Open a folder first.
+tr: Тук не могат да се създават елементи. Първо отворете папка.
+
+en: Items inside a .zip can't be changed. Extract them first.
+tr: Елементите в .zip не могат да се променят. Първо ги извлечете.
+
+en: A folder can't be copied or moved into itself.
+tr: Папка не може да се копира или премества в самата себе си.
+
+en: Could not create a temporary folder: {error}
+tr: Не може да се създаде временна папка: {error}
+
+en: Could not open a read-only copy from {archive}: {error}
+tr: Не може да се отвори копие само за четене от {archive}: {error}
+
+en: Opened a read-only copy from {archive}. Extract it to make changes.
+tr: Отворено е копие само за четене от {archive}. Извлечете файла, за да правите промени.
+
+en: Files you saved while looking at something from a .zip are still in a temporary folder. Move them to a safe place.
+tr: Файлове, които сте записали, докато сте разглеждали нещо от .zip, още са във временна папка. Преместете ги на сигурно място.
+
+en: Open folder
+tr: Отваряне на папката
+
+en: the folder for temporary files is a link
+tr: папката за временни файлове е връзка
+
+en: the name can't be noted
+tr: името не може да се запише
+
+en: The operation was interrupted unexpectedly.
+tr: Операцията беше неочаквано прекъсната.
+
+# ---- What undo could not do ----
+
+en: Wait until the command from Windows' menu has finished.
+tr: Изчакайте командата от менюто на Windows да приключи.
+
+en: Nothing was undone, because another operation has finished in the meantime.
+tr: Нищо не е отменено, защото междувременно приключи друга операция.
+
+en: “{action}” can't be undone completely. Undo once more takes back the part that can.
+tr: „{action}“ не може да се отмени изцяло. Още едно „Отмяна“ връща частта, за която е възможно.
+
+en: “{action}” can't be undone.
+tr: „{action}“ не може да се отмени.
+
+en: “{action}” can't be undone or redone any more, because another operation has finished since.
+tr: „{action}“ вече не може да се отмени или повтори, защото след това приключи друга операция.
+
+en1: “{action}” was undone only in part: {n} item had replaced something or had been deleted for good.
+en: “{action}” was undone only in part: {n} items had replaced something or had been deleted for good.
+tr1: „{action}“ е отменено само отчасти: {n} елемент беше заместил друг или беше изтрит завинаги.
+tr: „{action}“ е отменено само отчасти: {n} елемента бяха заместили други или бяха изтрити завинаги.
+
+en: “{action}” has been given up and removed from the list.
+tr: Отказахме се от „{action}“ и операцията е премахната от списъка.
+
 # ---- Updates ----
 
 en: Updates
@@ -2093,8 +2370,8 @@ tr: Обновяване
 en: Download new versions and install them at the next start
 tr: Изтегляне на новите версии и инсталиране при следващото стартиране
 
-en: Asks GitHub once a day. GitHub sees your IP address, as with every website; nothing else about you or your files is sent.
-tr: Прави проверка в GitHub веднъж на ден. GitHub вижда вашия IP адрес, както всеки сайт; нищо друго за вас или вашите файлове не се изпраща.
+en: Asks GitHub about once a day. GitHub sees your IP address, as with every website; nothing else about you or your files is sent.
+tr: Прави проверка в GitHub около веднъж на ден. GitHub вижда вашия IP адрес, както всеки сайт; нищо друго за вас или вашите файлове не се изпраща.
 
 en: Check now
 tr: Проверка сега
@@ -2111,11 +2388,14 @@ tr: Последна проверка: {time}
 en: What's new
 tr: Новости
 
+en: The newest information about updates is from {time}. If that seems too old, look at the website.
+tr: Най-новата информация за обновяване е от {time}. Ако това ви се струва твърде отдавна, вижте сайта.
+
 en: Updated to version {version}
 tr: Обновено до версия {version}
 
-en: Version {version} did not start. The previous version is back.
-tr: Версия {version} не се стартира. Предишната версия е върната.
+en: Version {version} did not work properly. The previous version is back.
+tr: Версия {version} не работи както трябва. Предишната версия е върната.
 
 en: Version {version} is available, but has to be downloaded from the website.
 tr: Има версия {version}, но тя трябва да се изтегли от сайта.
@@ -2197,3 +2477,35 @@ tr: информацията за обновяване съдържа невал
 
 msg: the downloaded file is not the published one
 tr: изтегленият файл не е публикуваният
+
+# ---- Entry in Windows Explorer, and names with another extension ----
+
+en: Windows Explorer
+tr: Windows Explorer
+
+en: Open in Faster File Explorer
+tr: Отваряне във Faster File Explorer
+
+en: Offer “Open in Faster File Explorer” in the menu of folders and drives
+tr: „Отваряне във Faster File Explorer“ в менюто на папките и устройствата
+
+en: On Windows 11 you find it under “Show more options”. Turn it off before you delete this program.
+tr: В Windows 11 командата е под „Показване на още опции“. Изключете я, преди да изтриете програмата.
+
+en: At the moment it opens another copy of this program: {path}
+tr: В момента тя отваря друго копие на програмата: {path}
+
+en: Open this copy instead
+tr: Нека отваря това копие
+
+en: The menu of Windows Explorer could not be changed. {error}
+tr: Менюто на Windows Explorer не можа да се промени. {error}
+
+msg: The path of the program contains a percent sign. Move the program to another folder first.
+tr: Пътят до програмата съдържа знак за процент. Първо преместете програмата в друга папка.
+
+en: Without “.{old}” at the end, programs may not be able to open this file any more. Press Enter again to rename it anyway, or Esc to keep the old name.
+tr: Без „.{old}“ накрая програмите може вече да не могат да отварят този файл. Натиснете отново Enter, за да го преименувате въпреки това, или Esc, за да остане старото име.
+
+en: With “.{new}” instead of “.{old}” at the end, programs may not be able to open this file any more. Press Enter again to rename it anyway, or Esc to keep the old name.
+tr: С „.{new}“ вместо „.{old}“ накрая програмите може вече да не могат да отварят този файл. Натиснете отново Enter, за да го преименувате въпреки това, или Esc, за да остане старото име.

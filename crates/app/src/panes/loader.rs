@@ -5,6 +5,7 @@ use super::pool;
 use super::util::Watched;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use fx_core::format::now_filetime;
+use fx_core::i18n::{tr_msg, trf};
 use fx_core::ops::Wake;
 use fx_core::query::Query;
 use fx_core::view::{ViewModel, ViewSpec, build_view};
@@ -60,18 +61,33 @@ impl Failure {
             // DEVICE_NOT_CONNECTED, NO_SUCH_DEVICE
             (Some(21 | 53 | 1231 | 59 | 64 | 121 | 1232 | 1167 | 433), _) => (
                 FailKind::Disconnected,
-                format!("{shown} is not available. Check that the drive or network is connected."),
+                trf(
+                    "{path} is not available. Check that the drive or network is connected.",
+                    &[("path", &shown)],
+                ),
             ),
             (_, io::ErrorKind::PermissionDenied) => (
                 FailKind::Denied,
-                format!("You don't have permission to open {shown}."),
+                trf(
+                    "You don't have permission to open {path}.",
+                    &[("path", &shown)],
+                ),
             ),
             // BAD_NET_NAME, INVALID_NAME
             (Some(67 | 123), _) | (_, io::ErrorKind::NotFound) => (
                 FailKind::NotFound,
-                format!("{shown} could not be found. It may have been moved, renamed or deleted."),
+                trf(
+                    "{path} could not be found. It may have been moved, renamed or deleted.",
+                    &[("path", &shown)],
+                ),
             ),
-            _ => (FailKind::Other, format!("{shown} could not be opened: {e}")),
+            _ => (
+                FailKind::Other,
+                trf(
+                    "{path} could not be opened: {error}",
+                    &[("path", &shown), ("error", &tr_msg(&e.to_string()))],
+                ),
+            ),
         };
         Self {
             kind,
@@ -118,7 +134,7 @@ fn list(
                 if is_file(dir) {
                     failure = Failure {
                         kind: FailKind::File,
-                        ..Failure::other(format!("{} is a file.", dir.display()))
+                        ..Failure::other(trf("{path} is a file.", &[("path", &dir.display())]))
                     };
                 }
                 let resolved = loc.clone().resolve_archive(&is_file);

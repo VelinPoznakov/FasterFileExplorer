@@ -9,6 +9,7 @@ use eframe::egui::text::{CCursor, CCursorRange, CharIndex};
 use eframe::egui::{
     self, Align2, Color32, Id, Key, Modifiers, Rect, Stroke, StrokeKind, TextEdit, Ui, pos2, vec2,
 };
+use fx_core::i18n::{tr, trf};
 use fx_core::ops::OpRequest;
 use fx_core::rename::{stem_range, validate_name};
 use fx_core::text::same_name;
@@ -79,14 +80,14 @@ fn type_change(e: &Entry, name: &str) -> Option<String> {
         return None;
     }
     Some(if new.is_empty() {
-        format!(
-            "Without “.{old}” at the end, programs may not be able to open this file any more. Press Enter again to \
-             rename it anyway, or Esc to keep the old name."
+        trf(
+            "Without “.{old}” at the end, programs may not be able to open this file any more. Press Enter again to rename it anyway, or Esc to keep the old name.",
+            &[("old", &old)],
         )
     } else {
-        format!(
-            "With “.{new}” instead of “.{old}” at the end, programs may not be able to open this file any more. Press \
-             Enter again to rename it anyway, or Esc to keep the old name."
+        trf(
+            "With “.{new}” instead of “.{old}” at the end, programs may not be able to open this file any more. Press Enter again to rename it anyway, or Esc to keep the old name.",
+            &[("old", &old), ("new", &new)],
         )
     })
 }
@@ -116,7 +117,7 @@ fn check(pane: &Pane, idx: u32, text: &str) -> Option<String> {
         i != idx as usize && e.parent == me.parent && same_name(&e.name, name)
     };
     let taken = pane.entries.iter().enumerate().any(taken);
-    taken.then(|| "There is already an item with this name.".to_owned())
+    taken.then(|| tr("There is already an item with this name.").to_owned())
 }
 
 enum End {
@@ -347,7 +348,8 @@ fn commit(v: &mut View, rb: &RenameBox) {
         renames: vec![(path, name)],
     };
     let inner = OpInner::for_pane(v.pane.id);
-    let then: Then = Box::new(move |_, app| ops::start(app, "Rename".to_owned(), request, inner));
+    let then: Then =
+        Box::new(move |_, app| ops::start(app, tr("Rename").to_owned(), request, inner));
     let _ = v.st.tx.send(then);
 }
 

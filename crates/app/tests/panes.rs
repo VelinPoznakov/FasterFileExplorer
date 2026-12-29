@@ -439,3 +439,48 @@ fn the_entry_in_the_menu_of_windows_explorer_is_off_until_wanted() {
         t.steps(3);
     }
 }
+
+#[test]
+fn dates_and_sizes_start_with_the_newest_and_largest() {
+    use fx_core::view::Column;
+    let dir = tempfile::tempdir().unwrap();
+    for (name, size) in [("a", 10), ("b", 30), ("c", 20)] {
+        std::fs::write(dir.path().join(name), vec![0u8; size]).unwrap();
+    }
+    let mut t = T::open(dir.path());
+    t.act(Action::SortBy(Column::Size));
+    assert_eq!(t.names(), ["b", "c", "a"]);
+    t.act(Action::SortBy(Column::Size));
+    assert_eq!(t.names(), ["a", "c", "b"]);
+    t.act(Action::SortBy(Column::Name));
+    assert_eq!(t.names(), ["a", "b", "c"]);
+}
+
+#[test]
+fn the_keyboard_opens_menus_at_the_selected_item() {
+    let dir = folder(&["a", "b", "c"]);
+    let mut t = T::open(dir.path());
+    t.click("b", Modifiers::NONE);
+    // Far away from the item.
+    t.move_to(pos2(900.0, 600.0));
+    let row = t.rect("b");
+    t.key(Key::Menu, Modifiers::NONE);
+    t.steps(3);
+    let menu = t.h.get_by_label("Open with...").rect();
+    assert!(
+        menu.top() > row.top() && menu.left() < row.left() + 100.0,
+        "{menu:?}"
+    );
+}
+
+#[test]
+fn escape_in_the_list_ends_the_filter() {
+    let dir = folder(&["apple", "banana"]);
+    let mut t = T::open(dir.path());
+    t.act(Action::SetFilter("app".into()));
+    assert_eq!(t.names(), ["apple"]);
+    t.act(Action::FocusPane);
+    t.key(Key::Escape, Modifiers::NONE);
+    t.steps(3);
+    assert_eq!(t.names(), ["apple", "banana"]);
+}

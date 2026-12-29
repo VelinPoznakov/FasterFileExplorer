@@ -52,7 +52,7 @@ fn went_back() {
     let ui = start(Some(Notice::RolledBack {
         failed: "0.3.0".into(),
     }));
-    let text = "Version 0.3.0 did not start. The previous version is back.";
+    let text = "Version 0.3.0 did not work properly. The previous version is back.";
     assert!(ui.query_by_label(text).is_some());
 }
 
@@ -60,7 +60,7 @@ fn went_back() {
 fn a_normal_start_is_silent() {
     let ui = start(None);
     assert!(ui.query_by_label_contains("Updated to").is_none());
-    assert!(ui.query_by_label_contains("did not start").is_none());
+    assert!(ui.query_by_label_contains("did not work").is_none());
 }
 
 #[test]

@@ -10,7 +10,9 @@ use crate::Action;
 use crate::kinds;
 use crate::pictures::Pic;
 use crate::state::App;
-use eframe::egui::{self, Key, Modifiers, Rect, Sense, TextEdit, Ui, accesskit::Role, vec2};
+use eframe::egui::{
+    self, Align, Key, Layout, Modifiers, Rect, Sense, TextEdit, Ui, accesskit::Role, vec2,
+};
 use fx_core::entry::{ATTR_HIDDEN, ATTR_READONLY};
 use fx_core::i18n::{tr, tr_msg, trf, trn};
 use fx_core::ops::OpRequest;
@@ -311,6 +313,13 @@ impl Properties {
         }
     }
 
+    /// The folder all items are in, if it can be visited.
+    fn folder(&self) -> Option<&Path> {
+        let dir = self.paths.first()?.parent()?;
+        let same = self.paths.iter().all(|p| p.parent() == Some(dir));
+        (same && self.recycled.is_none()).then_some(dir)
+    }
+
     /// Always the same rows for the same selection, so that nothing moves while the values arrive.
     fn rows(&self) -> Vec<(&'static str, String)> {
         let mut rows = vec![
@@ -402,8 +411,14 @@ impl Properties {
             .min_scrolled_height(room)
             .auto_shrink([false, true])
             .show(ui, |ui| {
+                let folder = self.folder();
                 for (label, value) in &rows {
-                    fact(ui, t, label, value);
+                    match &folder {
+                        Some(dir) if *label == tr("Location") => {
+                            copyable(ui, t, label, value, &dir.display().to_string())
+                        }
+                        _ => fact(ui, t, label, value),
+                    }
                 }
                 if let Some(used) = self.drive.as_ref().and_then(used_share) {
                     let size = vec2(ui.available_width(), 10.0);
@@ -589,6 +604,20 @@ fn drive_name(kind: DriveKind) -> &'static str {
         DriveKind::RamDisk => tr("RAM disk"),
         DriveKind::Unknown => tr("Drive"),
     }
+}
+
+/// The same with a button that copies the value.
+fn copyable(ui: &mut Ui, t: &Theme, label: &str, value: &str, text: &str) {
+    const BUTTON: f32 = 22.0;
+    let room = vec2(ui.available_width(), BUTTON);
+    ui.allocate_ui_with_layout(room, Layout::right_to_left(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let copy = IconButton::new(Icon::Copy, tr("Copy path")).size(BUTTON);
+        if copy.show(ui, t).clicked() {
+            ui.ctx().copy_text(text.to_owned());
+        }
+        fact(ui, t, label, value);
+    });
 }
 
 /// One line, whatever the length of the value; the tooltip has all of it.

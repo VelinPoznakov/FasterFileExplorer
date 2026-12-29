@@ -6,6 +6,7 @@ use crate::Action;
 use crate::state::{App, LoadState, Pane};
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use eframe::egui;
+use fx_core::i18n::{tr, trf};
 use fx_core::settings::{FolderView, Settings};
 use fx_core::view::ViewSpec;
 use fx_core::{Entry, Location};
@@ -363,7 +364,7 @@ impl Pump<'_> {
                 Err(TryRecvError::Disconnected) => {
                     // Without a report at the end, the worker did not get to it.
                     done = done.or_else(|| {
-                        let text = "Reading this location was interrupted unexpectedly.".into();
+                        let text = tr("Reading this location was interrupted unexpectedly.").into();
                         Some((Err(loader::Failure::other(text)), false))
                     });
                     break;
@@ -441,7 +442,7 @@ impl Pump<'_> {
                 if truncated {
                     let count = fx_core::format::count(loader::MAX_RESULTS as u64);
                     self.actions.push(Action::Toast {
-                        text: format!("Only the first {count} results are shown."),
+                        text: trf("Only the first {n} results are shown.", &[("n", &count)]),
                         error: false,
                     });
                 }

@@ -7,7 +7,7 @@ use crate::pictures::Pic;
 use crate::state::{App, Tab, special_key};
 use crate::{Action, panes};
 use eframe::egui::{
-    self, Id, Popup, Rect, Sense, Stroke, Ui, ViewportCommand, accesskit::Role, pos2, vec2,
+    self, Id, Rect, Sense, Stroke, Ui, ViewportCommand, accesskit::Role, pos2, vec2,
 };
 use fx_core::Location;
 use fx_core::history::History;
@@ -16,7 +16,7 @@ use fx_core::settings::StartWith;
 use std::time::Duration;
 
 const MAX_CLOSED: usize = 25;
-const MIN_WIDTH: f32 = 96.0;
+const MIN_WIDTH: f32 = 120.0;
 const MAX_WIDTH: f32 = 190.0;
 const GAP: f32 = 6.0;
 /// Files dragged over a tab for this long bring it to the front.
@@ -161,6 +161,8 @@ fn tab(ui: &mut Ui, app: &mut App, t: &Theme, i: usize, width: f32) {
         egui::Vec2::splat(20.0),
     );
 
+    let closable = active || resp.contains_pointer();
+
     if ui.is_rect_visible(rect) {
         let hover = widgets::fade(ui, resp.id, resp.contains_pointer() && !active);
         ui.painter()
@@ -188,7 +190,12 @@ fn tab(ui: &mut Ui, app: &mut App, t: &Theme, i: usize, width: f32) {
             (widgets::body(ui), t.text_dim)
         };
         let left = icon.right() + 8.0;
-        let room = close_rect.left() - left - 4.0;
+        let end = if closable {
+            close_rect.left() - 4.0
+        } else {
+            rect.right() - 10.0
+        };
+        let room = end - left;
         widgets::line(ui, pos2(left, rect.center().y), &title, font, color, room);
     }
     widgets::describe_selected(
@@ -198,7 +205,7 @@ fn tab(ui: &mut Ui, app: &mut App, t: &Theme, i: usize, width: f32) {
         &trf("Tab {title}", &[("title", &title)]),
     );
 
-    if active || resp.contains_pointer() {
+    if closable {
         let close = ui.interact(close_rect, Id::unique(("tab-close", id)), Sense::click());
         if close.hovered() {
             ui.painter()
@@ -279,7 +286,7 @@ fn switch_while_dragging(ui: &Ui, app: &mut App, i: usize, rect: Rect) {
 }
 
 fn tab_menu(app: &mut App, t: &Theme, resp: &egui::Response, i: usize, loc: &Location) {
-    Popup::context_menu(resp).show(|ui| {
+    widgets::context_menu(resp, |ui| {
         if MenuItem::new(Icon::Add, tr("New tab"))
             .shortcut("Ctrl+T")
             .show(ui, t)

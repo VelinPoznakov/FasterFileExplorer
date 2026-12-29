@@ -47,6 +47,7 @@ use crate::state::{App, ImageCache, Pane};
 use crate::{Action, chrome};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use eframe::egui::{self, Rect, vec2};
+use fx_core::i18n::tr;
 use fx_core::settings::{FolderView, Settings};
 use fx_core::view::{Column, ViewModel, ViewSpec};
 use fx_core::{Entry, Location};
@@ -210,13 +211,12 @@ fn tidy_temporary_files(ctx: &egui::Context, tx: Sender<Then>) {
     pool::run(move || {
         for dir in temps::clean_up(&temps::base()).into_iter().take(3) {
             let text =
-                "Files you saved while looking at something from a .zip are still in a temporary \
-                        folder. Move them to a safe place."
+                tr("Files you saved while looking at something from a .zip are still in a temporary folder. Move them to a safe place.")
                     .to_owned();
             let action = Box::new(Action::ShowKept(dir));
             let offer = Action::Offer {
                 text,
-                button: "Open folder".into(),
+                button: tr("Open folder").into(),
                 action,
             };
             let _ = tx.send(Box::new(move |_, app| app.push(offer)));
@@ -559,7 +559,8 @@ fn pane_title(ui: &egui::Ui, app: &App, index: usize, rect: Rect, loc: &Location
         align: egui::Align::Min,
         mark: None,
     };
-    let g = paint::galley(&p, text);
+    // The end of a long path tells the panes apart.
+    let (g, _) = paint::name(&p, text);
     paint::text_in(&p, rect.shrink2(vec2(8.0, 0.0)), g, theme.text);
 }
 

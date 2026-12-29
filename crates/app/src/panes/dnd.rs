@@ -10,6 +10,7 @@ use eframe::egui::{
     pos2, vec2,
 };
 use fx_core::Location;
+use fx_core::i18n::{msg, tr_msg, trf, trn};
 use fx_core::location::{is_same_or_inside, same_path};
 use fx_core::text::name_key;
 use fx_shell::drag::{DragResult, DropAction, DropEvent, DropTarget};
@@ -352,16 +353,18 @@ fn hand_over(app: &mut App) {
         Ok(DragResult::Dropped(action)) => {
             if action == DropAction::Move {
                 // Done by another program, which alone can take it back.
-                app.undo.barrier(format!(
-                    "Move {} to another program",
-                    super::transfer::what(&paths)
+                app.undo.barrier(super::transfer::label_for(
+                    &paths,
+                    "Move {name} to another program",
+                    "Move {n} item to another program",
+                    "Move {n} items to another program",
                 ));
             }
             ops::touch_paths(app, paths.iter());
         }
         Ok(DragResult::Cancelled) => {}
         Err(e) => app.push(Action::Toast {
-            text: format!("Dragging failed: {e}"),
+            text: trf("Dragging failed: {error}", &[("error", &tr_msg(&e))]),
             error: true,
         }),
     }
@@ -466,9 +469,9 @@ fn ghost(ctx: &egui::Context, app: &mut App, action: DropAction, target: Option<
     let p = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::unique("drag ghost")));
     let verb = match action {
         DropAction::None => None,
-        DropAction::Copy => Some("Copy to"),
-        DropAction::Move => Some("Move to"),
-        DropAction::Link => Some("Create link in"),
+        DropAction::Copy => Some(msg("Copy to {folder}")),
+        DropAction::Move => Some(msg("Move to {folder}")),
+        DropAction::Link => Some(msg("Create link in {folder}")),
     };
     let name = |path: &Path| {
         path.file_name().map_or_else(
@@ -480,8 +483,8 @@ fn ghost(ctx: &egui::Context, app: &mut App, action: DropAction, target: Option<
         .zip(target)
         // Pseudo targets of the sidebar (Recycle Bin, pinned folders) are not places to copy to.
         .map(|(verb, t)| match t.dest.is_absolute() {
-            true => format!("{verb} {}", name(&t.dest)),
-            false => name(&t.dest),
+            true => trf(verb, &[("folder", &name(&t.dest))]),
+            false => crate::chrome::drop_name(&t.dest).map_or_else(|| name(&t.dest), str::to_owned),
         });
     let font = egui::TextStyle::Body.resolve(&ctx.global_style());
     let mut top = drag.pos + vec2(14.0, 16.0);
@@ -494,7 +497,7 @@ fn ghost(ctx: &egui::Context, app: &mut App, action: DropAction, target: Option<
         });
         let label = match drag.paths.as_slice() {
             [one] => name(one),
-            many => format!("{} items", fx_core::format::count(many.len() as u64)),
+            many => trn(many.len() as u64, "{n} item", "{n} items", &[]),
         };
         let g = paint::galley(
             &p,

@@ -2,12 +2,12 @@
 use super::icons::Icon;
 use super::theme::Theme;
 use super::widgets::{
-    GROUP_PAD, IconButton, Mark, MenuItem, TextButton, group, menu_separator, segments,
+    GROUP_PAD, IconButton, Mark, MenuItem, TextButton, drop_down, group, menu_separator, segments,
     segments_width,
 };
 use crate::Action;
-use crate::state::App;
-use eframe::egui::{self, Popup, Ui};
+use crate::state::{App, LoadState};
+use eframe::egui::{self, Ui};
 use fx_core::Location;
 use fx_core::i18n::{msg, tr, trf};
 use fx_core::settings::{SidePane, ThemeChoice};
@@ -51,7 +51,8 @@ pub fn can(app: &App) -> Can {
                 .get(i as usize)
                 .is_some_and(|e| !e.is_dir() && e.ext().eq_ignore_ascii_case("zip"))
         });
-    let folder = matches!(loc, Location::Folder(_));
+    // Nothing can be put into a folder that could not be opened.
+    let folder = matches!(loc, Location::Folder(_)) && !matches!(pane.load, LoadState::Failed(_));
     let bin = matches!(loc, Location::RecycleBin);
     Can {
         items,
@@ -317,7 +318,7 @@ fn sort_button(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, size: f32) {
         .enabled(c.list)
         .size(size)
         .show(ui, t);
-    Popup::menu(&resp).show(|ui| {
+    drop_down(&resp, |ui| {
         sort_menu(ui, app, t);
         menu_separator(ui, t);
         MenuItem::new(Icon::Group, tr("Group by")).submenu(ui, t, |ui| group_menu(ui, app, t));
@@ -326,9 +327,12 @@ fn sort_button(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, size: f32) {
 
 fn side_button(ui: &mut Ui, app: &mut App, t: &Theme, size: f32) {
     let side = app.settings.side_pane;
+    // Start pages have none.
+    let possible = !super::is_start_page(app);
     let resp = IconButton::new(Icon::SidePane, tr("Side pane"))
         .shortcut("Alt+P")
-        .selected(side != SidePane::None)
+        .enabled(possible)
+        .selected(possible && side != SidePane::None)
         .size(size)
         .show(ui, t);
     if resp.clicked() {
@@ -350,7 +354,7 @@ fn show_block(ui: &mut Ui, app: &mut App, t: &Theme, block: Block, size: f32) {
         Block::New => {
             let enabled = can(app).create;
             let resp = new_button(enabled).show(ui, t, size);
-            Popup::menu(&resp).show(|ui| new_menu(ui, app, t));
+            drop_down(&resp, |ui| new_menu(ui, app, t));
         }
         Block::Text(item) => {
             if Block::button(&item).show(ui, t, size).clicked() {
@@ -393,7 +397,7 @@ fn more(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, rest: Vec<Block>, size: f
     let resp = IconButton::new(Icon::More, tr("More options"))
         .size(size)
         .show(ui, t);
-    Popup::menu(&resp).show(|ui| {
+    drop_down(&resp, |ui| {
         let any = !rest.is_empty();
         let entry = |ui: &mut Ui, app: &mut App, item: Item| {
             let entry = MenuItem::new(item.icon, item.label)
@@ -669,7 +673,7 @@ pub fn view_menu(ui: &mut Ui, app: &mut App, t: &Theme) {
             ui,
             app,
             t,
-            tr("Navigation pane"),
+            tr("Sidebar"),
             "",
             sidebar,
             Action::ToggleSidebar,
@@ -694,7 +698,7 @@ pub fn view_menu(ui: &mut Ui, app: &mut App, t: &Theme) {
             ui,
             app,
             t,
-            tr("Second file pane"),
+            tr("Dual pane"),
             "",
             dual,
             Action::ToggleDualPane,

@@ -12,6 +12,7 @@ use eframe::egui::{
     pos2, vec2,
 };
 use fx_core::Location;
+use fx_core::i18n::{tr, trf};
 use fx_core::query::{Matcher, Query};
 use fx_core::text::{find_folded, search_key};
 use fx_core::view::{Column, ViewMode};
@@ -623,7 +624,7 @@ fn message(v: &mut View, ui: &mut Ui, view: Rect) {
     let (icon, text, button) = match (v.pane.location(), age) {
         (Location::Search { .. }, Some(_)) => {
             let checked = fx_core::format::count(v.pane.scanned);
-            let text = format!("Searching… {checked} items checked");
+            let text = trf("Searching… {n} items checked", &[("n", &checked)]);
             (Icon::Search, text, None)
         }
         // Don't flash a message for folders that load at once.
@@ -633,33 +634,33 @@ fn message(v: &mut View, ui: &mut Ui, view: Rect) {
                 ui.ctx().request_repaint_after(PATIENCE - age);
                 return;
             }
-            (Icon::Clock, "Loading…".to_owned(), None)
+            (Icon::Clock, tr("Loading…").to_owned(), None)
         }
         _ if v.pane.inner.job.is_some() => return,
         _ if !v.pane.filter.is_empty() => (
             Icon::Search,
-            format!("No items match “{}”.", v.pane.filter),
-            Some(("Show all items", Action::SetFilter(String::new()))),
+            trf("No items match “{filter}”.", &[("filter", &v.pane.filter)]),
+            Some((tr("Show all items"), Action::SetFilter(String::new()))),
         ),
         (Location::Search { .. }, _) => (
             Icon::Search,
-            "No items match your search.".to_owned(),
-            Some(("Change the search", Action::FocusSearch)),
+            tr("No items match your search.").to_owned(),
+            Some((tr("Change the search"), Action::FocusSearch)),
         ),
         (Location::RecycleBin, _) => (
             Icon::Delete,
-            "The Recycle Bin is empty.".to_owned(),
-            Some(("Go to Home", Action::Navigate(Location::Home))),
+            tr("The Recycle Bin is empty.").to_owned(),
+            Some((tr("Go to Home"), Action::Navigate(Location::Home))),
         ),
         _ if !v.pane.entries.is_empty() => (
             Icon::Hidden,
-            "All items in this folder are hidden.".to_owned(),
-            Some(("Show hidden items", Action::ToggleShowHidden)),
+            tr("All items in this folder are hidden.").to_owned(),
+            Some((tr("Show hidden items"), Action::ToggleShowHidden)),
         ),
         _ => (
             Icon::Folder,
-            "This folder is empty.".to_owned(),
-            folder.then_some(("New folder", Action::NewFolder)),
+            tr("This folder is empty.").to_owned(),
+            folder.then_some((tr("New folder"), Action::NewFolder)),
         ),
     };
     ui.scope_builder(notice_area(view, "message"), |ui| {
@@ -700,24 +701,24 @@ fn failure(v: &mut View, ui: &mut Ui, rect: Rect, text: &str) {
     use super::loader::FailKind;
     let kind = v.pane.inner.fail.as_ref().map(|f| f.kind);
     let (icon, title) = match kind {
-        Some(FailKind::NotFound) => (Icon::Folder, "Folder not found"),
-        Some(FailKind::Denied) => (Icon::Shield, "Access denied"),
-        Some(FailKind::Disconnected) => (Icon::Network, "Location not available"),
-        _ => (Icon::Warning, "Can't show this location"),
+        Some(FailKind::NotFound) => (Icon::Folder, tr("Folder not found")),
+        Some(FailKind::Denied) => (Icon::Shield, tr("Access denied")),
+        Some(FailKind::Disconnected) => (Icon::Network, tr("Location not available")),
+        _ => (Icon::Warning, tr("Can't show this location")),
     };
     ui.scope_builder(notice_area(rect, "failure"), |ui| {
         ui.vertical_centered(|ui| {
             notice(v, ui, icon, Some(title), text);
-            if chrome::plain_button(ui, "Try again") {
+            if chrome::plain_button(ui, tr("Try again")) {
                 sync::start_load(ui.ctx(), v.settings, v.pane);
             }
             if kind != Some(FailKind::Denied)
                 && v.pane.location().parent().is_some()
-                && chrome::plain_button(ui, "Go to the nearest folder")
+                && chrome::plain_button(ui, tr("Go to the nearest folder"))
             {
                 v.st.go_to_nearest(ui.ctx(), v.pane);
             }
-            if v.pane.history.can_back() && chrome::plain_button(ui, "Back") {
+            if v.pane.history.can_back() && chrome::plain_button(ui, tr("Back")) {
                 v.actions.push(Action::Back);
             }
         });

@@ -87,7 +87,7 @@ pub enum Action {
     SelectNone,
     InvertSelection,
     SetViewMode(ViewMode),
-    /// Same column again flips the direction.
+    /// Same column again flips the direction; dates and sizes start with the newest and largest.
     SortBy(Column),
     SetSortDescending(bool),
     SetGroup(GroupBy),

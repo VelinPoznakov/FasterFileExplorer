@@ -9,7 +9,7 @@ use crate::pictures::Pic;
 use crate::state::App;
 use crate::{Action, panes};
 use eframe::egui::{
-    self, Popup, Rect, Response, Sense, Stroke, StrokeKind, Ui, accesskit::Role, pos2, vec2,
+    self, Rect, Response, Sense, Stroke, StrokeKind, Ui, accesskit::Role, pos2, vec2,
 };
 use fx_core::Location;
 use fx_core::format;
@@ -102,7 +102,7 @@ fn open_folder(ui: &Ui, app: &mut App, resp: &Response, path: &Path) {
 }
 
 fn folder_menu(app: &mut App, t: &Theme, resp: &Response, path: &Path) {
-    Popup::context_menu(resp).show(|ui| {
+    widgets::context_menu(resp, |ui| {
         let loc = Location::Folder(path.to_path_buf());
         if MenuItem::new(Icon::Folder, tr("Open"))
             .show(ui, t)
@@ -165,7 +165,7 @@ fn folder_cards(ui: &mut Ui, app: &mut App, t: &Theme, salt: &str, folders: &[(S
             room,
         );
         let parent = path.parent().unwrap_or(path).to_string_lossy().into_owned();
-        let sub = widgets::short_path(&parent, (room / 6.0) as usize);
+        let sub = widgets::fitting_path(ui, &parent, &widgets::small(ui), room);
         widgets::line(
             ui,
             pos2(left, rect.center().y + 9.0),
@@ -368,7 +368,7 @@ fn recent_files(ui: &mut Ui, app: &mut App, t: &Theme) {
         if resp.clicked() {
             app.push(Action::OpenPath(path.clone()));
         }
-        Popup::context_menu(&resp).show(|ui| {
+        widgets::context_menu(&resp, |ui| {
             if MenuItem::new(Icon::Document, tr("Open"))
                 .show(ui, t)
                 .clicked()
