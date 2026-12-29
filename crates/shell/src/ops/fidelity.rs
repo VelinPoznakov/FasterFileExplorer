@@ -8,12 +8,13 @@ use std::process::Command;
 use std::time::{Duration, SystemTime};
 use windows::Win32::Foundation::{HLOCAL, LocalFree};
 use windows::Win32::Security::Authorization::{
-    ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW, SDDL_REVISION_1,
+    ConvertSecurityDescriptorToStringSecurityDescriptorW,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SDDL_REVISION_1,
     SE_FILE_OBJECT,
 };
 use windows::Win32::Security::{
     DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR,
+    PSECURITY_DESCRIPTOR, SetFileSecurityW,
 };
 use windows::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAGS_AND_ATTRIBUTES, FindClose, FindFirstStreamW,
@@ -26,10 +27,32 @@ use windows::Win32::UI::Shell::{
 use windows::core::{PCWSTR, PWSTR};
 
 pub fn tool(program: &str, args: &[&str]) -> bool {
+    // `cmd` takes `/sub` in an unquoted path for a switch.
+    let plain = |a: &&str| {
+        if a.contains(":\\") {
+            a.replace('/', "\\")
+        } else {
+            (*a).to_owned()
+        }
+    };
     Command::new(program)
-        .args(args)
+        .args(args.iter().map(plain))
         .output()
         .is_ok_and(|o| o.status.success())
+}
+
+/// Rights of the older kind, without the "auto-inherited" flag, as the roots of many drives have them.
+pub fn old_style_rights(folder: &Path) {
+    let text = windows::core::w!("D:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;BU)");
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: valid strings; the descriptor is allocated with LocalAlloc and freed here.
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(text, SDDL_REVISION_1, &mut sd, None)
+            .unwrap();
+        let set = SetFileSecurityW(&verbatim(folder), DACL_SECURITY_INFORMATION, sd);
+        LocalFree(Some(HLOCAL(sd.0)));
+        set.ok().unwrap();
+    }
 }
 
 pub fn set_times(path: &Path, seconds_ago: u64) {

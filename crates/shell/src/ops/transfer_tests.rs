@@ -1,4 +1,6 @@
-use super::fidelity::{build, by_windows, describe, differences, set_attrs, set_times, tool};
+use super::fidelity::{
+    build, by_windows, describe, differences, old_style_rights, set_attrs, set_times, tool,
+};
 use super::tests::{
     allow_windows, bin_items_of, clean, copy, mv, names, quiet, read, run, temp, write,
 };
@@ -1020,12 +1022,12 @@ fn copies_have_the_right_details() {
 fn replacements_and_moves_have_the_right_details() {
     let started = SystemTime::now();
     std::thread::sleep(Duration::from_millis(20));
-    let (_t, d) = temp();
-    for moving in [false, true] {
-        let (src, dst) = (
-            d.join(format!("src{moving}")),
-            d.join(format!("dst{moving}")),
-        );
+    for (moving, old_style) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (_t, d) = temp();
+        if old_style {
+            old_style_rights(&d);
+        }
+        let (src, dst) = (d.join("src"), d.join("dst"));
         let old = write(&dst.join("f"), "old");
         assert!(tool(
             "icacls",

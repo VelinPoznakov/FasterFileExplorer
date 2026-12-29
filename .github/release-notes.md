@@ -11,6 +11,7 @@ The first public beta of Faster File Explorer: a native desktop file manager for
 
 ## Please note
 This is a beta. Keep backups of important files.
+- **No automatic updates yet.** Look at the website or this page now and then, and replace the old .exe with the new one. Automatic updates are planned for the next version.
 - Not tested yet: USB sticks and other FAT/exFAT drives, a second hard disk, network drives, files kept online only, and administrator prompts.
 - Dragging files to and from other programs and the shortcuts for copy and paste were only tested automatically, not by hand.
 - Video, PDF and Office files show an icon instead of a preview.

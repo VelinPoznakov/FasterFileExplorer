@@ -237,14 +237,17 @@ impl Engine {
             Copying::run(self, vec![item], parent, Taken::Fail, true);
             return Ok(self.take_moved(before));
         }
+        let (old, new) = (from.parent().unwrap_or(from), disk_path(parent));
+        let other_rights = !same_folder
+            && !in_recycle_bin(from)
+            && disk::passed_on(&disk_path(old)) != disk::passed_on(&new);
+        let rights = other_rights
+            .then(|| disk::Rights::of(&disk_path(from)).ok())
+            .flatten();
         match move_raw(from, to) {
             Ok(()) => {
-                let (old, new) = (from.parent().unwrap_or(from), disk_path(parent));
-                if !same_folder
-                    && !in_recycle_bin(from)
-                    && disk::passed_on(&disk_path(old)) != disk::passed_on(&new)
-                {
-                    let _ = disk::adopt_rights(&disk_path(to));
+                if let Some(rights) = rights {
+                    let _ = disk::adopt_rights(&disk_path(to), &rights);
                 }
                 Ok(Some(to.to_owned()))
             }

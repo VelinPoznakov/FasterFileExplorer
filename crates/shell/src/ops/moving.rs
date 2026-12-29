@@ -434,10 +434,13 @@ impl<'a> Moving<'a> {
         let place = &self.places[step.place];
         let (from, to) = (place.from.join(&step.old_name), place.to.join(&step.name));
         let shown = step.shown.as_ref().filter(|_| step.replace);
+        let rights = (place.other_rights && !step.facts.is_link)
+            .then(|| disk::Rights::of(&from).ok())
+            .flatten();
         held::relocate(&from, &step.facts.id, &to, shown)?;
-        if place.other_rights && !step.facts.is_link {
+        if let Some(rights) = rights {
             // The item is where it belongs; like Explorer, do not make a fuss if only this fails.
-            let _ = disk::adopt_rights(&to);
+            let _ = disk::adopt_rights(&to, &rights);
         }
         Ok(())
     }
