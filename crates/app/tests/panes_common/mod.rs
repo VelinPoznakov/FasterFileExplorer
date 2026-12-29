@@ -110,7 +110,9 @@ impl T {
     }
     #[track_caller]
     pub fn idle(&mut self) {
-        self.wait("operations", |a| a.ops.is_empty() && a.actions.is_empty());
+        self.wait("operations", |a| {
+            fx_app::panes::working(a) == 0 && a.actions.is_empty()
+        });
         self.h.step();
     }
 

@@ -78,6 +78,26 @@ pub fn start(app: &mut App, label: String, request: OpRequest, mut inner: OpInne
     expect_renames(app, &request);
     let panes = app.tabs.iter().flat_map(|t| &t.panes);
     inner.moves = panes.map(|p| (p.id, p.inner.moves)).collect();
+    let op = Prepared {
+        label,
+        request,
+        inner,
+    };
+    undoing::launch_or_hold(app, op);
+}
+
+pub struct Prepared {
+    pub label: String,
+    pub request: OpRequest,
+    pub inner: OpInner,
+}
+
+pub fn launch(app: &mut App, op: Prepared) {
+    let Prepared {
+        label,
+        request,
+        inner,
+    } = op;
     let wake = paced_wake(&app.ctx);
     let handle = match request {
         OpRequest::Compress { sources, zip } => fx_fs::archive::start_compress(sources, zip, wake),
@@ -120,7 +140,7 @@ fn collect_renames<'a>(request: &'a OpRequest, out: &mut Vec<(&'a Path, OsString
         OpRequest::Rename { renames } => {
             for (path, name) in renames {
                 if let (Some(dir), Some(old)) = (path.parent(), path.file_name()) {
-                    out.push((dir, merge::key(old), merge::key(name.as_ref())));
+                    out.push((dir, old.to_owned(), name.into()));
                 }
             }
         }
@@ -132,7 +152,7 @@ fn collect_renames<'a>(request: &'a OpRequest, out: &mut Vec<(&'a Path, OsString
                         .parent()
                         .is_some_and(|d| folder_key(d) == folder_key(dir))
                 {
-                    out.push((dir, merge::key(old), merge::key(new)));
+                    out.push((dir, old.to_owned(), new.to_owned()));
                 }
             }
         }
@@ -141,7 +161,7 @@ fn collect_renames<'a>(request: &'a OpRequest, out: &mut Vec<(&'a Path, OsString
     }
 }
 
-fn folder_key(path: &Path) -> OsString {
+pub fn folder_key(path: &Path) -> OsString {
     let key = merge::key(path.as_os_str());
     match key.to_str().and_then(|s| s.strip_suffix('\\')) {
         Some(s) => s.into(),
@@ -158,12 +178,13 @@ pub fn pump(ctx: &egui::Context, app: &mut App) {
                 i += 1;
                 continue;
             }
-            // The engine died without a report. What it did is unknown, so nothing can be undone.
+            // The engine died without a report. What it did is unknown.
             Err(TryRecvError::Disconnected) => OpOutcome {
                 errors: vec![OpError {
                     path: PathBuf::new(),
                     message: "The operation was interrupted unexpectedly.".into(),
                 }],
+                not_undoable: true,
                 ..Default::default()
             },
         };
@@ -180,10 +201,14 @@ fn finish(app: &mut App, op: RunningOp, outcome: OpOutcome) {
     let entry = inner.entry.take();
     // Where the toast's "Undo" leads; the new entry on either stack still has to learn what it is about.
     let (mut undo, mut new) = (None, None);
+    if outcome.not_undoable && inner.kind == Kind::Undo {
+        // Nobody knows the state now; nothing older or newer may build on it unnoticed.
+        app.undo.barrier(label.clone());
+    }
     match (inner.kind, entry) {
         (Kind::Normal, _) => {
             undo = app.undo.push(label.clone(), &outcome);
-            new = undo;
+            new = app.undo.unstamped();
         }
         // What was done can be reversed again; what was not can be tried again.
         (Kind::Undo, entry) => {
@@ -209,7 +234,13 @@ fn finish(app: &mut App, op: RunningOp, outcome: OpOutcome) {
             }
         }
         (Kind::Redo, entry) => {
-            new = app.undo.redone(label.clone(), &outcome);
+            new = if outcome.not_undoable {
+                // Like a new operation: everything that was built on the old state is void.
+                app.undo.push(label.clone(), &outcome);
+                app.undo.unstamped()
+            } else {
+                app.undo.redone(label.clone(), &outcome)
+            };
             if let Some(entry) = entry
                 && let Some(rest) = remaining(entry.redo.clone(), &outcome)
             {
@@ -226,7 +257,9 @@ fn finish(app: &mut App, op: RunningOp, outcome: OpOutcome) {
         }
         (Kind::Quiet, _) => {}
     }
-    undoing::stamp(app, new);
+    if !outcome.records.is_empty() {
+        undoing::stamp(app, new);
+    }
     if inner.cut && !outcome.records.is_empty() {
         fx_shell::clipboard::finish_cut();
         app.panes.cut = None;

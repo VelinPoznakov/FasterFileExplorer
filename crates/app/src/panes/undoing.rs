@@ -1,13 +1,16 @@
 //! Ctrl+Z and Ctrl+Y, one after the other. Undo acts on whatever lies at a path *now*, so before anything is recycled or
 //! moved back it is compared with what the operation left behind; if it has changed since, the user decides.
-use super::ops::{self, Kind, OpInner, background, toast};
+use super::ops::{self, Kind, OpInner, Prepared, background, folder_key, toast};
 use crate::state::App;
 use crate::{Action, chrome};
 use fx_core::entry::Entry;
 use fx_core::format::count;
+use fx_core::ops::OpRequest;
 use fx_core::undo::{Stamp, Stamps, UndoEntry, at_risk};
 use std::collections::{HashSet, VecDeque};
+use std::ffi::OsString;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
 /// Items looked at to recognise changes inside folders, per operation.
@@ -40,6 +43,10 @@ pub struct Undoing {
     /// `UndoStack::changes` when the current entry was taken.
     since: u64,
     asked: Option<Asked>,
+    /// Entries whose stamps are being collected, and where.
+    pub(super) stamping: Vec<(u64, Vec<PathBuf>)>,
+    /// Operations waiting for that.
+    held: Vec<Prepared>,
 }
 
 pub fn request(app: &mut App, redo: bool, only: Option<u64>) {
@@ -61,13 +68,118 @@ pub fn stamp(app: &mut App, id: Option<u64>) {
     let Some((id, paths)) = id.and_then(|id| Some((id, app.undo.to_stamp(id)?))) else {
         return;
     };
+    let stamping = &mut app.panes.undoing.stamping;
+    if stamping.iter().any(|(other, _)| *other == id) {
+        return;
+    }
+    stamping.push((id, paths.clone()));
     background(app, move || {
-        let stamps = collect(paths);
+        // Without stamps, undo asks. Without an answer, the operations held back would wait for ever.
+        let stamps = catch_unwind(AssertUnwindSafe(|| collect(paths))).unwrap_or_default();
         Some(Box::new(move |_, app| {
             app.undo.set_stamps(id, stamps);
-            advance(app);
+            stamped(app, id);
         }))
     });
+}
+
+pub(super) fn stamped(app: &mut App, id: u64) {
+    app.panes.undoing.stamping.retain(|(other, _)| *other != id);
+    for op in std::mem::take(&mut app.panes.undoing.held) {
+        launch_or_hold(app, op);
+    }
+    advance(app);
+}
+
+/// Start an operation, but not before the items it is about to change have been recorded for the undo of the previous
+/// one. That takes a moment only. Otherwise undo would find them different later on, and ask for no reason.
+pub fn launch_or_hold(app: &mut App, op: Prepared) {
+    let undoing = &app.panes.undoing;
+    let mut before = Area::default();
+    undoing
+        .stamping
+        .iter()
+        .for_each(|(_, paths)| before.add(paths.iter().map(PathBuf::as_path)));
+    // Their order must stay the same, too.
+    undoing
+        .held
+        .iter()
+        .for_each(|op| before.add(changed_by(&op.request)));
+    if before.touches(&changed_by(&op.request)) {
+        app.panes.undoing.held.push(op);
+    } else {
+        ops::launch(app, op);
+    }
+}
+
+pub fn held(app: &App) -> usize {
+    app.panes.undoing.held.len()
+}
+
+/// The window is about to close.
+pub fn drop_held(app: &mut App) {
+    app.panes.undoing.held.clear();
+}
+
+/// Paths, and folders whose content changes.
+fn changed_by(request: &OpRequest) -> Vec<&Path> {
+    fn collect<'a>(request: &'a OpRequest, out: &mut Vec<&'a Path>) {
+        match request {
+            OpRequest::Copy { dest_dir, .. }
+            | OpRequest::CreateShortcuts { dest_dir, .. }
+            | OpRequest::Extract { dest_dir, .. } => out.push(dest_dir),
+            OpRequest::Move {
+                sources, dest_dir, ..
+            } => {
+                out.push(dest_dir);
+                out.extend(sources.iter().map(PathBuf::as_path));
+            }
+            OpRequest::Delete { paths, .. } => out.extend(paths.iter().map(PathBuf::as_path)),
+            OpRequest::Rename { renames } => out.extend(renames.iter().map(|(p, _)| p.as_path())),
+            OpRequest::CreateFolder { parent, .. } | OpRequest::CreateFile { parent, .. } => {
+                out.push(parent)
+            }
+            OpRequest::Restore { items: pairs } | OpRequest::MoveExact { pairs } => {
+                out.extend(pairs.iter().flat_map(|(a, b)| [a.as_path(), b.as_path()]))
+            }
+            OpRequest::Compress { zip, .. } => out.push(zip),
+            OpRequest::Batch(steps) => steps.iter().for_each(|s| collect(s, out)),
+            OpRequest::EmptyRecycleBin => {}
+        }
+    }
+    let mut out = Vec::new();
+    collect(request, &mut out);
+    out
+}
+
+/// Items with everything inside them, and the folders that lead to them.
+#[derive(Default)]
+struct Area {
+    items: HashSet<OsString>,
+    above: HashSet<OsString>,
+}
+
+impl Area {
+    fn add<'a>(&mut self, paths: impl IntoIterator<Item = &'a Path>) {
+        for path in paths {
+            self.items.insert(folder_key(path));
+            for dir in path.ancestors().skip(1) {
+                // The rest is there already.
+                if !self.above.insert(folder_key(dir)) {
+                    break;
+                }
+            }
+        }
+    }
+    fn touches(&self, paths: &[&Path]) -> bool {
+        !self.items.is_empty()
+            && paths.iter().any(|path| {
+                self.above.contains(&folder_key(path))
+                    || path
+                        .ancestors()
+                        .any(|p| self.items.contains(&folder_key(p)))
+            })
+    }
 }
 
 /// The operation of an undo or redo has ended.
@@ -100,7 +212,14 @@ fn advance(app: &mut App) {
         };
         if entry.barrier {
             app.panes.undoing.waiting.pop_front();
-            let text = format!("“{}” can't be undone.", entry.label);
+            let text = if entry.partly {
+                format!(
+                    "“{}” can't be undone completely. Undo once more takes back the part that can.",
+                    entry.label
+                )
+            } else {
+                format!("“{}” can't be undone.", entry.label)
+            };
             app.push(Action::Toast { text, error: false });
             continue;
         }

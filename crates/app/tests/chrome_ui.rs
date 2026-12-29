@@ -486,7 +486,9 @@ fn bulk_rename_end_to_end() {
     wait_ui(&mut ui, "renamed files", |_| {
         dir.path().join("trip (1).txt").exists() || dir.path().join("trip (1).log").exists()
     });
-    wait(&mut ui, "operation to finish", |a| a.ops.is_empty());
+    wait(&mut ui, "operation to finish", |a| {
+        fx_app::panes::working(a) == 0
+    });
     let mut names: Vec<String> = std::fs::read_dir(dir.path())
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
@@ -767,6 +769,7 @@ fn failed_operations_list_their_errors() {
         records,
         errors: vec![error("link")],
         aborted: false,
+        not_undoable: false,
     })
     .unwrap();
     wait_ui(&mut ui, "error list", |ui| {
@@ -1130,7 +1133,9 @@ fn properties_show_facts_without_moving_and_rename() {
         dir.path().join("renamed.txt").exists()
     });
     assert!(!dir.path().join("one.txt").exists());
-    wait(&mut ui, "operation to finish", |a| a.ops.is_empty());
+    wait(&mut ui, "operation to finish", |a| {
+        fx_app::panes::working(a) == 0
+    });
 }
 
 #[test]

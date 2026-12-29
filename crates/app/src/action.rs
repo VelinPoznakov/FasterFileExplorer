@@ -30,6 +30,8 @@ pub enum Action {
     OpenTerminal,
     Properties,
     Cut,
+    /// After `ConfirmPartial`.
+    CutConfirmed(Vec<PathBuf>),
     Copy,
     /// Paste into the current folder.
     Paste,
@@ -73,6 +75,8 @@ pub enum Action {
     UndoOperation(u64),
     /// Answer to `ConfirmUndo`.
     UndoConfirmed(bool),
+    /// Show a temporary folder in which the user has left files.
+    ShowKept(PathBuf),
     Redo,
     /// Start a raw request with an undo label.
     RunOp {
@@ -133,6 +137,18 @@ pub enum Action {
         permanent: bool,
     },
     ConfirmEmptyRecycleBin,
+    /// Everything was selected while the list was still growing: may `then` be done with the `count` items found so far?
+    ConfirmPartial {
+        verb: String,
+        count: usize,
+        then: Box<Action>,
+    },
+    /// A message with a button.
+    Offer {
+        text: String,
+        button: String,
+        action: Box<Action>,
+    },
     /// Items have changed since the operation that is to be undone (or redone). Answer with `UndoConfirmed`.
     ConfirmUndo {
         label: String,

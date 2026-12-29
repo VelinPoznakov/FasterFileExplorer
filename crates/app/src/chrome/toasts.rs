@@ -9,6 +9,7 @@ use fx_core::ops::{OpError, OpOutcome, OpRecord};
 
 const LIFETIME: f64 = 5.0;
 const LIFETIME_ERROR: f64 = 10.0;
+const LIFETIME_OFFER: f64 = 60.0;
 const MAX: usize = 4;
 
 struct Toast {
@@ -17,6 +18,8 @@ struct Toast {
     error: bool,
     /// Offers "Undo" as long as this operation is still the one that Ctrl+Z would undo.
     undo: Option<u64>,
+    /// Another button and what it does.
+    offer: Option<(String, Action)>,
     /// egui time; set when first shown.
     until: Option<f64>,
 }
@@ -31,12 +34,26 @@ impl Toasts {
     pub fn add(&mut self, text: String, error: bool, undo: Option<u64>) {
         // The same message again only restarts its time.
         self.list.retain(|t| t.text != text);
+        self.push(text, error, undo, None);
+    }
+    /// A message with a button. Two of them may well have the same text.
+    pub fn offer(&mut self, text: String, button: String, action: Action) {
+        self.push(text, false, None, Some((button, action)));
+    }
+    fn push(
+        &mut self,
+        text: String,
+        error: bool,
+        undo: Option<u64>,
+        offer: Option<(String, Action)>,
+    ) {
         self.next += 1;
         self.list.push(Toast {
             id: self.next,
             text,
             error,
             undo,
+            offer,
             until: None,
         });
         if self.list.len() > MAX {
@@ -138,7 +155,9 @@ pub fn show(ui: &Ui, app: &mut App) {
         hovered = true;
     }
     for toast in &mut list {
-        let life = if toast.error {
+        let life = if toast.offer.is_some() {
+            LIFETIME_OFFER
+        } else if toast.error {
             LIFETIME_ERROR
         } else {
             LIFETIME
@@ -191,7 +210,12 @@ fn card(
                 };
                 icons::paint(ui.painter(), rect.center(), icon, 14.0, color);
                 let undo = toast.undo.filter(|id| newest == Some(*id));
-                let reserve = 34.0 + if undo.is_some() { 70.0 } else { 0.0 };
+                let buttons = match (&undo, &toast.offer) {
+                    (None, None) => 0.0,
+                    (_, None) => 70.0,
+                    _ => 120.0,
+                };
+                let reserve = 34.0 + buttons;
                 ui.scope(|ui| {
                     ui.set_max_width((ui.available_width() - reserve).max(60.0));
                     ui.add(egui::Label::new(toast.text.as_str()).wrap());
@@ -203,6 +227,14 @@ fn card(
                         .clicked()
                     {
                         remove = true;
+                    }
+                    if let Some((text, action)) = &toast.offer {
+                        let button = ui.add(egui::Button::new(text).corner_radius(widgets::PILL));
+                        widgets::note_focus(&button);
+                        if button.clicked() {
+                            app.push(action.clone());
+                            remove = true;
+                        }
                     }
                     if let Some(id) = undo {
                         let button = ui.add(egui::Button::new("Undo").corner_radius(widgets::PILL));

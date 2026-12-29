@@ -121,7 +121,8 @@ impl ChromeState {
         let theme = Theme::new(settings, system);
         theme::apply(ctx, &theme, settings.compact, system.animations);
         // The window geometry is stored at the first exit, so without one this is the first start.
-        let seed_pins = settings.pinned.is_empty() && settings.window.is_none();
+        let seed_pins =
+            settings.pinned.is_empty() && settings.window.is_none() && !settings.origin.is_unread();
         let remembered = settings_file.and_then(remember::Remembered::load);
         let places = places::Places::new(remembered.clone(), seed_pins);
         Self {
@@ -421,7 +422,7 @@ fn notice_changes(app: &mut App) {
 /// Closing the window while files are being processed asks first.
 fn close_request(ctx: &egui::Context, app: &mut App) {
     if ctx.input(|i| i.viewport().close_requested())
-        && !app.ops.is_empty()
+        && (crate::panes::working(app) > 0 || menu::busy(app))
         && !app.chrome.dialogs.close_confirmed
     {
         ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -539,6 +540,16 @@ pub fn handle(ctx: &egui::Context, app: &mut App, action: Action) {
         Action::ConfirmDelete { paths, permanent } if !paths.is_empty() => {
             app.chrome.dialogs.open(Dialog::Delete { paths, permanent })
         }
+        Action::ConfirmPartial { verb, count, then } => {
+            app.chrome
+                .dialogs
+                .open(Dialog::Partial { verb, count, then })
+        }
+        Action::Offer {
+            text,
+            button,
+            action,
+        } => app.chrome.toasts.offer(text, button, *action),
         Action::ConfirmUndo {
             label,
             redo,
