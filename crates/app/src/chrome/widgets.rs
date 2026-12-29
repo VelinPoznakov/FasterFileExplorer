@@ -725,20 +725,6 @@ pub fn short_path(path: &str, max_chars: usize) -> String {
     format!("{head}…{tail}")
 }
 
-#[cfg(test)]
-mod tests {
-    use super::short_path;
-
-    #[test]
-    fn short_path_keeps_both_ends() {
-        assert_eq!(short_path("C:\\a", 20), "C:\\a");
-        let long = "C:\\Users\\somebody\\Documents\\Projects\\деловни\\file.txt";
-        let s = short_path(long, 24);
-        assert_eq!(s.chars().count(), 24);
-        assert!(s.starts_with("C:\\") && s.ends_with("file.txt"));
-    }
-}
-
 /// Square with a tick (`round`: a dot) and a caption. Returns true when it was clicked.
 fn choice(ui: &mut Ui, t: &Theme, on: bool, mixed: bool, round: bool, text: &str) -> Response {
     const BOX: f32 = 18.0;
@@ -813,5 +799,19 @@ pub fn check_mixed(ui: &mut Ui, t: &Theme, on: &mut bool, mixed: bool, text: &st
 pub fn radio<V: PartialEq>(ui: &mut Ui, t: &Theme, now: &mut V, value: V, text: &str) {
     if choice(ui, t, *now == value, false, true, text).clicked() {
         *now = value;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::short_path;
+
+    #[test]
+    fn short_path_keeps_both_ends() {
+        assert_eq!(short_path("C:\\a", 20), "C:\\a");
+        let long = "C:\\Users\\somebody\\Documents\\Projects\\деловни\\file.txt";
+        let s = short_path(long, 24);
+        assert_eq!(s.chars().count(), 24);
+        assert!(s.starts_with("C:\\") && s.ends_with("file.txt"));
     }
 }

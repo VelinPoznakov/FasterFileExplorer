@@ -262,7 +262,7 @@ fn commit(v: &mut View, rb: &RenameBox) {
     };
     // Show the new name at once; the shell needs a moment.
     v.pane.inner.renaming.push((rb.idx, name.clone()));
-    expect(v.pane, e_key(&path), merge::key(name.as_ref()));
+    expect(v.pane, e_key(&path), name.clone().into());
     let request = OpRequest::Rename {
         renames: vec![(path, name)],
     };
@@ -272,7 +272,7 @@ fn commit(v: &mut View, rb: &RenameBox) {
 }
 
 fn e_key(path: &std::path::Path) -> OsString {
-    merge::key(path.file_name().unwrap_or_default())
+    path.file_name().unwrap_or_default().to_owned()
 }
 
 /// A rename of ours: an item disappearing as `old` while `new` exists (or soon will) counts as the same one.
@@ -346,7 +346,7 @@ pub fn orphan(pane: &mut Pane, map: &[u32]) {
         let Some(e) = pane.entries.get(i as usize).filter(|_| selected || focused) else {
             continue;
         };
-        if let Some(new) = target.get(&merge::key(e.os_name())) {
+        if let Some(new) = target.get(&e.os_name().to_owned()) {
             let new = (*new).clone();
             pane.inner.orphans.push(Orphan {
                 new,
@@ -364,12 +364,8 @@ pub fn adopt(pane: &mut Pane) {
         return;
     }
     let keys: HashSet<OsString> = orphans.iter().map(|o| o.new.clone()).collect();
-    for i in find_names(&pane.entries, &keys) {
-        let Some(e) = pane.entries.get(i as usize) else {
-            continue;
-        };
-        let key = merge::key(e.os_name());
-        let Some(at) = pane.inner.orphans.iter().position(|o| o.new == key) else {
+    for (i, name) in find_names(&pane.entries, &keys) {
+        let Some(at) = pane.inner.orphans.iter().position(|o| o.new == *name) else {
             continue;
         };
         let o = pane.inner.orphans.swap_remove(at);

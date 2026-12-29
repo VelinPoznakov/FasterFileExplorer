@@ -31,6 +31,8 @@ pub struct UndoEntry {
     pub redo: OpRequest,
     /// The operation can't be undone at all. The entry only keeps Ctrl+Z from reaching for something older unnoticed.
     pub barrier: bool,
+    /// A barrier in front of the part of the operation that can be undone after all.
+    pub partly: bool,
     /// Items of the operation that can't be brought back (replaced, merged or deleted for good).
     pub lost: usize,
     /// State of the `at_risk` paths when the operation had ended. `None`: still being collected.
@@ -222,9 +224,12 @@ pub fn invert(outcome: &OpOutcome) -> Option<OpRequest> {
 impl UndoStack {
     /// Record a finished user operation (clears redo). An operation that changed nothing leaves both stacks alone.
     /// Older entries that reach into places whose content was replaced or destroyed are dropped: they would now act on
-    /// something else. Returns the id of the new entry if the operation can be undone, at least in part.
+    /// something else. Returns the id of the new entry if the operation can be undone.
     pub fn push(&mut self, label: String, outcome: &OpOutcome) -> Option<u64> {
         if outcome.records.is_empty() {
+            if outcome.not_undoable {
+                self.barrier(label);
+            }
             return None;
         }
         self.changes += 1;
@@ -235,8 +240,13 @@ impl UndoStack {
                 .retain(|e| !paths_of(&e.undo).iter().any(|p| destroyed.concerns(p)));
         }
         let id = self.redone(label.clone(), outcome);
-        if id.is_none() {
+        if id.is_none() || outcome.not_undoable {
+            // An id would invite to undo the rest without a word.
             self.barrier(label);
+            if let (Some(_), Some(entry)) = (id, self.undo.last_mut()) {
+                entry.partly = true;
+            }
+            return None;
         }
         id
     }
@@ -265,7 +275,11 @@ impl UndoStack {
             });
             !restores
         });
-        self.barrier(label);
+        // The operation itself may have been noted as final already.
+        let noted = |e: &UndoEntry| e.barrier && e.label == label;
+        if !self.undo.last().is_some_and(noted) {
+            self.barrier(label);
+        }
     }
     fn entry(&mut self, label: String) -> UndoEntry {
         self.last_id += 1;
@@ -275,6 +289,7 @@ impl UndoStack {
             undo: nothing(),
             redo: nothing(),
             barrier: false,
+            partly: false,
             lost: 0,
             stamps: None,
             failed: false,
@@ -316,6 +331,12 @@ impl UndoStack {
     /// Same for an entry from `pop_redo`.
     pub fn restore_redo(&mut self, entry: UndoEntry) {
         push_bounded(&mut self.redo, entry);
+    }
+    /// Id of the newest entry whose stamps have not been collected.
+    pub fn unstamped(&self) -> Option<u64> {
+        let waiting = |e: &&UndoEntry| !e.barrier && e.stamps.is_none();
+        let mut all = self.undo.iter().rev().chain(self.redo.iter().rev());
+        all.find(waiting).map(|e| e.id)
     }
     /// The `at_risk` paths of an entry that still needs its stamps.
     pub fn to_stamp(&self, id: u64) -> Option<Vec<PathBuf>> {
@@ -721,6 +742,40 @@ mod tests {
             (entry.lost, entry.barrier, entry.stamps.is_some()),
             (1, false, true)
         );
+    }
+
+    #[test]
+    fn unrecorded_changes_are_announced_first() {
+        let mut stack = UndoStack::default();
+        let mut out = outcome(vec![renamed("a", "b")]);
+        out.not_undoable = true;
+        assert_eq!(stack.push("Move".into(), &out), None);
+        assert_eq!(stack.undo_id(), None);
+        let first = stack.pop_undo().unwrap();
+        assert!(first.barrier && first.partly);
+        // The state of the rest still has to be noted.
+        let rest = stack.unstamped();
+        assert!(rest.is_some());
+        stack.barrier("another".into());
+        assert_eq!(stack.unstamped(), rest);
+        stack.pop_undo();
+        assert!(!stack.pop_undo().unwrap().barrier);
+        out.records.clear();
+        stack.push("Broken".into(), &out);
+        assert!(stack.pop_undo().unwrap().barrier);
+    }
+
+    #[test]
+    fn emptying_the_bin_is_announced_once() {
+        let mut stack = UndoStack::default();
+        let emptied = OpOutcome {
+            not_undoable: true,
+            ..Default::default()
+        };
+        stack.push("Empty".into(), &emptied);
+        stack.bin_emptied("Empty".into());
+        assert!(stack.pop_undo().unwrap().barrier);
+        assert!(stack.pop_undo().is_none());
     }
 
     #[test]

@@ -517,6 +517,11 @@ impl Properties {
             return;
         }
         let paths = std::mem::take(&mut self.paths);
+        let what = match paths.as_slice() {
+            [_] => self.old_name.clone(),
+            many => super::statusbar::plural(many.len(), "item", "items"),
+        };
+        app.undo.barrier(format!("Change attributes of {what}"));
         let job = Job::spawn(ctx, "attributes", move |_| {
             let change = |p: &PathBuf| fx_shell::launch::set_attributes(p, set, clear).err();
             let errors: Vec<String> = paths.iter().filter_map(change).collect();

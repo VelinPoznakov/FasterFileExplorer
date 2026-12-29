@@ -127,8 +127,6 @@ pub struct PaneInner {
     moves: u64,
     /// "Select all" was chosen while the listing is still coming in: applies to what is yet to come as well.
     all: bool,
-    /// Actions waiting for that selection to be complete.
-    deferred: Vec<Action>,
     places: Vec<(Location, Place)>,
     restore: Option<Place>,
 
@@ -167,7 +165,6 @@ impl PaneInner {
         self.user_moved();
         self.orphans.clear();
         self.all = false;
-        self.deferred.clear();
         self.rename_wait = None;
     }
     /// The user is working with what is selected and visible now: leave it alone.
@@ -201,11 +198,45 @@ pub struct PanesState {
     deleted_width: f32,
 }
 
+/// Remove what is left of earlier sessions, and tell the user about files of theirs among it.
+fn tidy_temporary_files(ctx: &egui::Context, tx: Sender<Then>) {
+    let ctx = ctx.clone();
+    pool::run(move || {
+        for dir in temps::clean_up(&temps::base()).into_iter().take(3) {
+            let text =
+                "Files you saved while looking at something from a .zip are still in a temporary \
+                        folder. Move them to a safe place."
+                    .to_owned();
+            let action = Box::new(Action::ShowKept(dir));
+            let offer = Action::Offer {
+                text,
+                button: "Open folder".into(),
+                action,
+            };
+            let _ = tx.send(Box::new(move |_, app| app.push(offer)));
+            ctx.request_repaint();
+        }
+    });
+}
+
+/// Number of file operations that have not ended, including those that are about to start.
+pub fn working(app: &App) -> usize {
+    app.ops.len() + undoing::held(app)
+}
+
+/// Stop all file operations; they still need a moment to end.
+pub fn cancel_all(app: &mut App) {
+    undoing::drop_held(app);
+    for op in &app.ops {
+        op.handle.control.cancel();
+    }
+}
+
 impl PanesState {
     pub fn new(ctx: &egui::Context, hwnd: isize) -> Self {
         let (tx, rx) = unbounded();
         if hwnd != 0 {
-            temps::clean_up_later();
+            tidy_temporary_files(ctx, tx.clone());
         }
         Self {
             tx,

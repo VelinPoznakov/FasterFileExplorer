@@ -146,14 +146,12 @@ pub fn pump(ctx: &egui::Context, app: &mut App, hold: bool) {
         ..
     } = app;
     for (t, tab) in tabs.iter_mut().enumerate() {
-        for (i, pane) in tab.panes.iter_mut().enumerate() {
-            let active = t == active_tab && i == tab.active;
+        for pane in &mut tab.panes {
             let mut p = Pump {
                 ctx,
                 settings,
                 actions,
                 tx: &panes.tx,
-                active,
                 pane,
             };
             let was_visible = p.pane.inner.visible;
@@ -190,8 +188,6 @@ struct Pump<'a> {
     settings: &'a mut Settings,
     actions: &'a mut Vec<Action>,
     tx: &'a Sender<Then>,
-    /// Actions work on this pane.
-    active: bool,
     pane: &'a mut Pane,
 }
 
@@ -375,14 +371,10 @@ impl Pump<'_> {
         self.pane.inner.ghost = None;
         self.pane.searching = false;
         self.pane.inner.all = false;
-        let deferred = std::mem::take(&mut self.pane.inner.deferred);
         let kept = self.pane.inner.kept.take();
         match result {
             Ok(()) => {
                 self.pane.load = LoadState::Ready;
-                if self.active {
-                    self.actions.extend(deferred);
-                }
                 if let Location::Folder(dir) = self.pane.location().clone() {
                     self.settings.note_recent(&dir);
                 }
@@ -586,7 +578,7 @@ pub fn select_when_listed(
     names: impl IntoIterator<Item = OsString>,
     rename: bool,
 ) {
-    let keys: HashSet<OsString> = names.into_iter().map(|n| merge::key(&n)).collect();
+    let keys: HashSet<OsString> = names.into_iter().collect();
     if !keys.is_empty() {
         pane.inner.select_after = Some(SelectAfter {
             keys,
@@ -601,7 +593,8 @@ pub fn try_select(pane: &mut Pane) {
     let Some(after) = &pane.inner.select_after else {
         return;
     };
-    let listed: HashSet<u32> = find_names(&pane.entries, &after.keys).into_iter().collect();
+    let listed = find_names(&pane.entries, &after.keys);
+    let listed: HashSet<u32> = listed.into_iter().map(|(i, _)| i).collect();
     // In view order, and without those that a filter hides.
     let found: Vec<u32> = match listed.is_empty() {
         true => Vec::new(),
@@ -653,7 +646,7 @@ pub fn set_aside(pane: &mut Pane) {
     let names = (0u32..)
         .zip(pane.entries.iter())
         .filter(|(i, _)| pane.selection.contains(*i) != all_but)
-        .map(|(_, e)| merge::key(e.os_name()))
+        .map(|(_, e)| e.os_name().to_owned())
         .collect();
     let place = place_of(pane);
     pane.inner.kept = Some(Kept {
@@ -676,7 +669,7 @@ fn bring_back(pane: &mut Pane, kept: Kept) {
     pane.inner.reveal = None;
     if untouched && (kept.all_but || !kept.names.is_empty()) {
         for (i, e) in (0u32..).zip(pane.entries.iter()) {
-            if kept.names.contains(&merge::key(e.os_name())) != kept.all_but {
+            if kept.names.contains(e.os_name()) != kept.all_but {
                 pane.selection.insert(i);
             } else {
                 pane.selection.remove(i);
@@ -694,7 +687,7 @@ fn place_of(pane: &Pane) -> Place {
         .and_then(|i| pane.entries.get(i as usize));
     Place {
         offset: pane.inner.offset,
-        focus: focused.map(|e| merge::key(e.os_name())),
+        focus: focused.map(|e| e.os_name().to_owned()),
     }
 }
 
@@ -723,7 +716,7 @@ fn restore_place(pane: &mut Pane) {
     }
     pane.inner.scroll_to = Some(place.offset);
     let Some(name) = place.focus else { return };
-    let Some(&idx) = find_names(&pane.entries, &HashSet::from([name])).first() else {
+    let Some(&(idx, _)) = find_names(&pane.entries, &HashSet::from([name])).first() else {
         return;
     };
     if pos_of(&pane.view, idx).is_some() {

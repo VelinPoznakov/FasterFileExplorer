@@ -13,11 +13,18 @@ use fx_core::format;
 use fx_core::ops::OpError;
 use fx_core::settings::{StartWith, ThemeChoice};
 use std::path::PathBuf;
+use std::time::Duration;
 
 pub enum Dialog {
     Delete {
         paths: Vec<PathBuf>,
         permanent: bool,
+    },
+    /// Something is to be done with all items of a list that is still growing.
+    Partial {
+        verb: String,
+        count: usize,
+        then: Box<Action>,
     },
     /// Undo would recycle or move items that are not what the operation left behind.
     UndoChanged {
@@ -133,6 +140,9 @@ pub fn show(ui: &Ui, app: &mut App) {
             match &mut open.dialog {
                 Dialog::Delete { paths, permanent } => {
                     delete(ui, app, &t, fresh, paths, *permanent)
+                }
+                Dialog::Partial { verb, count, then } => {
+                    partial(ui, app, &t, fresh, verb, *count, then)
                 }
                 Dialog::UndoChanged {
                     label,
@@ -295,6 +305,33 @@ fn delete(
     }
 }
 
+fn partial(
+    ui: &mut Ui,
+    app: &mut App,
+    t: &Theme,
+    fresh: bool,
+    verb: &str,
+    count: usize,
+    then: &Action,
+) -> After {
+    let items = super::statusbar::plural(count, "item", "items");
+    let heading = format!("{verb} the {items} found so far?");
+    title(ui, t, Icon::Warning, t.danger, &heading);
+    ui.label("The list is still growing. Items that turn up later are not included.");
+    let (confirm, cancel) = buttons(ui, |ui| {
+        let cancel = plain_button(ui, "Cancel", true);
+        (
+            danger_button(ui, t, &format!("{verb} {items}"), true),
+            cancel,
+        )
+    });
+    focus_if(fresh, &cancel);
+    if confirm.clicked() {
+        app.push(then.clone());
+    }
+    close_if(confirm.clicked() || cancel.clicked())
+}
+
 fn undo_changed(
     ui: &mut Ui,
     app: &mut App,
@@ -399,35 +436,44 @@ fn busy(ui: &mut Ui, app: &mut App, t: &Theme, fresh: bool, cancelling: &mut boo
         ui.ctx().send_viewport_cmd(ViewportCommand::Close);
         After::Close
     };
-    if app.ops.is_empty() {
+    let (operations, command) = (crate::panes::working(app), super::menu::busy(app));
+    if operations == 0 && !command {
         // Everything has ended: do what the user asked for.
         return close(app, ui);
     }
-    let n = super::statusbar::plural(app.ops.len(), "file operation is", "file operations are");
-    title(
-        ui,
-        t,
-        Icon::Warning,
-        t.accent_text,
-        &format!("{n} still running"),
-    );
+    let heading = if operations > 0 {
+        let n = super::statusbar::plural(operations, "file operation is", "file operations are");
+        format!("{n} still running")
+    } else {
+        "A command from Windows' menu is still running".to_owned()
+    };
+    title(ui, t, Icon::Warning, t.accent_text, &heading);
     if *cancelling {
         // Leaving in the middle of a file would leave a damaged copy behind.
         ui.horizontal(|ui| {
             widgets::spinner(ui, t);
-            ui.label("Cancelling, the window closes in a moment...");
+            ui.label(if operations > 0 {
+                "Cancelling, the window closes in a moment..."
+            } else {
+                "Waiting, the window closes when the command has ended..."
+            });
         });
-    } else {
+    } else if operations > 0 {
         ui.label(
             "Closing the window cancels them. Files that are already processed stay as they are.",
         );
     }
+    if command {
+        // Nobody tells us when it ends.
+        ui.ctx().request_repaint_after(Duration::from_millis(200));
+        ui.label("A command from Windows' menu can't be cancelled here. Closing right now cuts it off and may leave files incomplete.");
+    }
     let (stop, keep) = buttons(ui, |ui| {
         let keep = plain_button(ui, "Keep window open", true);
-        let text = if *cancelling {
-            "Close right now"
-        } else {
-            "Cancel and close"
+        let text = match (*cancelling, operations) {
+            (true, _) => "Close right now",
+            (false, 0) => "Close when done",
+            (false, _) => "Cancel and close",
         };
         (danger_button(ui, t, text, true), keep)
     });
@@ -437,9 +483,7 @@ fn busy(ui: &mut Ui, app: &mut App, t: &Theme, fresh: bool, cancelling: &mut boo
             return close(app, ui);
         }
         *cancelling = true;
-        for op in &app.ops {
-            op.handle.control.cancel();
-        }
+        crate::panes::cancel_all(app);
     }
     if keep.clicked() {
         After::Close

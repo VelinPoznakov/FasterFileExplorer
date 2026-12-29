@@ -656,7 +656,7 @@ fn replacing(t: &mut T, label: &str, request: fx_core::ops::OpRequest) {
                     .answer(vec![fx_core::ops::Resolution::Replace; q.len()]);
             }
         }
-        a.ops.is_empty()
+        fx_app::panes::working(a) == 0
     });
     t.steps(3);
 }
@@ -829,4 +829,24 @@ fn a_hopeless_undo_does_not_block_older_ones() {
     t.wait("older one undone", |_| dir.path().join("a.txt").exists());
     assert_eq!(fs::read_to_string(dir.path().join("x.txt")).unwrap(), "new");
     assert!(dir.path().join("y.txt").exists());
+}
+
+#[test]
+fn work_left_in_a_temporary_folder_is_one_click_away() {
+    let dir = folder(&["report edited.txt"]);
+    let mut t = T::with(Location::ThisPc, Settings::default());
+    for n in 1..3 {
+        t.act(Action::Offer {
+            text: "Files are left.".into(),
+            button: format!("Open folder {n}"),
+            action: Box::new(Action::ShowKept(dir.path().to_path_buf())),
+        });
+    }
+    t.steps(3);
+    t.h.get_by_label("Open folder 1");
+    t.h.get_by_label("Open folder 2").click();
+    t.steps(3);
+    t.ready();
+    assert_eq!(*t.pane().location(), loc(dir.path()));
+    assert_eq!(t.names(), ["report edited.txt"]);
 }
