@@ -1,12 +1,6 @@
-//! Colours, fonts and egui style, following the system's dark mode and accent colour.
-use super::icons;
-use eframe::egui::{
-    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, FontInsert,
-    FontTweak, Margin, Shadow, Stroke, TextStyle, vec2,
-};
+//! Colours and egui style, following the system's dark mode and accent colour.
+use eframe::egui::{self, Color32, CornerRadius, FontId, Margin, Shadow, Stroke, TextStyle, vec2};
 use fx_core::settings::{Settings, ThemeChoice};
-use parking_lot::Mutex;
-use std::sync::Arc;
 
 /// Colours and metrics used by both sides.
 #[derive(Clone, Copy, Debug)]
@@ -257,116 +251,6 @@ pub fn apply(ctx: &egui::Context, theme: &Theme, compact: bool) {
         style.interaction.selectable_labels = false;
         style.interaction.tooltip_delay = 0.45;
     });
-}
-
-pub const MEDIUM: &str = "medium";
-
-/// Heavier cut of the UI font, for headings and active items.
-pub fn medium(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name(MEDIUM.into()))
-}
-
-fn system_font(file: &str) -> Option<Vec<u8>> {
-    let dir = std::env::var_os("WINDIR")?;
-    std::fs::read(std::path::Path::new(&dir).join("Fonts").join(file)).ok()
-}
-
-/// The fonts needed for the first frame. The large fallbacks for other scripts are installed by [`LazyFallback`] when a
-/// character needs them, so they cost neither start-up time nor memory otherwise.
-pub fn install_fonts(ctx: &egui::Context) {
-    let mut defs = FontDefinitions::default();
-    let base = defs
-        .families
-        .get(&FontFamily::Proportional)
-        .cloned()
-        .unwrap_or_default();
-    let mut medium = base.clone();
-    if let Some(bytes) = system_font("SegUIVar.ttf").or_else(|| system_font("segoeui.ttf")) {
-        let regular = FontData::from_owned(bytes);
-        // The variable font contains every weight; the static one ignores the coordinate.
-        let tweak = FontTweak {
-            coords: egui::epaint::text::VariationCoords::new([(b"wght", 600.0)]),
-            ..Default::default()
-        };
-        defs.font_data
-            .insert("ui-medium".into(), Arc::new(regular.clone().tweak(tweak)));
-        defs.font_data.insert("ui".into(), Arc::new(regular));
-        defs.families
-            .entry(FontFamily::Proportional)
-            .or_default()
-            .insert(0, "ui".into());
-        medium.insert(0, "ui-medium".into());
-    }
-    defs.families
-        .insert(FontFamily::Name(MEDIUM.into()), medium);
-    if let Some(bytes) = system_font("consola.ttf").or_else(|| system_font("CascadiaMono.ttf")) {
-        // The default instance of the variable font is heavier than normal text.
-        let regular = FontTweak {
-            coords: egui::epaint::text::VariationCoords::new([(b"wght", 400.0)]),
-            ..Default::default()
-        };
-        let font = FontData::from_owned(bytes).tweak(regular);
-        defs.font_data.insert("mono".into(), Arc::new(font));
-        defs.families
-            .entry(FontFamily::Monospace)
-            .or_default()
-            .insert(0, "mono".into());
-    }
-    let mut icon_family = base;
-    let icon_font = fx_shell::system::icon_font();
-    icons::set_available(icon_font.is_some());
-    if let Some(bytes) = icon_font {
-        defs.font_data
-            .insert("icons".into(), Arc::new(FontData::from_owned(bytes)));
-        icon_family.insert(0, "icons".into());
-    }
-    defs.families
-        .insert(FontFamily::Name(icons::FAMILY.into()), icon_family);
-    ctx.set_fonts(defs);
-    ctx.set_font_providers(vec![Arc::new(LazyFallback {
-        ctx: ctx.clone(),
-        started: Mutex::new(false),
-    })]);
-}
-
-/// Loads the fallback fonts for other scripts on a worker the first time any character is missing.
-struct LazyFallback {
-    ctx: egui::Context,
-    started: Mutex<bool>,
-}
-
-impl egui::FontProvider for LazyFallback {
-    fn font_for(&self, _request: &egui::FallbackRequest<'_>) -> Option<FontInsert> {
-        let mut started = self.started.lock();
-        if !std::mem::replace(&mut *started, true) {
-            let ctx = self.ctx.clone();
-            // Called while egui holds its lock: only start the thread here, touch the context from there.
-            let _ = std::thread::Builder::new()
-                .name("chrome-fonts".into())
-                .spawn(move || {
-                    for (name, bytes) in fx_shell::system::ui_fonts().into_iter().skip(1) {
-                        let families = [
-                            FontFamily::Proportional,
-                            FontFamily::Name(MEDIUM.into()),
-                            FontFamily::Monospace,
-                        ]
-                        .into_iter()
-                        .map(|family| egui::epaint::text::InsertFontFamily {
-                            family,
-                            priority: egui::epaint::text::FontPriority::Lowest,
-                        })
-                        .collect();
-                        ctx.add_font(FontInsert::new(
-                            &name,
-                            FontData::from_owned(bytes),
-                            families,
-                        ));
-                    }
-                    ctx.request_repaint();
-                });
-        }
-        None
-    }
 }
 
 #[cfg(test)]

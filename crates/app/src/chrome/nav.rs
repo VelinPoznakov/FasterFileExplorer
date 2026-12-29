@@ -268,8 +268,7 @@ fn progress_line(ui: &Ui, t: &Theme, rect: Rect) {
     let x = rect.left() + (rect.width() - width) * (0.5 - 0.5 * (time * 2.5).cos());
     let bar = Rect::from_min_size(pos2(x, rect.bottom() - 2.0), vec2(width, 2.0));
     ui.painter().rect_filled(bar, 1.0, t.accent);
-    ui.ctx()
-        .request_repaint_after(std::time::Duration::from_millis(30));
+    widgets::animate(ui.ctx());
 }
 
 fn has_children(loc: &Location) -> bool {
@@ -390,7 +389,7 @@ fn children_menu(ui: &mut Ui, app: &mut App, t: &Theme, loc: &Location) {
     match &menu.items {
         None if menu.job.is_some() => {
             ui.horizontal(|ui| {
-                ui.spinner();
+                widgets::spinner(ui, t);
                 widgets::dim(ui, t, "Loading...");
             });
         }
@@ -405,6 +404,7 @@ fn children_menu(ui: &mut Ui, app: &mut App, t: &Theme, loc: &Location) {
         }
         Some(Ok(items)) => {
             let row = t.row_height.max(24.0) + 2.0;
+            let room = (ui.ctx().content_rect().height() * 0.7).min(420.0);
             let widest = items
                 .iter()
                 .take(200)
@@ -415,11 +415,10 @@ fn children_menu(ui: &mut Ui, app: &mut App, t: &Theme, loc: &Location) {
                 + 60.0;
             ui.set_min_width(widest.clamp(180.0, 420.0));
             ui.spacing_mut().item_spacing.y = 0.0;
-            egui::ScrollArea::vertical().max_height(420.0).show_rows(
-                ui,
-                row,
-                items.len(),
-                |ui, range| {
+            egui::ScrollArea::vertical()
+                .max_height(room)
+                .min_scrolled_height(room)
+                .show_rows(ui, row, items.len(), |ui, range| {
                     for c in &items[range] {
                         let resp =
                             MenuItem::new(super::tabs::location_glyph(&c.location), &c.label)
@@ -431,8 +430,7 @@ fn children_menu(ui: &mut Ui, app: &mut App, t: &Theme, loc: &Location) {
                             }
                         }
                     }
-                },
-            );
+                });
         }
     }
     if let Some(l) = go.map(Location::Folder).or(other) {

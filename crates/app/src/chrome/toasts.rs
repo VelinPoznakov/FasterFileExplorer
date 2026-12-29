@@ -1,4 +1,4 @@
-//! Short messages in the lower right corner.
+//! Short messages at the bottom of the window.
 use super::icons::{self, Icon};
 use super::theme::Theme;
 use super::widgets::{self, IconButton};
@@ -99,7 +99,8 @@ fn show_errors(app: &mut App, title: String, errors: &[OpError]) {
 }
 
 pub fn show(ui: &Ui, app: &mut App) {
-    if app.chrome.toasts.list.is_empty() {
+    // Messages wait for an open dialog instead of covering its buttons.
+    if app.chrome.toasts.list.is_empty() || app.chrome.dialogs.is_open() {
         return;
     }
     let t = app.chrome.theme;
@@ -108,15 +109,29 @@ pub fn show(ui: &Ui, app: &mut App) {
     let undo_label = app.undo.undo_label().map(str::to_owned);
     let mut hovered = false;
     let mut next: Option<f64> = None;
-    let bottom = -36.0 - app.chrome.ops_panel.height();
+    // In the middle, clear of the operations panel unless the window is too narrow for both.
+    let narrow = ui.ctx().content_rect().width() < 1130.0;
+    let bottom = -36.0
+        - if narrow {
+            app.chrome.ops_panel.height()
+        } else {
+            0.0
+        };
     let shown = Area::new(Id::unique("chrome-toasts"))
         .order(Order::Tooltip)
-        .anchor(Align2::RIGHT_BOTTOM, vec2(-14.0, bottom))
+        .anchor(Align2::CENTER_BOTTOM, vec2(0.0, bottom))
         .interactable(true)
         .show(ui.ctx(), |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
             let width = (ui.ctx().content_rect().width() - 28.0).clamp(120.0, 340.0);
-            list.retain(|toast| !card(ui, app, &t, toast, width, undo_label.as_deref()));
+            // Newest on top: the older ones keep their place.
+            let mut gone = Vec::new();
+            for toast in list.iter().rev() {
+                if card(ui, app, &t, toast, width, undo_label.as_deref()) {
+                    gone.push(toast.id);
+                }
+            }
+            list.retain(|toast| !gone.contains(&toast.id));
         });
     if ui
         .input(|i| i.pointer.latest_pos())

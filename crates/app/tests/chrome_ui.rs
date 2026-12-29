@@ -3,10 +3,12 @@ use eframe::egui::accesskit::Role;
 use eframe::egui::{self, Event, Key, Modifiers, Pos2, Vec2, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
-use fx_app::state::RunningOp;
+use fx_app::state::{LoadState, RunningOp};
 use fx_app::{Action, App};
 use fx_core::Location;
-use fx_core::ops::{OpError, OpHandle, OpOutcome, OpProgress, OpRecord};
+use fx_core::ops::{
+    Conflict, ConflictSide, OpError, OpHandle, OpOutcome, OpProgress, OpRecord, Resolution, Wake,
+};
 use fx_core::settings::{Settings, SidePane, StartWith, ThemeChoice};
 use std::ffi::OsString;
 use std::path::Path;
@@ -48,7 +50,8 @@ fn open_with(settings: Settings, folders: &[&Path], size: Vec2) -> Ui {
         );
     let n = folders.len();
     wait(&mut ui, "folders to load", |a| {
-        n == 0 || !a.pane().entries.is_empty() || a.pane().load != fx_app::state::LoadState::Loading
+        let ready = a.pane().load == LoadState::Ready;
+        n == 0 || (ready && !a.pane().view.order.is_empty())
     });
     ui
 }
@@ -641,7 +644,7 @@ fn start_pages() {
         (StartWith::Home, "Pinned"),
         (StartWith::ThisPc, "Devices and drives"),
     ] {
-        let ui = open_with(
+        let mut ui = open_with(
             Settings {
                 start_with: start,
                 ..settings()
@@ -649,7 +652,7 @@ fn start_pages() {
             &[],
             vec2(900.0, 600.0),
         );
-        assert!(ui.query_by_label(label).is_some(), "{label}");
+        wait_ui(&mut ui, label, |ui| ui.query_by_label(label).is_some());
     }
 }
 
@@ -889,4 +892,439 @@ fn raw_clipboard_keys_reach_text_fields_and_files() {
     ui.run_steps(4);
     assert!(ui.get_by_label("Cancel").is_focused());
     assert!(dir.path().join("one.txt").exists());
+}
+
+// ---- conflicts ----
+
+fn conflict(name: &str, new: (u64, u64), old: (u64, u64), old_is_dir: bool) -> Conflict {
+    let side = |dir: &str, (size, modified): (u64, u64), is_dir| ConflictSide {
+        path: Path::new(dir).join(name),
+        is_dir,
+        size,
+        modified: modified * 10_000_000 + 134_000_000_000_000_000,
+    };
+    Conflict {
+        source: side("C:\\from", new, false),
+        target: side("C:\\to", old, old_is_dir),
+    }
+}
+
+fn some_conflicts() -> Vec<Conflict> {
+    vec![
+        conflict("newer.txt", (10, 2000), (20, 1000), false),
+        conflict("older.txt", (10, 1000), (10, 2000), false),
+        conflict("folder", (10, 2000), (0, 1000), true),
+    ]
+}
+
+type Asked = std::thread::JoinHandle<Option<Vec<Resolution>>>;
+
+/// The engine side: asks and waits.
+fn ask(ui: &mut Ui, op: &OpHandle, list: Vec<Conflict>) -> Asked {
+    let control = op.control.clone();
+    let ctx = ui.ctx.clone();
+    let wake: Wake = std::sync::Arc::new(move || ctx.request_repaint());
+    let engine = std::thread::spawn(move || control.ask(list, &wake));
+    wait_ui(ui, "question", |ui| ui.query_by_label("Skip all").is_some());
+    // The dialog ignores Enter in its first moments.
+    ui.run_steps(4);
+    engine
+}
+
+#[test]
+fn conflicts_are_skipped_by_default() {
+    let mut ui = open(&[]);
+    let (op, _tx) = fake_operation(&mut ui, "Copy 3 items");
+    let engine = ask(&mut ui, &op, some_conflicts());
+    assert!(ui.query_by_label("3 files already exist in to").is_some());
+    assert!(
+        ui.query_by_label("File operations").is_none(),
+        "nothing covers the dialog"
+    );
+    assert!(ui.get_by_label("Skip all").is_focused());
+    press(&mut ui, Modifiers::NONE, Key::Enter);
+    assert_eq!(engine.join().unwrap(), Some(vec![Resolution::Skip; 3]));
+    ui.run_steps(3);
+    assert!(ui.query_by_label("Skip all").is_none());
+    assert!(!op.control.is_cancelled());
+}
+
+#[test]
+fn conflicts_quick_decisions() {
+    use Resolution::{KeepBoth, Replace, Skip};
+    for (button, expected) in [
+        ("Replace all", vec![Replace, Replace, Skip]),
+        ("Only replace older ones", vec![Replace, Skip, Skip]),
+        ("Keep both", vec![KeepBoth; 3]),
+    ] {
+        let mut ui = open(&[]);
+        let (op, _tx) = fake_operation(&mut ui, "Copy 3 items");
+        let engine = ask(&mut ui, &op, some_conflicts());
+        click(&mut ui, button);
+        assert_eq!(engine.join().unwrap(), Some(expected), "{button}");
+    }
+}
+
+#[test]
+fn conflicts_are_decided_one_by_one_and_survive_the_close_question() {
+    use Resolution::{KeepBoth, Replace, Skip};
+    let mut ui = open(&[]);
+    let (op, tx) = fake_operation(&mut ui, "Copy 3 items");
+    let engine = ask(&mut ui, &op, some_conflicts());
+    click(&mut ui, "Replace older.txt");
+    click(&mut ui, "Keep both of folder");
+    click(&mut ui, "Replace folder");
+
+    // The window is closed meanwhile, but the user changes their mind.
+    close_window(&mut ui);
+    ui.input_mut()
+        .viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .events
+        .clear();
+    ui.run_steps(3);
+    click(&mut ui, "Keep window open");
+    assert!(ui.get_by_label("Skip all").is_focused());
+    click(&mut ui, "Use these choices");
+    assert_eq!(engine.join().unwrap(), Some(vec![Skip, Replace, KeepBoth]));
+
+    // Closing for good releases a waiting engine.
+    let engine = ask(&mut ui, &op, some_conflicts());
+    close_window(&mut ui);
+    ui.input_mut()
+        .viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .events
+        .clear();
+    ui.run_steps(3);
+    click(&mut ui, "Cancel and close");
+    assert_eq!(engine.join().unwrap(), None);
+    tx.send(OpOutcome {
+        aborted: true,
+        ..Default::default()
+    })
+    .unwrap();
+    wait_ui(&mut ui, "closing", |ui| {
+        ui.query_by_label("Close right now").is_none()
+    });
+}
+
+#[test]
+fn escape_cancels_the_operation_and_the_next_one_asks() {
+    let mut ui = open(&[]);
+    let (first, _tx1) = fake_operation(&mut ui, "Copy A");
+    let (second, _tx2) = fake_operation(&mut ui, "Copy B");
+    let one = ask(&mut ui, &first, some_conflicts());
+    let two = {
+        let control = second.control.clone();
+        std::thread::spawn(move || {
+            let wake: Wake = std::sync::Arc::new(|| {});
+            control.ask(vec![conflict("b.txt", (1, 1), (1, 1), false)], &wake)
+        })
+    };
+    while second.control.question().is_none() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    press(&mut ui, Modifiers::NONE, Key::Escape);
+    assert_eq!(one.join().unwrap(), None);
+    assert!(first.control.is_cancelled());
+    wait_ui(&mut ui, "second question", |ui| {
+        ui.query_by_label("1 file already exists in to").is_some()
+    });
+    ui.run_steps(4);
+    click(&mut ui, "Keep both");
+    assert_eq!(two.join().unwrap(), Some(vec![Resolution::KeepBoth]));
+    assert!(!second.control.is_cancelled());
+}
+
+#[test]
+fn ten_thousand_conflicts_are_smooth() {
+    let mut ui = open(&[]);
+    let (op, _tx) = fake_operation(&mut ui, "Copy 10,000 items");
+    let list = (0..10_000)
+        .map(|n| conflict(&format!("file {n}.txt"), (n, n), (5, 5), false))
+        .collect();
+    let engine = ask(&mut ui, &op, list);
+    let rows = ui.query_all_by_label_contains("Replace file").count();
+    assert!(
+        (1..40).contains(&rows),
+        "only visible rows are built: {rows}"
+    );
+    let start = Instant::now();
+    ui.run_steps(20);
+    let per_frame = start.elapsed() / 20;
+    // Generous: tests run unoptimised and side by side.
+    assert!(per_frame < Duration::from_millis(100), "{per_frame:?}");
+    click(&mut ui, "Skip all");
+    assert_eq!(engine.join().unwrap().unwrap().len(), 10_000);
+}
+
+// ---- properties ----
+
+fn show_properties(ui: &mut Ui, paths: Vec<std::path::PathBuf>) {
+    fx_app::chrome::show_properties(ui.state_mut().as_mut().unwrap(), paths);
+    ui.run_steps(3);
+}
+
+#[test]
+fn properties_show_facts_without_moving_and_rename() {
+    let dir = temp();
+    let mut ui = open(&[dir.path()]);
+    show_properties(&mut ui, vec![dir.path().join("alpha")]);
+    let ok = ui.get_by_label("OK").rect();
+    assert!(ui.get_by_label("OK").is_focused());
+    wait_ui(&mut ui, "sizes", |ui| {
+        ui.query_by_label("Contains: 1 files, 0 folders").is_some()
+            && ui.query_by_label("Size: 5 bytes (5 bytes)").is_some()
+            && ui.query_by_label_contains("Calculating").is_none()
+    });
+    assert_eq!(
+        ui.get_by_label("OK").rect(),
+        ok,
+        "nothing moves when the values arrive"
+    );
+    assert!(ui.get_by_label("OK").is_focused());
+    press(&mut ui, Modifiers::NONE, Key::Escape);
+    assert!(ui.query_by_label("OK").is_none());
+
+    show_properties(&mut ui, vec![dir.path().join("one.txt")]);
+    ui.get_by_role_and_label(Role::TextInput, "Name").click();
+    ui.run_steps(2);
+    press(&mut ui, CTRL, Key::A);
+    type_text(&mut ui, "a/b");
+    press(&mut ui, Modifiers::NONE, Key::Enter);
+    assert!(
+        ui.query_by_label("OK").is_some(),
+        "an invalid name is refused"
+    );
+    press(&mut ui, CTRL, Key::A);
+    type_text(&mut ui, "renamed.txt");
+    press(&mut ui, Modifiers::NONE, Key::Enter);
+    wait_ui(&mut ui, "renamed file", |_| {
+        dir.path().join("renamed.txt").exists()
+    });
+    assert!(!dir.path().join("one.txt").exists());
+    wait(&mut ui, "operation to finish", |a| a.ops.is_empty());
+}
+
+#[test]
+fn properties_change_attributes_of_several_items() {
+    let dir = temp();
+    let files = [dir.path().join("one.txt"), dir.path().join("two.txt")];
+    let hidden = |p: &Path| fx_fs::list::stat(p).unwrap().is_hidden();
+    let mut ui = open(&[dir.path()]);
+    show_properties(&mut ui, files.to_vec());
+    wait_ui(&mut ui, "facts", |ui| {
+        ui.query_by_label("Type: ...").is_none()
+    });
+    click(&mut ui, "Hidden");
+    click(&mut ui, "OK");
+    wait_ui(&mut ui, "attributes", |_| files.iter().all(|f| hidden(f)));
+}
+
+// ---- nothing moves ----
+
+#[test]
+fn sidebar_and_start_page_do_not_shift_while_loading() {
+    let mut settings = settings();
+    let dir = temp();
+    settings.pinned = vec![dir.path().join("alpha")];
+    settings.recent_folders = vec![dir.path().join("beta")];
+    let mut ui = open_with(settings, &[], vec2(1000.0, 800.0));
+    let place =
+        |ui: &Ui, role, label: &str| ui.query_by_role_and_label(role, label).map(|n| n.rect());
+    let watched = [
+        (Role::TreeItem, "alpha"),
+        (Role::TreeItem, "Recycle Bin"),
+        (Role::TreeItem, "This PC"),
+        (Role::Button, "beta"),
+    ];
+    let mut first = [None; 4];
+    let start = Instant::now();
+    let mut complete: Option<Instant> = None;
+    // Some more time after everything has shown up.
+    while complete.is_none_or(|t| t.elapsed() < Duration::from_millis(400)) {
+        assert!(start.elapsed() < Duration::from_secs(20), "{first:?}");
+        ui.run_steps(1);
+        for (seen, (role, label)) in first.iter_mut().zip(watched) {
+            let now = place(&ui, role, label);
+            if let (Some(was), Some(now)) = (*seen, now) {
+                assert_eq!(was, now, "{label} moved");
+            }
+            *seen = seen.or(now);
+        }
+        if complete.is_none() && first.iter().all(Option::is_some) {
+            complete = Some(Instant::now());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn details_pane_buttons_stay_put() {
+    let dir = temp();
+    let mut ui = open_with(
+        Settings {
+            side_pane: SidePane::Details,
+            ..settings()
+        },
+        &[dir.path()],
+        vec2(1100.0, 800.0),
+    );
+    push(&mut ui, Action::Reveal(dir.path().join("alpha")));
+    wait_ui(&mut ui, "details", |ui| {
+        ui.query_by_role_and_label(Role::Button, "Properties")
+            .is_some()
+    });
+    let at = ui.get_by_role_and_label(Role::Button, "Properties").rect();
+    wait_ui(&mut ui, "size", |ui| {
+        ui.query_by_label("5 bytes in 1 file").is_some()
+    });
+    assert_eq!(
+        ui.get_by_role_and_label(Role::Button, "Properties").rect(),
+        at
+    );
+}
+
+#[test]
+fn finished_operations_keep_their_line_under_the_pointer() {
+    let mut ui = open(&[]);
+    let (_a, tx) = fake_operation(&mut ui, "Copy A");
+    let (_b, _tx) = fake_operation(&mut ui, "Copy B");
+    let line = ui.get_by_label("Copy A").rect();
+    let hide = ui.get_by_label("Hide").rect();
+    assert!(
+        hide.max.y < ui.get_by_label("Copy B").rect().min.y && line.max.y < 700.0 - 34.0,
+        "the panel grows"
+    );
+    ui.hover_at(line.center());
+    ui.run_steps(2);
+    tx.send(OpOutcome::default()).unwrap();
+    wait_ui(&mut ui, "end", |ui| ui.query_by_label("Done").is_some());
+    let b = ui.get_by_label("Copy B").rect();
+    assert_eq!(ui.get_by_label("Copy A").rect(), line);
+    ui.hover_at(Pos2::new(300.0, 300.0));
+    ui.run_steps(3);
+    assert!(ui.query_by_label("Copy A").is_none());
+    assert!(ui.query_by_label("Copy B").is_some() && b.is_finite());
+}
+
+// ---- repaints ----
+
+fn repaint_delay(ui: &Ui) -> Duration {
+    ui.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay
+}
+
+#[test]
+fn open_dialogs_and_pages_are_idle() {
+    let dir = temp();
+    for action in [
+        Action::ShowSettings,
+        Action::ShowShortcuts,
+        Action::ShowPalette,
+        Action::ConfirmDelete {
+            paths: vec![dir.path().join("one.txt")],
+            permanent: true,
+        },
+        Action::ContextMenu {
+            pos: Pos2::new(400.0, 300.0),
+            background: true,
+        },
+        Action::NewTab,
+    ] {
+        let mut ui = open(&[dir.path()]);
+        let name = format!("{action:?}");
+        push(&mut ui, action);
+        wait_ui(&mut ui, &name, |ui| {
+            repaint_delay(ui) > Duration::from_secs(1)
+        });
+    }
+    let mut ui = open(&[dir.path()]);
+    show_properties(&mut ui, vec![dir.path().join("alpha")]);
+    wait_ui(&mut ui, "properties", |ui| {
+        repaint_delay(ui) > Duration::from_secs(1)
+    });
+}
+
+#[test]
+fn animations_are_slow_and_stop_when_nobody_looks() {
+    let mut ui = open(&[]);
+    let (op, _tx) = fake_operation(&mut ui, "Copy");
+    // An unknown total is shown by a moving block.
+    op.progress.lock().total = 0;
+    ui.run_steps(10);
+    wait_ui(&mut ui, "calm", |ui| {
+        repaint_delay(ui) >= Duration::from_millis(15)
+    });
+    assert!(
+        repaint_delay(&ui) <= Duration::from_millis(400),
+        "{:?}",
+        repaint_delay(&ui)
+    );
+
+    let hide = |ui: &mut Ui| {
+        let root = ui
+            .input_mut()
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default();
+        root.minimized = Some(true);
+        root.occluded = Some(false);
+        ui.step();
+    };
+    hide(&mut ui);
+    hide(&mut ui);
+    let start = Instant::now();
+    while repaint_delay(&ui) < Duration::from_secs(1) {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "still repainting while minimised"
+        );
+        hide(&mut ui);
+    }
+    // Paused: nothing changes, nothing is drawn.
+    let root = ui
+        .input_mut()
+        .viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default();
+    root.minimized = Some(false);
+    op.control.set_paused(true);
+    wait_ui(&mut ui, "pause", |ui| {
+        repaint_delay(ui) > Duration::from_secs(1)
+    });
+}
+
+#[test]
+fn long_lists_use_the_room_they_have() {
+    let dir = temp();
+    for n in 0..40 {
+        std::fs::create_dir(dir.path().join(format!("folder {n}"))).unwrap();
+    }
+    let mut ui = open(&[dir.path()]);
+    let name = dir
+        .path()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    ui.get_by_label(&format!("Folders in {name}")).click();
+    let rows = |ui: &Ui| ui.query_all_by_role(Role::MenuItem).count();
+    wait_ui(&mut ui, "list", |ui| rows(ui) >= 12);
+    press(&mut ui, Modifiers::NONE, Key::Escape);
+
+    // The palette shrinks and grows again with the number of hits.
+    press(&mut ui, CTRL | Modifiers::SHIFT, Key::P);
+    let hits = |ui: &Ui| ui.query_all_by_role(Role::ListBoxOption).count();
+    let all = hits(&ui);
+    assert!(all >= 10, "{all}");
+    type_text(&mut ui, "reopen closed");
+    ui.run_steps(3);
+    assert!(hits(&ui) < all);
+    press(&mut ui, CTRL, Key::A);
+    press(&mut ui, Modifiers::NONE, Key::Backspace);
+    ui.run_steps(4);
+    assert_eq!(hits(&ui), all);
 }

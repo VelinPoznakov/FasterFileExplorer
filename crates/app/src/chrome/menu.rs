@@ -400,9 +400,15 @@ fn background(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, pos: Pos2) {
     {
         app.push(Action::PasteShortcut);
     }
+    // Always there: it may become possible while the menu is open.
     let undo = app.undo.undo_label().map(|l| format!("Undo {l}"));
-    if let Some(text) = undo {
-        entry(ui, app, t, Icon::Undo, &text, "Ctrl+Z", Action::Undo);
+    if MenuItem::new(Icon::Undo, undo.as_deref().unwrap_or("Undo"))
+        .shortcut("Ctrl+Z")
+        .enabled(undo.is_some())
+        .show(ui, t)
+        .clicked()
+    {
+        app.push(Action::Undo);
     }
     menu_separator(ui, t);
     MenuItem::new(Icon::Add, "New").submenu(ui, t, |ui| toolbar::new_menu(ui, app, t));

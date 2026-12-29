@@ -1,6 +1,7 @@
 //! Tab strip and everything that opens, closes and moves tabs.
+use super::fonts::medium;
 use super::icons::{self, Icon};
-use super::theme::{Theme, medium};
+use super::theme::Theme;
 use super::widgets::{self, IconButton, MenuItem, menu_separator};
 use crate::state::{App, Tab};
 use crate::{Action, panes};

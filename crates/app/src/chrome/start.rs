@@ -137,9 +137,7 @@ fn folder_menu(app: &mut App, t: &Theme, resp: &Response, path: &Path) {
             .clicked()
         {
             let paths = vec![path.to_path_buf()];
-            app.chrome.fire(ui.ctx(), "properties", move || {
-                fx_shell::launch::properties(&paths)
-            });
+            super::show_properties(app, paths);
         }
     });
 }
@@ -163,7 +161,7 @@ fn folder_cards(ui: &mut Ui, app: &mut App, t: &Theme, salt: &str, folders: &[(S
             ui,
             pos2(left, rect.center().y - 9.0),
             name,
-            super::theme::medium(13.0),
+            super::fonts::medium(13.0),
             t.text,
             room,
         );
@@ -189,7 +187,12 @@ fn folder_cards(ui: &mut Ui, app: &mut App, t: &Theme, salt: &str, folders: &[(S
 fn drive_cards(ui: &mut Ui, app: &mut App, t: &Theme) {
     let drives = app.chrome.places.drives.clone();
     if drives.is_empty() && !app.chrome.places.drives_loaded {
-        ui.spinner();
+        // As high as a row of drives.
+        let size = vec2(ui.available_width(), 74.0);
+        ui.allocate_ui(size, |ui| {
+            ui.set_min_height(74.0);
+            widgets::spinner(ui, t);
+        });
     }
     grid(ui, drives.len(), 250.0, 74.0, |ui, i, rect| {
         let d = &drives[i];
@@ -209,7 +212,7 @@ fn drive_cards(ui: &mut Ui, app: &mut App, t: &Theme) {
             ui,
             pos2(left, rect.top() + 17.0),
             &d.name,
-            super::theme::medium(13.0),
+            super::fonts::medium(13.0),
             t.text,
             room,
         );
@@ -272,6 +275,10 @@ fn home(ui: &mut Ui, app: &mut App, t: &Theme) {
     }
     folder_cards(ui, app, t, "home-pin", &pinned);
 
+    // Everything below would move when the drives arrive a moment later.
+    if !app.chrome.places.settled() {
+        return;
+    }
     widgets::section(ui, t, "Drives");
     drive_cards(ui, app, t);
 
@@ -378,6 +385,9 @@ fn recent_files(ui: &mut Ui, app: &mut App, t: &Theme) {
 }
 
 fn this_pc(ui: &mut Ui, app: &mut App, t: &Theme) {
+    if !app.chrome.places.settled() {
+        return;
+    }
     widgets::section(ui, t, "Folders");
     let known: Vec<_> = app
         .chrome
@@ -401,10 +411,17 @@ fn network(ui: &mut Ui, app: &mut App, t: &Theme) {
         app.chrome.places.refresh_network(&ctx);
     }
     let loading = app.chrome.places.network_loading();
+    widgets::section(ui, t, "Network");
+    // Above the results, which arrive after seconds.
     ui.horizontal(|ui| {
-        widgets::section(ui, t, "Network");
+        if widgets::plain_button(ui, "Search again", !loading).clicked() {
+            app.chrome.places.refresh_network(&ctx);
+        }
+        if widgets::plain_button(ui, "Map network drive...", true).clicked() {
+            app.push(Action::MapNetworkDrive);
+        }
         if loading {
-            ui.spinner();
+            widgets::spinner(ui, t);
             widgets::dim(ui, t, "Looking for computers and shares...");
         }
     });
@@ -438,13 +455,5 @@ fn network(ui: &mut Ui, app: &mut App, t: &Theme) {
             app.push(super::sidebar::open_network_place(&p.path));
         }
         resp.on_hover_text(p.path.display().to_string());
-    });
-    ui.horizontal(|ui| {
-        if widgets::plain_button(ui, "Search again", !loading).clicked() {
-            app.chrome.places.refresh_network(&ctx);
-        }
-        if widgets::plain_button(ui, "Map network drive...", true).clicked() {
-            app.push(Action::MapNetworkDrive);
-        }
     });
 }

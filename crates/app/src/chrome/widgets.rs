@@ -8,6 +8,7 @@ use eframe::egui::{
 };
 use fx_shell::images::ImageKey;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Remember that a widget of the chrome has the keyboard focus, so that the file list leaves Enter, Space and arrows alone.
 pub fn note_focus(resp: &Response) {
@@ -149,7 +150,7 @@ impl<'a> IconButton<'a> {
     pub fn show(self, ui: &mut Ui, t: &Theme) -> Response {
         let glyph = (self.size * 0.5).clamp(9.0, 16.0);
         ui.add_enabled_ui(self.enabled, |ui| {
-            let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(self.size), Sense::click());
+            let (rect, resp) = stable(ui, egui::Vec2::splat(self.size), self.label);
             if ui.is_rect_visible(rect) {
                 paint_state(ui, t, rect, &resp, self.selected);
                 icons::paint(ui.painter(), rect.center(), self.icon, glyph, t.text);
@@ -159,6 +160,84 @@ impl<'a> IconButton<'a> {
         })
         .inner
     }
+}
+
+/// A button whose identity depends on its label only, not on how many widgets come before it: an open menu or the keyboard
+/// focus survives when neighbours appear or vanish.
+fn stable(ui: &mut Ui, size: egui::Vec2, label: &str) -> (Rect, Response) {
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let id = ui.make_persistent_id(label);
+    (rect, ui.interact(rect, id, Sense::click()))
+}
+
+/// Animations run at about 30 frames per second, and only while someone can see them.
+const FRAME: Duration = Duration::from_millis(34);
+
+/// Ask for the next frame of a running animation.
+pub fn animate(ctx: &egui::Context) {
+    repaint_while_visible(ctx, FRAME);
+}
+
+/// Periodic work of a window that is minimised or covered would be wasted.
+pub fn repaint_while_visible(ctx: &egui::Context, after: Duration) {
+    if ctx.input(|i| i.viewport().visible()) != Some(false) {
+        ctx.request_repaint_after(after);
+    }
+}
+
+/// Rotating arc. egui's own spinner repaints as fast as the screen does.
+pub fn spinner(ui: &mut Ui, t: &Theme) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(18.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let start = ui.input(|i| i.time) as f32 * 5.0;
+        let points = (0..=16)
+            .map(|n| rect.center() + egui::Vec2::angled(start + n as f32 * 0.28) * 7.0)
+            .collect();
+        ui.painter().line(points, Stroke::new(2.0, t.accent));
+        animate(ui.ctx());
+    }
+    resp.widget_info(|| WidgetInfo::labeled(Role::ProgressIndicator, true, "Loading"));
+    resp
+}
+
+/// Thin progress bar; a wandering block while the share is unknown.
+pub fn progress(ui: &mut Ui, t: &Theme, share: Option<f32>, moving: bool) {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
+    let r = egui::CornerRadius::same(3);
+    ui.painter().rect_filled(rect, r, track(t));
+    let (from, width) = match share {
+        Some(s) => (0.0, rect.width() * s.clamp(0.0, 1.0)),
+        None => {
+            let time = if moving {
+                ui.input(|i| i.time) as f32
+            } else {
+                0.0
+            };
+            if moving {
+                animate(ui.ctx());
+            }
+            let width = rect.width() * 0.25;
+            (
+                (rect.width() - width) * (0.5 - 0.5 * (time * 2.5).cos()),
+                width,
+            )
+        }
+    };
+    if width > 0.0 {
+        let fill = Rect::from_min_size(rect.min + vec2(from, 0.0), vec2(width, rect.height()));
+        ui.painter()
+            .rect_filled(fill, r, if moving { t.accent } else { t.text_dim });
+    }
+    let value = f64::from(share.unwrap_or(0.0)) * 100.0;
+    resp.widget_info(|| {
+        let mut info = WidgetInfo::labeled(Role::ProgressIndicator, true, "Progress");
+        info.value = Some(value);
+        info
+    });
+}
+
+fn track(t: &Theme) -> Color32 {
+    Color32::from_gray(if t.dark { 72 } else { 208 })
 }
 
 pub fn tooltip(resp: Response, label: &str, shortcut: &str) -> Response {
@@ -191,7 +270,7 @@ impl TextButton<'_> {
     pub fn show(self, ui: &mut Ui, t: &Theme, height: f32) -> Response {
         let width = self.width(ui);
         ui.add_enabled_ui(self.enabled, |ui| {
-            let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+            let (rect, resp) = stable(ui, vec2(width, height), self.text);
             if ui.is_rect_visible(rect) {
                 paint_state(ui, t, rect, &resp, false);
                 let mut x = rect.left() + 9.0;
@@ -435,12 +514,7 @@ pub fn px(ui: &Ui, points: f32) -> u32 {
 pub fn usage_bar(ui: &Ui, t: &Theme, rect: Rect, used: f32) {
     let used = used.clamp(0.0, 1.0);
     let r = egui::CornerRadius::same((rect.height() / 2.0) as u8);
-    let track = if t.dark {
-        Color32::from_gray(72)
-    } else {
-        Color32::from_gray(208)
-    };
-    ui.painter().rect_filled(rect, r, track);
+    ui.painter().rect_filled(rect, r, track(t));
     if used > 0.0 {
         let fill = Rect::from_min_size(
             rect.min,
@@ -529,7 +603,7 @@ pub fn section(ui: &mut Ui, t: &Theme, text: &str) {
     ui.add_space(6.0);
     ui.label(
         egui::RichText::new(text)
-            .font(super::theme::medium(14.0))
+            .font(super::fonts::medium(14.0))
             .color(t.text),
     );
     ui.add_space(2.0);

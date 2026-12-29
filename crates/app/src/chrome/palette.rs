@@ -637,6 +637,7 @@ pub fn show(ui: &Ui, app: &mut App) {
             let height = (screen.height() * 0.65).clamp(row * 2.0, 440.0);
             egui::ScrollArea::vertical()
                 .max_height(height)
+                .min_scrolled_height(height)
                 .auto_shrink([false, true])
                 .show_viewport(ui, |ui, view| {
                     let origin = ui.max_rect().min;

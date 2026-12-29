@@ -259,6 +259,7 @@ impl BulkRename {
                 let width = (ui.available_width() - 4.0).clamp(60.0, 420.0);
                 let resp = ui.add(
                     TextEdit::singleline(text)
+                        .id_salt(label)
                         .desired_width(width)
                         .hint_text(hint),
                 );
@@ -376,6 +377,7 @@ impl BulkRename {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 egui::ScrollArea::vertical()
                     .max_height(height)
+                    .min_scrolled_height(height)
                     .auto_shrink([false, true])
                     .show_rows(ui, row, plan.previews.len(), |ui, range| {
                         for p in &plan.previews[range] {

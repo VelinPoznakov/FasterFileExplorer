@@ -116,18 +116,26 @@ fn rows(app: &App) -> Vec<Row> {
         let label = known.map_or_else(|| folder_label(p), |k| k.name.clone());
         v.push(Row::new(Kind::Pin(i), 0, label, Some(p.as_path().into())));
     }
-    v.push(gap());
-    if !places.folders.cloud.is_empty() {
-        for c in &places.folders.cloud {
-            v.push(Row::new(
-                Kind::Cloud,
-                0,
-                c.name.as_str(),
-                Some(c.path.as_path().into()),
-            ));
-        }
-        v.push(gap());
+    if !places.settled() {
+        return v;
     }
+    v.push(gap());
+    for c in &places.folders.cloud {
+        v.push(Row::new(
+            Kind::Cloud,
+            0,
+            c.name.as_str(),
+            Some(c.path.as_path().into()),
+        ));
+    }
+    // Above the parts that grow and shrink.
+    v.push(Row::new(
+        Kind::Virtual(Location::RecycleBin),
+        0,
+        "Recycle Bin",
+        None,
+    ));
+    v.push(gap());
     let mut pc = Row::new(Kind::Virtual(Location::ThisPc), 0, "This PC", None);
     pc.expanded = Some(side.this_pc_open);
     v.push(pc);
@@ -180,13 +188,6 @@ fn rows(app: &App) -> Vec<Row> {
             _ => v.push(Row::new(Kind::Note, 1, "Searching...", None)),
         }
     }
-    v.push(gap());
-    v.push(Row::new(
-        Kind::Virtual(Location::RecycleBin),
-        0,
-        "Recycle Bin",
-        None,
-    ));
     v
 }
 
@@ -705,9 +706,7 @@ fn folder_entries(ui: &mut Ui, app: &mut App, t: &Theme, p: &Path, kind: &Kind) 
         .clicked()
     {
         let paths = vec![p.to_path_buf()];
-        app.chrome.fire(ui.ctx(), "properties", move || {
-            fx_shell::launch::properties(&paths)
-        });
+        super::show_properties(app, paths);
     }
 }
 
