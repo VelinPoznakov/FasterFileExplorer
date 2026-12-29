@@ -118,8 +118,12 @@ mod tests {
         assert!(!guard.is_known_folder(&profile));
 
         // A link to such a place may go.
-        let dir = tempfile::tempdir().unwrap();
-        let link = dir.path().join("link");
+        use crate::ops::tests::{LINKS, missing, temp};
+        if missing(LINKS) {
+            return;
+        }
+        let (_t, dir) = temp();
+        let link = dir.join("link");
         assert!(super::super::fidelity::tool(
             "cmd",
             &[

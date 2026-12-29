@@ -1,11 +1,12 @@
 //! Acting on exactly the item that was looked at before. A path can come to mean something else at any moment: a file is
 //! saved anew, a folder makes way for a link that leads elsewhere. So everything that destroys something opens the item
 //! first, compares it with what is known, and then works through that same handle.
-use super::disk::{self, Step, Trouble, handle, open};
-use super::names::exact;
+use super::disk::{self, Rights, Step, Trouble, handle, open};
+use super::names::{NameSet, exact};
 use fx_core::entry::{ATTR_DIRECTORY, ATTR_REPARSE_POINT};
 use parking_lot::Mutex;
-use std::ffi::OsString;
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
@@ -26,7 +27,7 @@ use windows::Win32::Storage::FileSystem::{
     FileAttributeTagInfo, FileBasicInfo, FileCaseSensitiveInfo, FileIdExtdDirectoryInfo,
     FileIdExtdDirectoryRestartInfo, FileIdInfo, FileRenameInfo, FileRenameInfoEx, FileStandardInfo,
     GETFINALPATHNAMEBYHANDLE_FLAGS, GetFileInformationByHandle, GetFileInformationByHandleEx,
-    GetFinalPathNameByHandleW, SetFileInformationByHandle,
+    GetFinalPathNameByHandleW, READ_CONTROL, SetFileInformationByHandle, WRITE_DAC,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -35,7 +36,7 @@ use windows::Win32::System::Threading::{
 
 /// Set for links that stand for another item: symbolic links, junctions, mounted folders.
 const NAME_SURROGATE: u32 = 0x2000_0000;
-const CHANGED: &str =
+pub const CHANGED: &str =
     "This item was changed or replaced by another program in the meantime. It was left alone.";
 
 /// Volume and number of an item. The same for all names of a file, and for all paths that lead to it.
@@ -189,8 +190,9 @@ pub fn drive(path: &Path) -> Option<Component<'_>> {
 /// The path under which an item is really known: names as they are stored, links in the way resolved, but not the item
 /// itself if it is one. Two paths lead to the same entry of the same folder exactly if this is equal.
 pub fn own_path(path: &Path) -> Option<PathBuf> {
+    let path = crate::util::disk_path(path);
     let file = open(
-        &crate::util::disk_path(path),
+        &path,
         FILE_READ_ATTRIBUTES.0,
         FILE_FLAG_OPEN_REPARSE_POINT.0,
     )
@@ -200,9 +202,18 @@ pub fn own_path(path: &Path) -> Option<PathBuf> {
     let len = unsafe {
         GetFinalPathNameByHandleW(handle(&file), &mut buf, GETFINALPATHNAMEBYHANDLE_FLAGS(0))
     } as usize;
-    (len > 0)
-        .then(|| Some(PathBuf::from(OsString::from_wide(buf.get(..len)?))))
-        .flatten()
+    if len > 0 {
+        return Some(PathBuf::from(OsString::from_wide(buf.get(..len)?)));
+    }
+    own_path_by_name(&path)
+}
+
+/// For drives that cannot tell the path of an open file, such as some RAM disks. They have no links either.
+fn own_path_by_name(path: &Path) -> Option<PathBuf> {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(_)) => Some(own_path(parent)?.join(disk::stored_name(path)?)),
+        _ => Some(path.to_owned()),
+    }
 }
 
 /// Whether two paths lead to the same entry of the same folder. Files of different names are different, even if they are
@@ -327,6 +338,14 @@ pub struct Entry {
 impl Pinned {
     /// What is in the folder, asked of the folder itself and not of its path.
     pub fn entries(&self, path: &Path) -> Result<Vec<Entry>, Trouble> {
+        match self.list(path, usize::MAX)? {
+            Some(entries) => Ok(entries),
+            None => entries_one_by_one(path),
+        }
+    }
+
+    /// `None`: more than `limit` entries, or the file system does not list identities that can be trusted.
+    fn list(&self, path: &Path, limit: usize) -> Result<Option<Vec<Entry>>, Trouble> {
         let mut out = Vec::new();
         let mut buf = vec![0u64; 8192];
         let mut class = FileIdExtdDirectoryRestartInfo;
@@ -343,13 +362,13 @@ impl Pinned {
             };
             if let Err(e) = result {
                 return match WIN32_ERROR::from_error(&e) {
-                    Some(ERROR_NO_MORE_FILES | ERROR_FILE_NOT_FOUND) => Ok(out),
+                    Some(ERROR_NO_MORE_FILES | ERROR_FILE_NOT_FOUND) => Ok(Some(out)),
                     Some(
                         ERROR_INVALID_PARAMETER
                         | ERROR_INVALID_FUNCTION
                         | ERROR_NOT_SUPPORTED
                         | ERROR_INVALID_LEVEL,
-                    ) if out.is_empty() => entries_one_by_one(path),
+                    ) if out.is_empty() => Ok(None),
                     _ => Err(e.into()),
                 };
             }
@@ -383,11 +402,11 @@ impl Pinned {
                 at += next;
             }
             // Not every file system gives an item the same number here as when it is opened.
-            if first
-                && let Some(entry) = out.first()
-                && facts(&path.join(&entry.name), false).is_ok_and(|f| f.id != entry.facts.id)
-            {
-                return entries_one_by_one(path);
+            let differs = |entry: &Entry| {
+                facts(&path.join(&entry.name), false).is_ok_and(|f| f.id != entry.facts.id)
+            };
+            if out.len() > limit || (first && out.first().is_some_and(differs)) {
+                return Ok(None);
             }
         }
     }
@@ -409,6 +428,42 @@ impl Pinned {
             is_link: attrs & ATTR_REPARSE_POINT != 0 && info.ReparsePointTag & NAME_SURROGATE != 0,
         };
         Entry { name, facts }
+    }
+}
+
+/// From so many items on it is quicker to read the whole folder than to look at each item.
+const MANY: usize = 64;
+/// Unless the folder has so many entries for each of the items.
+const FEW_OF_MANY: usize = 20;
+
+/// What is in a folder, for a first look at many items in it. Sizes, times and attributes come from the folder and can be
+/// behind those of the files (while they are written to, or if they have several names), so they are not good enough for a
+/// decision of the user's.
+pub struct Listing(HashMap<OsString, Facts>);
+
+impl Listing {
+    /// `None` if it is not worth it, or not possible.
+    pub fn of(folder: &Path, items: usize) -> Option<Self> {
+        if items < MANY {
+            return None;
+        }
+        let limit = items.saturating_mul(FEW_OF_MANY);
+        let entries = pin(folder, None, true).ok()?.list(folder, limit).ok()??;
+        Some(Self(
+            entries.into_iter().map(|e| (e.name, e.facts)).collect(),
+        ))
+    }
+    /// By the exact name.
+    pub fn get(&self, name: &OsStr) -> Option<&Facts> {
+        self.0.get(name)
+    }
+    /// All names, for telling which ones are certainly not taken. Others may be, or may be free again. Short names (8.3) are
+    /// not among them; the file system refuses to give a name twice in any case.
+    pub fn names(folder: &Path, items: usize) -> Option<NameSet> {
+        let listing = Self::of(folder, items)?;
+        let mut names = NameSet::default();
+        listing.0.keys().for_each(|n| names.insert(n));
+        Some(names)
     }
 }
 
@@ -600,12 +655,33 @@ fn open_to_place(path: &Path) -> std::io::Result<File> {
 
 /// Moves one item within a volume. `shown`: replace this file.
 pub fn relocate(from: &Path, id: &Id, to: &Path, shown: Option<&Facts>) -> Step {
-    let file = open_to_place(from)?;
-    if id_of(&file)? != *id {
+    place(&open_to_place(from)?, from, id, to, shown)
+}
+
+/// Same for a file that is to inherit the rights of its new folder instead of the old one's.
+pub fn relocate_adopting(from: &Path, id: &Id, to: &Path, shown: Option<&Facts>) -> Step {
+    let access = DELETE.0 | FILE_READ_ATTRIBUTES.0 | FILE_WRITE_ATTRIBUTES.0;
+    let access = access | READ_CONTROL.0 | WRITE_DAC.0;
+    let Ok(file) = open(from, access, FILE_FLAG_OPEN_REPARSE_POINT.0) else {
+        // We may not change its rights, or not even move it.
+        return relocate(from, id, to, shown);
+    };
+    // Read at the old place; see `disk::adopt_rights`.
+    let rights = Rights::of_open(&file);
+    place(&file, from, id, to, shown)?;
+    if let Ok(rights) = rights {
+        // The file is where it belongs; like Explorer, do not make a fuss if only this fails.
+        let _ = rights.adopt_open(&file);
+    }
+    Ok(())
+}
+
+fn place(file: &File, from: &Path, id: &Id, to: &Path, shown: Option<&Facts>) -> Step {
+    if id_of(file)? != *id {
         return Err(Trouble::Other(CHANGED.into()));
     }
     match shown {
-        None => rename_new(&file, to),
+        None => rename_new(file, to),
         Some(shown) => {
             if !id.is_known() {
                 let text =
@@ -613,7 +689,7 @@ pub fn relocate(from: &Path, id: &Id, to: &Path, shown: Option<&Facts>) -> Step 
                 return Err(Trouble::Other(text.into()));
             }
             may_replace(from, to, shown)?;
-            put_over(&file, from, to, shown)
+            put_over(file, from, to, shown)
         }
     }
 }
@@ -855,11 +931,29 @@ pub fn can_undo_creation(folder: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::tests::{names, temp, write};
+    use crate::ops::tests::{HARD_LINKS, LINKS, missing, names, temp, write};
     use std::fs;
+
+    /// The way for drives that do not tell the path of an open file gives the same answers.
+    #[test]
+    fn own_paths_can_be_found_by_name() {
+        let (_t, d) = temp();
+        write(&d.join("Some Folder/File.txt"), "x");
+        let shouted = d.join("SOME FOLDER/FILE.TXT");
+        assert_eq!(
+            own_path_by_name(&shouted),
+            own_path(&d.join("Some Folder/File.txt"))
+        );
+        assert_eq!(own_path_by_name(&d.join("nothing")), None);
+        assert_eq!(disk::stored_name(&shouted), Some("File.txt".into()));
+        assert_eq!(disk::stored_name(&d.join("Some*")), None);
+    }
 
     #[test]
     fn entries_have_the_facts_of_the_items() {
+        if missing(LINKS) {
+            return;
+        }
         let (_t, d) = temp();
         for i in 0..300 {
             write(
@@ -908,6 +1002,9 @@ mod tests {
 
     #[test]
     fn own_paths_tell_entries_apart() {
+        if missing(HARD_LINKS | LINKS) {
+            return;
+        }
         let (_t, d) = temp();
         let a = write(&d.join("Some Folder/a.txt"), "a");
         fs::hard_link(&a, d.join("Some Folder/b.txt")).unwrap();

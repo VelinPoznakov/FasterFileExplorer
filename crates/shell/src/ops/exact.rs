@@ -22,10 +22,32 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::HSTRING;
 
+/// Changes a name on disk. Never replaces anything.
+fn rename_on_disk(from: &Path, to: &Path) -> Result<(), Trouble> {
+    disk::rename_new(from, to)?;
+    let (Some(folder), Some(old), Some(new)) = (to.parent(), from.file_name(), to.file_name())
+    else {
+        return Ok(());
+    };
+    // Some file systems (exFAT) report success for a change of nothing but the case, and do nothing.
+    let unchanged = key(from) == key(to)
+        && old != new
+        && disk::stored_name(to).is_some_and(|stored| stored != new);
+    if !unchanged {
+        return Ok(());
+    }
+    let parked = folder.join(held::temporary_name().replace("copy", "rename"));
+    disk::rename_new(to, &parked)?;
+    disk::rename_new(&parked, to).inspect_err(|_| {
+        // Nobody but another program can have taken the old name in the meantime.
+        let _ = disk::rename_new(&parked, from);
+    })
+}
+
 /// Rename or move within a volume, and tell Explorer windows about it.
 fn move_raw(from: &Path, to: &Path) -> Result<(), Trouble> {
     let is_dir = attributes(from).is_some_and(|a| a & ATTR_DIRECTORY != 0);
-    disk::rename_new(&disk_path(from), &disk_path(to))?;
+    rename_on_disk(&disk_path(from), &disk_path(to))?;
     if cfg!(test) {
         return Ok(());
     }
@@ -233,6 +255,7 @@ impl Engine {
             let item = Item {
                 source: from.to_owned(),
                 name: name.to_owned(),
+                seen: None,
             };
             Copying::run(self, vec![item], parent, Taken::Fail, true);
             return Ok(self.take_moved(before));
