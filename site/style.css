@@ -33,8 +33,7 @@ section>p{color:var(--dim)}section>p.lead{color:var(--ink);font-size:20px;line-h
 .note{border:1px solid #5c5128;background:#1d1c14;border-radius:8px;padding:14px 18px;color:#f3e3b0;font-size:16px;max-width:none}
 .shot{border:1px solid var(--line);border-radius:10px;overflow:hidden;box-shadow:0 30px 60px -30px #000}
 
-.pair{display:grid;grid-template-columns:1fr 1fr;gap:20px}
-@media(max-width:640px){.pair{grid-template-columns:1fr}}
+.show{border-radius:12px}
 
 .demo{border:1px solid var(--line);border-radius:10px;overflow:hidden;background:#101c25}
 .demo .bar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:12px;background:var(--raise);border-bottom:1px solid var(--line)}
