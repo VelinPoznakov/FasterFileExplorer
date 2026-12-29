@@ -15,6 +15,8 @@ pub struct Folders {
     pub explorer_pins: Vec<Place>,
 }
 
+const SETTLE: Duration = Duration::from_secs(3);
+
 #[derive(Default)]
 pub struct Places {
     pub folders: Folders,
@@ -34,10 +36,16 @@ pub struct Places {
     drives_again: bool,
     bin_again: bool,
     last_refresh: Option<Instant>,
+    /// The lists were not there in time: show what there is.
+    waited: bool,
+    started: Option<Instant>,
 }
 
 impl Places {
     pub fn load_all(&mut self, ctx: &egui::Context) {
+        self.started = Some(Instant::now());
+        // A dead network drive can take very long.
+        ctx.request_repaint_after(SETTLE);
         self.folders_job = Some(Job::spawn(ctx, "folders", |_| Folders {
             known: places::known_folders(),
             cloud: places::cloud_folders(),
@@ -91,6 +99,7 @@ impl Places {
 
     /// Returns true when the special folders have just arrived.
     pub fn pump(&mut self, ctx: &egui::Context) -> bool {
+        self.waited |= self.started.is_some_and(|t| t.elapsed() >= SETTLE);
         if let Some(d) = take(&mut self.drives_job) {
             self.drives = d;
             self.drives_loaded = true;
@@ -116,6 +125,12 @@ impl Places {
             return true;
         }
         false
+    }
+
+    /// Special folders and drives are known (or late). Until then the places that depend on them stay empty, so that nothing
+    /// moves under the pointer when they arrive.
+    pub fn settled(&self) -> bool {
+        self.waited || (self.folders_loaded && self.drives_loaded)
     }
 
     /// The drive a folder lives on.

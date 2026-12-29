@@ -1,7 +1,10 @@
 //! Modal dialogs.
 use super::bulk::BulkRename;
+use super::conflicts::Conflicts;
+use super::fonts::medium;
 use super::icons::{self, Icon};
-use super::theme::{Theme, medium};
+use super::properties::Properties;
+use super::theme::Theme;
 use super::widgets::{self, danger_button, plain_button, primary_button};
 use crate::state::App;
 use crate::{Action, panes};
@@ -29,6 +32,9 @@ pub enum Dialog {
     Busy {
         cancelling: bool,
     },
+    /// An operation wants to know what to do with files that exist already.
+    Conflicts(Box<Conflicts>),
+    Properties(Box<Properties>),
 }
 
 struct Open {
@@ -41,6 +47,8 @@ struct Open {
 #[derive(Default)]
 pub struct Dialogs {
     open: Option<Open>,
+    /// Put aside by the question whether to close the window.
+    below: Option<Open>,
     count: u64,
     /// The user agreed to close although operations are running.
     pub close_confirmed: bool,
@@ -58,6 +66,16 @@ impl Dialogs {
         self.open.is_some()
     }
     pub fn open(&mut self, dialog: Dialog) {
+        if matches!(dialog, Dialog::Busy { .. }) {
+            if self
+                .open
+                .as_ref()
+                .is_some_and(|o| matches!(o.dialog, Dialog::Busy { .. }))
+            {
+                return;
+            }
+            self.below = self.open.take();
+        }
         self.count += 1;
         self.open = Some(Open {
             dialog,
@@ -91,6 +109,8 @@ pub fn show(ui: &Ui, app: &mut App) {
         Dialog::Shortcuts => 640.0,
         Dialog::Settings => 520.0,
         Dialog::Errors { .. } => 560.0,
+        Dialog::Conflicts(_) => 780.0,
+        Dialog::Properties(_) => 460.0,
         _ => 440.0,
     };
     let width = f32::min(wanted, screen.x - 60.0).max(180.0);
@@ -104,18 +124,14 @@ pub fn show(ui: &Ui, app: &mut App) {
         match &mut open.dialog {
             Dialog::Delete { paths, permanent } => delete(ui, app, &t, fresh, paths, *permanent),
             Dialog::EmptyBin => empty_bin(ui, app, &t, fresh),
-            Dialog::Bulk(bulk) => {
-                if bulk.show(ui, app, &t, fresh) {
-                    After::Close
-                } else {
-                    After::Keep
-                }
-            }
+            Dialog::Bulk(bulk) => close_if(bulk.show(ui, app, &t, fresh)),
             Dialog::Settings => settings(ui, app, &t, fresh),
             Dialog::Shortcuts => shortcuts(ui, &t, fresh),
             Dialog::About => about(ui, &t, fresh),
             Dialog::Errors { title, errors } => show_errors(ui, &t, fresh, title, errors),
             Dialog::Busy { cancelling } => busy(ui, app, &t, fresh, cancelling),
+            Dialog::Conflicts(c) => close_if(c.show(ui, &t, fresh)),
+            Dialog::Properties(p) => close_if(p.show(ui, app, &t, fresh)),
         }
     });
     let escape = response.is_top_modal
@@ -123,6 +139,18 @@ pub fn show(ui: &Ui, app: &mut App) {
         && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
     open.fresh = false;
     if response.inner == After::Close || escape {
+        if let (true, Dialog::Conflicts(c)) = (escape, &open.dialog) {
+            c.cancel();
+        }
+        if let Some(mut below) = app.chrome.dialogs.below.take()
+            && !app.chrome.dialogs.is_open()
+        {
+            // Its default button gets the focus again.
+            below.fresh = true;
+            app.chrome.dialogs.open = Some(below);
+            ctx.request_repaint();
+            return;
+        }
         // Give the keyboard back to the file list.
         app.push(Action::FocusPane);
     } else if !app.chrome.dialogs.is_open() {
@@ -139,12 +167,21 @@ pub fn title(ui: &mut Ui, t: &Theme, icon: Icon, color: egui::Color32, text: &st
     ui.add_space(8.0);
 }
 
+fn close_if(done: bool) -> After {
+    if done { After::Close } else { After::Keep }
+}
+
 /// Buttons on the right, in the given visual order from right to left.
 pub fn buttons<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     ui.add_space(14.0);
-    ui.allocate_ui_with_layout(
-        vec2(ui.available_width(), 32.0),
-        egui::Layout::right_to_left(egui::Align::Center),
+    // An id of its own: the focus must not jump when the number of widgets above changes.
+    let id = ui.scope_id().with("dialog-buttons");
+    let rect = egui::Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 32.0));
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .scope_id(id)
+            .max_rect(rect)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
         add,
     )
     .inner
@@ -200,16 +237,14 @@ fn delete(
         &heading,
     );
     if n > 1 {
-        egui::ScrollArea::vertical().max_height(180.0).show_rows(
-            ui,
-            20.0,
-            n.min(1000),
-            |ui, range| {
+        egui::ScrollArea::vertical()
+            .max_height(180.0)
+            .min_scrolled_height(180.0)
+            .show_rows(ui, 20.0, n.min(1000), |ui, range| {
                 for p in &paths[range] {
                     ui.add(egui::Label::new(display_name(app, p)).truncate());
                 }
-            },
-        );
+            });
     } else if let Some(dir) = paths.first().and_then(|p| p.parent())
         && app.pane().location() != &fx_core::Location::RecycleBin
     {
@@ -260,6 +295,7 @@ fn empty_bin(ui: &mut Ui, app: &mut App, t: &Theme, fresh: bool) -> After {
     title(ui, t, Icon::Warning, t.danger, "Empty the Recycle Bin?");
     let (n, bytes) = app.chrome.places.bin;
     let size = format::size(bytes);
+    // The number may still be on its way.
     ui.label(match n {
         0 => "All items in the Recycle Bin will be deleted permanently.".to_owned(),
         1 => format!("One item ({size}) will be deleted permanently."),
@@ -306,7 +342,7 @@ fn busy(ui: &mut Ui, app: &mut App, t: &Theme, fresh: bool, cancelling: &mut boo
     if *cancelling {
         // Leaving in the middle of a file would leave a damaged copy behind.
         ui.horizontal(|ui| {
-            ui.spinner();
+            widgets::spinner(ui, t);
             ui.label("Cancelling, the window closes in a moment...");
         });
     } else {
@@ -345,6 +381,7 @@ fn show_errors(ui: &mut Ui, t: &Theme, fresh: bool, heading: &str, errors: &[OpE
     let height = (ui.ctx().content_rect().height() * 0.5).max(60.0);
     egui::ScrollArea::vertical()
         .max_height(height)
+        .min_scrolled_height(height)
         .auto_shrink([false, true])
         .show_rows(ui, 40.0, errors.len(), |ui, range| {
             for e in &errors[range] {
@@ -392,6 +429,7 @@ fn settings(ui: &mut Ui, app: &mut App, t: &Theme, fresh: bool) -> After {
     let height = (ui.ctx().content_rect().height() - 190.0).clamp(80.0, 560.0);
     egui::ScrollArea::vertical()
         .max_height(height)
+        .min_scrolled_height(height)
         .auto_shrink([false, true])
         .show(ui, |ui| {
             let s = &mut app.settings;
@@ -556,6 +594,7 @@ fn shortcuts(ui: &mut Ui, t: &Theme, fresh: bool) -> After {
     let two = ui.available_width() > 520.0;
     egui::ScrollArea::vertical()
         .max_height(height)
+        .min_scrolled_height(height)
         .auto_shrink([false, true])
         .show(ui, |ui| {
             let column = |ui: &mut Ui, groups: &[(&str, &[(&str, &str)])]| {

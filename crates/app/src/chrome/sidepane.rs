@@ -1,6 +1,7 @@
 //! Preview and details pane on the right.
+use super::fonts::medium;
 use super::icons::{self, Icon};
-use super::theme::{Theme, medium};
+use super::theme::Theme;
 use super::widgets::{self, IconButton};
 use super::worker::{Job, Poll};
 use crate::Action;
@@ -391,7 +392,7 @@ fn preview(ui: &mut Ui, app: &mut App, t: &Theme, entry: &Entry, path: &Path) {
         Some(Loaded::Plain) => summary(ui, app, t, entry, path, &state),
         None if state.content_job.is_some() => {
             ui.add_space(24.0);
-            ui.vertical_centered(|ui| ui.spinner());
+            ui.vertical_centered(|ui| widgets::spinner(ui, t));
         }
         // Not settled yet: showing the summary now would make it flash by before the picture.
         None if !state.started && !entry.is_dir() => {}
@@ -423,7 +424,7 @@ fn picture(ui: &mut Ui, app: &mut App, t: &Theme, entry: &Entry, path: &Path) ->
     match app.images.get(&key) {
         None => {
             ui.add_space(24.0);
-            ui.vertical_centered(|ui| ui.spinner());
+            ui.vertical_centered(|ui| widgets::spinner(ui, t));
             true
         }
         Some(None) => false,
@@ -571,39 +572,47 @@ fn basic_rows(entry: &Entry) -> Vec<(&'static str, String)> {
     rows
 }
 
-fn folder_rows(state: &SideState) -> Vec<(&'static str, String)> {
-    let mut rows = Vec::new();
-    match &state.folder {
-        Some(Ok(info)) => rows.push((
-            "Contains",
-            format!(
-                "{} files, {} folders",
-                format::count(info.files),
-                format::count(info.folders)
-            ),
-        )),
-        Some(Err(e)) => rows.push(("Contains", e.clone())),
-        None => {}
+/// Always the same rows for a folder, so that nothing below them moves when the numbers arrive.
+fn folder_rows(entry: &Entry, state: &SideState) -> Vec<(&'static str, String)> {
+    if !entry.is_dir() || entry.is_link() || entry.is_cloud_only() {
+        return Vec::new();
     }
-    if let Some(s) = &state.size {
-        let mut text = format!(
-            "{} in {}",
-            format::size(s.bytes),
-            super::statusbar::plural(s.files as usize, "file", "files")
-        );
-        if s.inaccessible > 0 {
-            text.push_str(" (some folders are not accessible)");
+    let unknown = |running: bool| {
+        if running || !state.started {
+            "Calculating..."
+        } else {
+            "Unknown"
         }
-        rows.push(("Total size", text));
-    } else if state.size_job.is_some() {
-        rows.push(("Total size", "Calculating...".into()));
-    }
-    rows
+        .to_owned()
+    };
+    let contains = match &state.folder {
+        Some(Ok(info)) => format!(
+            "{} files, {} folders",
+            format::count(info.files),
+            format::count(info.folders)
+        ),
+        Some(Err(e)) => e.clone(),
+        None => unknown(state.folder_job.is_some()),
+    };
+    let size = match &state.size {
+        Some(s) => format!(
+            "{} in {}{}",
+            format::size(s.bytes),
+            super::statusbar::plural(s.files as usize, "file", "files"),
+            if s.inaccessible > 0 {
+                " (incomplete)"
+            } else {
+                ""
+            }
+        ),
+        None => unknown(state.size_job.is_some()),
+    };
+    vec![("Contains", contains), ("Total size", size)]
 }
 
 fn summary(ui: &mut Ui, app: &mut App, t: &Theme, entry: &Entry, path: &Path, state: &SideState) {
     header(ui, app, t, entry, Some(path));
-    let mut rows = folder_rows(state);
+    let mut rows = folder_rows(entry, state);
     rows.extend(basic_rows(entry));
     if entry.is_cloud_only() {
         rows.push(("Availability", "Only in the cloud".into()));
@@ -639,15 +648,7 @@ fn details(ui: &mut Ui, app: &mut App, t: &Theme, entry: &Entry, path: &Path) {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             header(ui, app, t, entry, Some(path));
-            let mut rows = vec![("Type", kind_text(entry))];
-            rows.extend(folder_rows(&app.chrome.side));
-            rows.extend(basic_rows(entry));
-            rows.push(("Attributes", attributes(entry)));
-            if entry.is_cloud_only() {
-                rows.push(("Availability", "Only in the cloud".into()));
-            }
-            table(ui, t, &rows);
-            ui.add_space(6.0);
+            // Buttons come before everything that is still being calculated: they never move.
             ui.horizontal(|ui| {
                 widgets::dim(ui, t, "Path");
                 if IconButton::new(Icon::Copy, "Copy path")
@@ -667,10 +668,19 @@ fn details(ui: &mut Ui, app: &mut App, t: &Theme, entry: &Entry, path: &Path) {
                     .wrap()
                     .selectable(true),
             );
-            ui.add_space(10.0);
+            ui.add_space(6.0);
             if widgets::plain_button(ui, "Properties", true).clicked() {
                 app.push(Action::Properties);
             }
+            ui.add_space(8.0);
+            let mut rows = vec![("Type", kind_text(entry))];
+            rows.extend(basic_rows(entry));
+            rows.push(("Attributes", attributes(entry)));
+            if entry.is_cloud_only() {
+                rows.push(("Availability", "Only in the cloud".into()));
+            }
+            rows.extend(folder_rows(entry, &app.chrome.side));
+            table(ui, t, &rows);
         });
 }
 

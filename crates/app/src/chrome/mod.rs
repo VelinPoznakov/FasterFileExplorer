@@ -7,7 +7,9 @@
 //! * `theme`, `icons`, `widgets`: the look; `places`, `worker`: background work.
 mod address;
 mod bulk;
+mod conflicts;
 mod dialogs;
+mod fonts;
 mod icons;
 mod keys;
 mod menu;
@@ -15,6 +17,7 @@ mod nav;
 mod ops_panel;
 mod palette;
 mod places;
+mod properties;
 mod search;
 mod sidebar;
 mod sidepane;
@@ -44,8 +47,14 @@ use std::time::Duration;
 use theme::SystemLook;
 use worker::{Job, Poll, take};
 
-/// A running shell call and the message for its success.
-type Call = (Job<Result<(), String>>, Option<String>);
+/// A running shell call.
+struct Call {
+    job: Job<Result<(), String>>,
+    /// Message for its success.
+    success: Option<String>,
+    /// Run afterwards in any case.
+    then: Option<Action>,
+}
 
 pub struct ChromeState {
     pub theme: Theme,
@@ -89,7 +98,7 @@ pub struct ChromeState {
 
 impl ChromeState {
     pub fn new(ctx: &egui::Context, settings: &Settings) -> Self {
-        theme::install_fonts(ctx);
+        fonts::install(ctx);
         let system = SystemLook::read();
         let theme = Theme::new(settings, system);
         theme::apply(ctx, &theme, settings.compact);
@@ -165,8 +174,11 @@ impl ChromeState {
         name: &str,
         work: impl FnOnce() -> Result<(), String> + Send + 'static,
     ) {
-        self.calls
-            .push((Job::spawn(ctx, name, move |_| work()), None));
+        self.calls.push(Call {
+            job: Job::spawn(ctx, name, move |_| work()),
+            success: None,
+            then: None,
+        });
     }
 
     /// Pin those of the dropped items that are folders.
@@ -221,6 +233,7 @@ pub fn pump(ctx: &egui::Context, app: &mut App) {
     if std::mem::take(&mut app.chrome.open_folder_palette) {
         app.chrome.palette = Some(palette::Palette::new(app, true));
     }
+    conflicts::pump(app);
     note_location(app);
     save_when_dirty(ctx, app);
     close_request(ctx, app);
@@ -265,18 +278,18 @@ fn seed_pins(app: &mut App) {
 
 fn finished_calls(app: &mut App) {
     let mut messages = Vec::new();
-    app.chrome.calls.retain(|(job, success)| match job.poll() {
-        Poll::Pending => true,
-        Poll::Ready(Ok(())) => {
-            messages.extend(success.clone().map(|text| (text, false)));
-            false
+    let mut then = Vec::new();
+    app.chrome.calls.retain_mut(|call| {
+        match call.job.poll() {
+            Poll::Pending => return true,
+            Poll::Ready(Ok(())) => messages.extend(call.success.take().map(|text| (text, false))),
+            Poll::Ready(Err(e)) => messages.push((e, true)),
+            Poll::Lost => {}
         }
-        Poll::Ready(Err(e)) => {
-            messages.push((e, true));
-            false
-        }
-        Poll::Lost => false,
+        then.extend(call.then.take());
+        false
     });
+    app.actions.extend(then);
     for (text, error) in messages {
         app.chrome.toasts.add(text, error, None);
     }
@@ -344,6 +357,16 @@ fn update_title(ctx: &egui::Context, app: &mut App) {
     if app.chrome.window_title != title {
         ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
         app.chrome.window_title = title;
+    }
+}
+
+/// Our own properties dialog for one or several items.
+pub fn show_properties(app: &mut App, paths: Vec<PathBuf>) {
+    if let Some(dialog) = properties::Properties::new(app, paths) {
+        app.chrome
+            .dialogs
+            .open(Dialog::Properties(Box::new(dialog)));
+        app.ctx.request_repaint();
     }
 }
 
@@ -515,7 +538,11 @@ fn eject(ctx: &egui::Context, app: &mut App, root: PathBuf) {
         std::thread::sleep(Duration::from_millis(400));
         fx_shell::launch::eject(&root)
     });
-    app.chrome.calls.push((job, Some(done)));
+    app.chrome.calls.push(Call {
+        job,
+        success: Some(done),
+        then: None,
+    });
 }
 
 fn toggle_pin(app: &mut App, path: PathBuf) {
