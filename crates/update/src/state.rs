@@ -14,18 +14,25 @@ const MAX_INSTALLS: usize = 16;
 const PATIENCE: Duration = Duration::from_secs(3);
 
 const DAY: u64 = 24 * 3600;
+const OVERDUE: u64 = 2 * DAY;
+/// Whoever starts a crashing program again and again does not ask GitHub every time.
+const AFTER_CRASH: u64 = 10 * 60;
 const AFTER_FAILURE: u64 = 6 * 3600;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct State {
-    /// When we last looked for a new version, in seconds since 1970, and whether that failed or was interrupted.
+    /// When we last looked for a new version, in seconds since 1970, and whether that failed.
     pub tried: u64,
     pub failed: bool,
+    /// It was not brought to an end, because the window was closed or the program crashed. That is not a failure.
+    pub interrupted: bool,
     /// When it last succeeded.
     pub checked: u64,
-    /// Versions that did not start on this PC.
+    /// Versions that did not work on this PC.
     pub refused: Vec<Version>,
+    /// This version did not show its window in time, once.
+    pub slow: Option<Version>,
     /// The user has asked for this version, so it is installed even if automatic updates are off.
     pub asked: Option<Version>,
     /// The user has been told that this version has to be fetched by hand.
@@ -42,6 +49,9 @@ pub struct Install {
     /// The files next to the program with our two names are ours and no longer needed.
     #[serde(default)]
     pub leftovers: bool,
+    /// When replacing the program was not possible, in seconds since 1970, although nothing was wrong with the new version.
+    #[serde(default)]
+    pub paused: u64,
 }
 
 /// Written before the first file next to the program is touched and removed when the new version has shown its window. As long
@@ -50,9 +60,9 @@ pub struct Install {
 pub struct Change {
     pub from: Version,
     pub to: Version,
-    /// How often replacing the program was begun.
+    /// How often replacing the program was begun and cut off by a crash or power cut.
     pub attempts: u32,
-    /// How often the new version was started without having shown its window.
+    /// How often the new version was started without having proved itself.
     pub starts: u32,
     /// The new version is no good; the old one has to come back.
     pub undo: bool,
@@ -94,7 +104,8 @@ impl State {
     }
 
     fn trim(&mut self) {
-        self.installs.retain(|i| i.change.is_some() || i.leftovers);
+        self.installs
+            .retain(|i| i.change.is_some() || i.leftovers || i.paused > 0);
         let excess = self.installs.len().saturating_sub(MAX_INSTALLS);
         self.installs.drain(..excess);
         let excess = self.refused.len().saturating_sub(MAX_REFUSED);
@@ -116,6 +127,7 @@ impl State {
                 exe: exe.to_owned(),
                 change: None,
                 leftovers: false,
+                paused: 0,
             });
             self.installs.len() - 1
         });
@@ -130,11 +142,21 @@ impl State {
 
     /// Seconds until the next automatic check. Times in the future come from a wrong clock and do not count.
     pub fn due_in(&self, now: u64) -> u64 {
-        if self.tried > now {
+        if self.tried > now || self.interrupted {
             return 0;
         }
         let pause = if self.failed { AFTER_FAILURE } else { DAY };
         (self.tried + pause).saturating_sub(now)
+    }
+
+    /// The last success was days ago, for example because the program is always open for a few seconds only.
+    pub fn is_overdue(&self, now: u64) -> bool {
+        self.checked > now || now - self.checked > OVERDUE
+    }
+
+    /// After a crash the usual pauses do not count: there may be a repaired version.
+    pub fn is_due_after_crash(&self, now: u64) -> bool {
+        self.interrupted || self.tried > now || now - self.tried >= AFTER_CRASH
     }
 }
 
@@ -282,6 +304,21 @@ mod tests {
         assert_eq!(s.due_in(10), 0);
         s.tried = u64::MAX;
         assert_eq!(s.due_in(10), 0);
+        // Closing the window is not a failure.
+        (s.tried, s.interrupted) = (1000, true);
+        assert_eq!(s.due_in(1000), 0);
+    }
+
+    #[test]
+    fn sooner_than_usual() {
+        let mut s = State::default();
+        assert!(s.is_overdue(5_000_000) && s.is_due_after_crash(5_000_000));
+        (s.tried, s.checked) = (1000, 1000);
+        assert!(!s.is_overdue(1000 + DAY) && !s.is_overdue(1000 + OVERDUE));
+        assert!(s.is_overdue(1001 + OVERDUE) && s.is_overdue(999));
+        assert!(!s.is_due_after_crash(1001) && s.is_due_after_crash(1000 + AFTER_CRASH));
+        s.interrupted = true;
+        assert!(s.is_due_after_crash(1001));
     }
 
     #[test]

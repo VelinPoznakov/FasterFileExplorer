@@ -52,6 +52,6 @@ The tests only touch temporary folders and use no internet. Benchmarks are marke
 
 [MIT license](LICENSE) · [Contributing](CONTRIBUTING.md) · [Code of conduct](CODE_OF_CONDUCT.md) · [Security](SECURITY.md)
 
-The app has no telemetry. Its only network connection of its own is the search for updates: once a day it asks GitHub for the
+The app has no telemetry. Its only network connection of its own is the search for updates: about once a day it asks GitHub for the
 newest version, without any identifier, and it can be switched off in the settings ([details](site/privacy.html)). Not affiliated
 with Microsoft.

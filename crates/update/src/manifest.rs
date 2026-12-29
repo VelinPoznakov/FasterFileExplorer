@@ -128,6 +128,9 @@ pub struct Manifest {
     pub sha256: String,
     #[serde(default)]
     pub notes: Vec<String>,
+    /// When it was signed, in seconds since 1970. Decides nothing, because clocks can be wrong; only shown when it is old.
+    #[serde(default)]
+    pub signed: u64,
 }
 
 impl Manifest {
@@ -332,6 +335,57 @@ mod tests {
         assert_eq!(verify(&long, &keys, DOWNLOADS), Err(Error::Envelope));
         long.pop();
         assert!(verify(&long, &keys, DOWNLOADS).is_ok());
+    }
+
+    /// Two ways to read one text must not exist: neither around the signature nor in what is signed.
+    #[test]
+    fn ambiguous_texts() {
+        let signer = Signer::new("a", 1);
+        let keys = [signer.public()];
+        let good = String::from_utf8(signer.seal(&manifest(5, "0.3.0", b"program"))).unwrap();
+        let envelope: Envelope = serde_json::from_str(&good).unwrap();
+        let payload = serde_json::to_string(&envelope.payload).unwrap();
+        let sig = &envelope.signatures[0].sig;
+        let around = |signatures: &str| {
+            let text = format!(r#"{{"payload":{payload},"signatures":[{signatures}]}}"#);
+            verify(text.as_bytes(), &keys, DOWNLOADS)
+        };
+        let signed = |sig: &str| format!(r#"{{"key":"a","sig":"{sig}"}}"#);
+        assert!(around(&signed(sig)).is_ok());
+        assert_eq!(
+            around(&signed(sig.trim_end_matches('='))),
+            Err(Error::Signature)
+        );
+        assert_eq!(around(&signed(&format!("{sig}\\n"))), Err(Error::Signature));
+        let junk = format!("{},", signed("AA=="));
+        assert!(around(&(junk.repeat(7) + &signed(sig))).is_ok());
+        assert_eq!(
+            around(&(junk.repeat(8) + &signed(sig))),
+            Err(Error::Signature)
+        );
+        for text in [
+            format!(r#"{{"payload":"evil",{}"#, &good[1..]),
+            format!(r#"{},"payload":"evil"}}"#, &good[..good.len() - 1]),
+            format!("{good}{{}}"),
+            format!("\u{feff}{good}"),
+            format!(r#"{{"payload":"x","signatures":{}"#, "[".repeat(60_000)),
+        ] {
+            let got = verify(text.as_bytes(), &keys, DOWNLOADS);
+            assert_eq!(got, Err(Error::Envelope));
+        }
+        let p = &envelope.payload;
+        for text in [
+            format!(r#"{{"serial":9,{}"#, &p[1..]),
+            p.replace("\"serial\":5", "\"serial\":18446744073709551616"),
+            p.replace("\"serial\":5", "\"serial\":-1"),
+            p.replace("\"serial\":5", "\"serial\":5.0"),
+            p.replace("0.3.0", "0.\u{ff13}.0"),
+            format!("{p} x"),
+        ] {
+            assert_ne!(&text, p);
+            let got = verify(&signer.seal_text(&text), &keys, DOWNLOADS);
+            assert_eq!(got, Err(Error::Content("format")), "{text}");
+        }
     }
 
     #[test]

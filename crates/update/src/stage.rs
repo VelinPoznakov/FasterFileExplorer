@@ -95,16 +95,21 @@ impl Look<'_> {
         let Some(_turn) = Token::alone(&config.name("check")) else {
             return Outcome::Busy;
         };
-        // Written before asking and counted as a failure until it has succeeded, so that nothing that goes wrong can lead to
-        // asking all the time.
-        let begin = State::update(config, |s| (s.tried, s.failed) = (now(), true));
+        // Written before asking. If the window is closed meanwhile, the next start looks again without the pause.
+        let begin = State::update(config, |s| (s.tried, s.interrupted) = (now(), true));
         if let Err(e) = begin {
             return failed(e);
         }
         let outcome = work();
-        if !matches!(outcome, Outcome::Failed(_) | Outcome::Cancelled) {
-            // If this cannot be written, the next look is only earlier than necessary.
-            let _ = State::update(config, |s| (s.checked, s.failed) = (now(), false));
+        if outcome != Outcome::Cancelled {
+            // If this cannot be written, the next start looks earlier than necessary.
+            let _ = State::update(config, |s| {
+                s.interrupted = false;
+                s.failed = matches!(outcome, Outcome::Failed(_));
+                if !s.failed {
+                    s.checked = now();
+                }
+            });
         }
         outcome
     }
@@ -268,6 +273,16 @@ fn fits(file: &mut File, manifest: &Manifest) -> io::Result<bool> {
     Ok(size == manifest.size && sha256 == manifest.sha256)
 }
 
+/// Forget the downloaded version if it is this one. A repaired one that has been fetched meanwhile stays.
+pub fn discard_version(config: &Config, version: Version) {
+    if Kept::Staged
+        .read(config)
+        .is_none_or(|m| m.version == version)
+    {
+        discard(config);
+    }
+}
+
 /// Forget a downloaded version.
 pub fn discard(config: &Config) {
     // Without its envelope the program is of no use to anybody, so this order is safe.
@@ -352,6 +367,11 @@ pub(crate) mod tests {
             let path = format!("/get/v{version}/X.exe");
             self.server.add(&path, 200, String::new(), program.to_vec());
             self.publish_text(&self.describe(serial, version, program));
+        }
+        pub(crate) fn publish_signed(&self, serial: u64, signed: u64) {
+            let mut m = self.describe(serial, "0.2.0", b"old");
+            m.signed = signed;
+            self.publish_text(&m);
         }
         fn look_with(&self, metered: bool, permission: Permission) -> Outcome {
             Look {
