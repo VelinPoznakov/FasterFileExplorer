@@ -914,42 +914,34 @@ fn leftovers_are_finished_by_windows() {
     let (_t, d) = temp();
     let nested = write(&d.join("dir/sub/nested.txt"), "nested");
     let top = write(&d.join("top.txt"), "top");
-    let old = write(&d.join("old.txt"), "new");
     let dest = d.join("dest");
     fs::create_dir_all(dest.join("dir/sub")).unwrap();
-    write(&dest.join("old.txt"), "old");
-    let left = |source: &Path, folder: &Path, name: &str, replace, selected| Leftover {
+    let left = |source: &Path, folder: &Path, name: &str, selected| Leftover {
         source: source.into(),
         folder: literal(folder).unwrap(),
         name: name.into(),
-        replace,
         selected,
     };
     for how in [How::Copy, How::Move] {
         let engine = Engine::new(shared(), 0, false);
         let work = vec![
-            left(&nested, &dest.join("dir/sub"), "nested.txt", false, false),
-            left(&top, &dest, "renamed.txt", false, true),
-            left(&old, &dest, "old.txt", true, true),
+            left(&nested, &dest.join("dir/sub"), "nested.txt", false),
+            left(&top, &dest, "renamed.txt", true),
         ];
         engine.by_shell(how, work, &dest, false);
         let out = engine.shared.take_outcome();
         assert!(out.errors.is_empty(), "{out:?}");
-        assert_eq!(out.records.len(), 2, "{out:?}");
+        assert_eq!(out.records.len(), 1, "{out:?}");
         assert_eq!(read(dest.join("dir/sub/nested.txt")), "nested");
-        assert_eq!(
-            (read(dest.join("renamed.txt")), read(dest.join("old.txt"))),
-            ("top".into(), "new".into())
-        );
+        assert_eq!(read(dest.join("renamed.txt")), "top");
         assert_eq!(top.exists(), how == How::Copy);
         fs::remove_dir_all(&dest).unwrap();
         fs::create_dir_all(dest.join("dir/sub")).unwrap();
-        write(&dest.join("old.txt"), "old");
     }
     let engine = Engine::new(shared(), 0, false);
     engine.by_shell(
         How::Delete,
-        vec![left(&dest, &dest, "", false, false)],
+        vec![left(&dest, &dest, "", false)],
         &dest,
         false,
     );

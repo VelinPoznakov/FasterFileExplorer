@@ -1,53 +1,73 @@
-//! Permanent deletion. Links are removed, never followed.
+//! Permanent deletion. Links are removed, never followed, and nothing is deleted but the very items that were found when
+//! the folders were read.
 use super::crew::Crew;
 use super::disk::{self, Trouble};
-use super::{Engine, How, Leftover, NOT_FOUND};
-use crate::util::{literal, plain, pump_pending};
-use fx_core::entry::ATTR_DIRECTORY;
+use super::held::{self, Holds, Id};
+use super::sink::Shared;
+use super::{Engine, How, Leftover, NOT_FOUND, real};
+use crate::util::pump_pending;
 use fx_core::ops::OpRecord;
 use parking_lot::Mutex;
 use std::ffi::OsString;
-use std::fs::Metadata;
-use std::os::windows::fs::MetadataExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 struct Folder {
+    /// Free of links.
     path: PathBuf,
+    /// As the user knows it.
+    shown: PathBuf,
+    id: Id,
     depth: usize,
+    /// We may not look into it.
+    closed: bool,
+}
+
+/// A file or link.
+struct Leaf {
+    /// `None`: a selected item, and `name` is its whole path.
+    folder: Option<usize>,
+    name: OsString,
+    id: Id,
 }
 
 #[derive(Default)]
 struct Tree {
     /// Real folders, each before its contents.
     folders: Vec<Folder>,
-    /// Files and links: folder index and name, or the full path for selected items.
-    leaves: Vec<(Option<usize>, OsString)>,
-    /// Folders we may not look into.
-    closed: Vec<PathBuf>,
-}
-
-/// A folder that is not a link to one: only those have contents of their own.
-fn is_real_folder(meta: &Metadata) -> bool {
-    meta.file_attributes() & ATTR_DIRECTORY != 0 && !meta.file_type().is_symlink()
+    leaves: Vec<Leaf>,
 }
 
 pub fn run(engine: &Engine, paths: Vec<PathBuf>) {
-    let shared = &engine.shared;
+    let shared = &*engine.shared;
     shared.show(None, 0, 0, false);
     let errors = shared.error_count();
     let mut tree = Tree::default();
     let mut roots = Vec::new();
     for path in paths {
-        let found = literal(&path).and_then(|p| std::fs::symlink_metadata(&p).ok().map(|m| (p, m)));
-        let Some((item, meta)) = found else {
-            shared.error(&path, NOT_FOUND);
-            continue;
+        let item = match (path.parent(), path.file_name()) {
+            (Some(parent), Some(name)) => real(parent).join(name),
+            _ => continue,
         };
-        roots.push((path, item.clone()));
-        if is_real_folder(&meta) {
-            tree.walk(engine, item);
+        let facts = match held::facts(&item, false) {
+            Ok(facts) => facts,
+            Err(Trouble::Denied) => {
+                shared.error(&path, &Trouble::Denied.text());
+                continue;
+            }
+            Err(_) => {
+                shared.error(&path, NOT_FOUND);
+                continue;
+            }
+        };
+        roots.push((path.clone(), item.clone(), facts.id));
+        if facts.is_dir() && !facts.is_link {
+            tree.walk(shared, item, path, facts.id);
         } else {
-            tree.leaves.push((None, item.into()));
+            tree.leaves.push(Leaf {
+                folder: None,
+                name: item.into(),
+                id: facts.id,
+            });
         }
     }
     if !shared.checkpoint() {
@@ -61,37 +81,79 @@ pub fn run(engine: &Engine, paths: Vec<PathBuf>) {
         (tree.leaves.len() + tree.folders.len()) as u64,
         false,
     );
-    let denied = Mutex::new(tree.closed.clone());
-    let failed = |path: PathBuf, trouble: Trouble| match trouble {
-        Trouble::Denied => denied.lock().push(path),
+    // (path for the shell, real path, identity)
+    let denied = Mutex::new(Vec::new());
+    for folder in tree.folders.iter().filter(|f| f.closed) {
+        denied
+            .lock()
+            .push((folder.shown.clone(), folder.path.clone(), folder.id));
+    }
+    let failed = |shown: PathBuf, path: PathBuf, id: Id, trouble: Trouble| match trouble {
+        Trouble::Denied => denied.lock().push((shown, path, id)),
         // Somebody else was faster.
         _ if std::fs::symlink_metadata(&path).is_err() => {}
-        other => shared.error(&plain(&path), &other.text()),
+        other => shared.error(&shown, &other.text()),
     };
+    // Each folder is held while its contents are deleted, so that the way to them cannot be redirected.
+    let holds = Holds::new(
+        tree.folders.len(),
+        tree.leaves.iter().filter_map(|l| l.folder),
+    );
     crew.each(threads, tree.leaves.len(), |i| {
-        let (folder, name) = &tree.leaves[i];
-        crew.starting(name);
-        let path = folder.map_or_else(|| PathBuf::from(name), |f| tree.folders[f].path.join(name));
-        if let Err(trouble) = disk::delete(&path) {
-            failed(path, trouble);
+        let leaf = &tree.leaves[i];
+        crew.starting(&leaf.name);
+        let path = leaf.folder.map_or_else(
+            || PathBuf::from(&leaf.name),
+            |f| tree.folders[f].path.join(&leaf.name),
+        );
+        let hold = |f: usize| {
+            holds.hold(f, || {
+                held::pin(&tree.folders[f].path, Some(&tree.folders[f].id), false)
+            })
+        };
+        if let Err(trouble) = leaf.folder.map_or(Ok(()), hold) {
+            if let Some(folder) = leaf.folder
+                && trouble != Trouble::Reported
+            {
+                shared.error(&tree.folders[folder].shown, &trouble.text());
+            }
+        } else if let Err(trouble) = held::delete(&path, &leaf.id) {
+            let shown = leaf.folder.map_or_else(
+                || {
+                    roots
+                        .iter()
+                        .find(|r| r.1 == path)
+                        .map_or_else(|| path.clone(), |r| r.0.clone())
+                },
+                |f| tree.folders[f].shown.join(&leaf.name),
+            );
+            failed(shown, path, leaf.id, trouble);
+        }
+        if let Some(folder) = leaf.folder {
+            holds.release(folder);
         }
         crew.add(1);
     });
+    drop(holds);
     // The shell gets the chance to ask for more rights before the folders have to be empty.
-    let hand_over = |paths: Vec<PathBuf>| {
-        let left = paths.iter().map(|p| Leftover {
-            source: plain(p),
+    let hand_over = |items: Vec<(PathBuf, PathBuf, Id)>| {
+        // It works by path, so make sure once more that the path still means the item.
+        let left = items
+            .into_iter()
+            .filter(|(_, path, id)| held::facts(path, false).is_ok_and(|f| f.id == *id));
+        let left = left.map(|(source, ..)| Leftover {
+            source,
             folder: PathBuf::new(),
             name: OsString::new(),
-            replace: false,
             selected: false,
         });
         engine.by_shell(How::Delete, left.collect(), &first.0, false);
     };
+    let stopped = || shared.control().is_cancelled() || shared.cancelled();
     let left = std::mem::take(&mut *denied.lock());
     // Something in a folder may stay, which has been reported or decided by the user then.
     let incomplete = !left.is_empty() || shared.error_count() > errors;
-    if !shared.control().is_cancelled() && !left.is_empty() {
+    if !stopped() && !left.is_empty() {
         hand_over(left);
     }
     let mut levels: Vec<Vec<usize>> = Vec::new();
@@ -99,25 +161,30 @@ pub fn run(engine: &Engine, paths: Vec<PathBuf>) {
         levels.resize(levels.len().max(folder.depth + 1), Vec::new());
         levels[folder.depth].push(i);
     }
-    for level in levels.iter().rev() {
+    for level in levels.iter().rev().take_while(|_| !stopped()) {
         crew.each(threads, level.len(), |n| {
-            let path = &tree.folders[level[n]].path;
-            if let Err(trouble) = disk::delete(path)
+            let folder = &tree.folders[level[n]];
+            if let Err(trouble) = held::delete(&folder.path, &folder.id)
                 && (!incomplete || trouble == Trouble::Denied)
             {
-                failed(path.clone(), trouble);
+                failed(
+                    folder.shown.clone(),
+                    folder.path.clone(),
+                    folder.id,
+                    trouble,
+                );
             }
             crew.add(1);
         });
     }
     let left = std::mem::take(&mut *denied.lock());
-    if !shared.control().is_cancelled() && !shared.cancelled() && !left.is_empty() {
+    if !stopped() && !left.is_empty() {
         hand_over(left);
     }
 
     let mut all = true;
-    for (path, item) in roots {
-        if std::fs::symlink_metadata(&item).is_err() {
+    for (path, item, _) in roots {
+        if gone(&item) {
             shared.record(OpRecord::DeletedForever { path });
         } else {
             all = false;
@@ -128,12 +195,19 @@ pub fn run(engine: &Engine, paths: Vec<PathBuf>) {
     }
 }
 
+fn gone(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
 impl Tree {
-    fn walk(&mut self, engine: &Engine, root: PathBuf) {
+    fn walk(&mut self, shared: &Shared, path: PathBuf, shown: PathBuf, id: Id) {
         let mut next = self.folders.len();
         self.folders.push(Folder {
-            path: root,
+            path,
+            shown,
+            id,
             depth: 0,
+            closed: false,
         });
         while next < self.folders.len() {
             let current = next;
@@ -141,31 +215,39 @@ impl Tree {
             if current.is_multiple_of(64) {
                 pump_pending();
             }
-            if engine.shared.control().is_cancelled() {
+            if shared.control().is_cancelled() {
                 return;
             }
-            let Folder { path, depth } = &self.folders[current];
-            let depth = *depth + 1;
+            let folder = &self.folders[current];
+            let (path, shown, depth) =
+                (folder.path.clone(), folder.shown.clone(), folder.depth + 1);
             let entries =
-                match std::fs::read_dir(path).and_then(Iterator::collect::<Result<Vec<_>, _>>) {
+                match held::pin(&path, Some(&folder.id), false).and_then(|p| p.entries(&path)) {
                     Ok(entries) => entries,
+                    Err(Trouble::Denied) => {
+                        self.folders[current].closed = true;
+                        continue;
+                    }
                     Err(e) => {
-                        match Trouble::from(e) {
-                            Trouble::Denied => self.closed.push(path.clone()),
-                            other => engine.shared.error(&plain(path), &other.text()),
-                        }
+                        shared.error(&shown, &e.text());
                         continue;
                     }
                 };
             for entry in entries {
-                // Without knowing what it is it can only be treated as a file: a folder with contents refuses that.
-                if entry.metadata().is_ok_and(|m| is_real_folder(&m)) {
+                if entry.facts.is_dir() && !entry.facts.is_link {
                     self.folders.push(Folder {
-                        path: entry.path(),
+                        path: path.join(&entry.name),
+                        shown: shown.join(&entry.name),
+                        id: entry.facts.id,
                         depth,
+                        closed: false,
                     });
                 } else {
-                    self.leaves.push((Some(current), entry.file_name()));
+                    self.leaves.push(Leaf {
+                        folder: Some(current),
+                        name: entry.name,
+                        id: entry.facts.id,
+                    });
                 }
             }
         }

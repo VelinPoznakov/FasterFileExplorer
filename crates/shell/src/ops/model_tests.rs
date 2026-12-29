@@ -356,11 +356,311 @@ fn round(seed: u64) {
 /// FX_SEEDS=from..to tries other ones.
 #[test]
 fn random_transfers_match_the_model() {
-    let seeds = std::env::var("FX_SEEDS").ok().and_then(|s| {
+    for seed in seeds(0..60) {
+        round(seed);
+    }
+}
+
+// --- Interference from outside ---
+
+/// Contents of all files below `path`, links not followed.
+fn texts(path: &Path, out: &mut BTreeSet<String>) {
+    for entry in fs::read_dir(path).unwrap().map(Result::unwrap) {
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
+            texts(&entry.path(), out);
+        } else if kind.is_file() {
+            out.insert(fs::read_to_string(entry.path()).unwrap());
+        }
+    }
+}
+
+fn folders(path: &Path, out: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(path).unwrap().map(Result::unwrap) {
+        if entry.file_type().unwrap().is_dir() {
+            out.push(entry.path());
+            folders(&entry.path(), out);
+        }
+    }
+}
+
+fn shorten(text: &str) -> &str {
+    &text[..text.len().min(10)]
+}
+
+/// While an operation runs, another program changes files the user is being asked about, and exchanges a folder for a
+/// link that leads elsewhere. Nothing may be lost but what was shown and given up; and nothing where a link leads may be
+/// touched because of a link in the source.
+fn disturbed_round(seed: u64) {
+    let mut random = Random(seed.wrapping_mul(0xD134_2543_DE82_EF95) | 1);
+    let (_t, d) = temp();
+    let mut count = 0;
+    let src = random_dir(&mut random, 3, "s", &mut count);
+    write_dir(&d.join("src"), &src);
+    write_dir(&d.join("dst"), &random_dir(&mut random, 3, "d", &mut count));
+    let lure = random_dir(&mut random, 2, "p", &mut count);
+    write_dir(&d.join("precious"), &lure);
+    fs::create_dir(d.join("aside")).unwrap();
+    super::safety_tests::junction(&d.join("aside/link"), &d.join("precious"));
+    let mut had = BTreeSet::new();
+    texts(&d, &mut had);
+    let mut given_up = BTreeSet::new();
+
+    let names: Vec<&String> = src.keys().collect();
+    let sources: Vec<_> = names.iter().map(|n| d.join("src").join(n)).collect();
+    let dest_dir = d.join("dst");
+    let kind = random.below(5);
+    let request = match kind {
+        0 => OpRequest::Delete {
+            paths: sources,
+            permanent: true,
+        },
+        1 => OpRequest::Copy {
+            sources,
+            dest_dir,
+            keep_both: false,
+        },
+        _ => OpRequest::Move {
+            sources,
+            dest_dir,
+            keep_both: false,
+        },
+    };
+    let far = random.chance(50);
+    let (mut from_source, mut from_dest) = (Vec::new(), Vec::new());
+    folders(&d.join("src"), &mut from_source);
+    folders(&d.join("dst"), &mut from_dest);
+    let in_source = random.chance(60);
+    let candidates = if in_source { from_source } else { from_dest };
+    let victim = (!candidates.is_empty() && random.chance(80))
+        .then(|| candidates[random.below(candidates.len() as u64) as usize].clone());
+    let swap = |victim: &Path| {
+        let aside = d.join("aside/it");
+        if fs::rename(victim, &aside).is_ok() {
+            let _ = fs::rename(d.join("aside/link"), victim);
+        }
+    };
+    let what = format!("seed {seed}: kind {kind} far {far} victim {victim:?}");
+
+    let handle = start_engine(request, 0, quiet(), far);
+    let start = Instant::now();
+    let moment = Duration::from_micros(random.below(12_000));
+    let mut victim = victim;
+    let out = loop {
+        if let Ok(out) = handle.outcome.recv_timeout(Duration::from_micros(200)) {
+            break out;
+        }
+        if victim.is_some() && start.elapsed() > moment {
+            swap(&victim.take().unwrap());
+        }
+        if let Some(conflicts) = handle.control.question() {
+            let mut answers = Vec::new();
+            for conflict in conflicts.iter() {
+                let path = &conflict.target.path;
+                let answer = match random.below(10) {
+                    0..7 => Resolution::Replace,
+                    7 => Resolution::Skip,
+                    _ => Resolution::KeepBoth,
+                };
+                answers.push(answer);
+                let Ok(old) = fs::read_to_string(path) else {
+                    continue;
+                };
+                if answer == Resolution::Replace {
+                    given_up.insert(old.clone());
+                }
+                if random.chance(25) {
+                    count += 1;
+                    let text = format!("e{count}{}", "x".repeat(random.below(3000) as usize));
+                    fs::write(path, &text).unwrap();
+                    given_up.insert(old);
+                    had.insert(text);
+                }
+            }
+            if random.chance(20)
+                && let Some(victim) = victim.take()
+            {
+                swap(&victim);
+            }
+            handle.control.answer(answers);
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "{what}: hangs");
+    };
+    let mut has = BTreeSet::new();
+    texts(&d, &mut has);
+    if kind == 0 {
+        // Deleted is what was selected, wherever it went meanwhile. Everything else has to be there.
+        had.retain(|t| !t.starts_with('s'));
+    }
+    for text in had.difference(&has) {
+        assert!(
+            given_up.contains(text),
+            "{what}: lost {} {out:?}",
+            shorten(text)
+        );
+    }
+    for text in has.difference(&had) {
+        assert!(
+            kind == 0 && text.starts_with('s'),
+            "{what}: damaged {} {out:?}",
+            shorten(text)
+        );
+    }
+    if in_source || kind == 0 {
+        assert_eq!(read_dir(&d.join("precious")), lure, "{what}: {out:?}");
+    }
+    let mut all = Vec::new();
+    folders(&d, &mut all);
+    for folder in all {
+        for name in super::tests::names(&folder) {
+            assert!(!name.starts_with('~'), "{what}: {name} left {out:?}");
+        }
+    }
+}
+
+fn seeds(default: std::ops::Range<u64>) -> std::ops::Range<u64> {
+    let given = std::env::var("FX_SEEDS").ok().and_then(|s| {
         let (from, to) = s.split_once("..")?;
         Some(from.parse().ok()?..to.parse().ok()?)
     });
-    for seed in seeds.unwrap_or(0u64..60) {
-        round(seed);
+    given.unwrap_or(default)
+}
+
+#[test]
+fn interference_does_not_cost_anything() {
+    for seed in seeds(0..40) {
+        disturbed_round(seed);
     }
+}
+
+const KILLED_DIR: &str = "FX_KILLED_DIR";
+
+/// Contents that can be checked without the original: large ones are what they claim to be from beginning to end.
+fn numbered(number: u32, len: usize) -> Vec<u8> {
+    let mut data = format!("{number:08}").into_bytes();
+    data.resize(len.max(16), number as u8 | 1);
+    data
+}
+
+#[test]
+fn killed_process() {
+    let Some(dir) = std::env::var_os(KILLED_DIR).map(PathBuf::from) else {
+        return;
+    };
+    let moving = dir.join("moving").exists();
+    let sources: Vec<_> = super::tests::names(&dir.join("src"))
+        .iter()
+        .map(|n| dir.join("src").join(n))
+        .collect();
+    let dest_dir = dir.join("dst");
+    let request = if moving {
+        OpRequest::Move {
+            sources,
+            dest_dir,
+            keep_both: false,
+        }
+    } else {
+        OpRequest::Copy {
+            sources,
+            dest_dir,
+            keep_both: false,
+        }
+    };
+    fs::write(dir.join("started"), "").unwrap();
+    super::transfer_tests::answered(request, true, |_| Resolution::Replace);
+}
+
+/// The process is ended at a random moment. Files of 1 MB or more are complete under their names or not there; whatever
+/// is incomplete has its original; what was to be replaced is there in its old or its new form.
+/// Returns whether the end came in the middle of a large file.
+fn killed_round(seed: u64) -> bool {
+    let mut random = Random(seed.wrapping_mul(0xA076_1D64_78BD_642F) | 1);
+    let (_t, d) = temp();
+    let moving = random.chance(70);
+    if moving {
+        fs::write(d.join("moving"), "").unwrap();
+    }
+    let mut files = Vec::new();
+    for number in 0..16u32 {
+        let len = if random.chance(30) {
+            (1 << 20) + random.below(24 << 20) as usize
+        } else {
+            random.below(9000) as usize
+        };
+        let name = format!(
+            "{}/{number}",
+            ["one", "two", "two/three"][random.below(3) as usize]
+        );
+        let (source, target) = (d.join("src").join(&name), d.join("dst").join(&name));
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let new = numbered(number, len);
+        fs::write(&source, &new).unwrap();
+        let old = random
+            .chance(40)
+            .then(|| numbered(number + 100, random.below(5000) as usize));
+        if let Some(old) = &old {
+            fs::write(&target, old).unwrap();
+        }
+        files.push((source, target, new, old));
+    }
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "ops::model_tests::killed_process"])
+        .env(KILLED_DIR, &d)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while !d.join("started").exists() {
+        assert!(start.elapsed() < Duration::from_secs(20), "does not start");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // One of the large files that are new is on its way, under whatever name.
+    let news: Vec<_> = files
+        .iter()
+        .filter(|f| f.3.is_none() && f.2.len() >= 1 << 20)
+        .map(|f| &f.1)
+        .collect();
+    let busy = |path: &&PathBuf| {
+        path.exists()
+            || super::tests::names(path.parent().unwrap())
+                .iter()
+                .any(|n| n.starts_with('~'))
+    };
+    while !news.iter().any(busy) && start.elapsed() < Duration::from_millis(500) {}
+    std::thread::sleep(Duration::from_micros(random.below(12_000)));
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    for (source, target, new, old) in &files {
+        let what = format!("seed {seed}: moving {moving} {}", target.display());
+        let (from, to) = (fs::read(source).ok(), fs::read(target).ok());
+        let arrived = to.as_ref() == Some(new);
+        assert!(
+            from.as_ref() == Some(new) || (from.is_none() && moving && arrived),
+            "{what}: lost"
+        );
+        if let Some(old) = old {
+            assert!(
+                arrived || to.as_ref() == Some(old),
+                "{what}: old version damaged"
+            );
+        } else if new.len() >= 1 << 20 {
+            assert!(arrived || to.is_none(), "{what}: incomplete");
+        }
+    }
+    ["dst/one", "dst/two", "dst/two/three"]
+        .iter()
+        .filter(|n| d.join(n).exists())
+        .any(|n| {
+            super::tests::names(&d.join(n))
+                .iter()
+                .any(|n| n.starts_with('~'))
+        })
+}
+
+#[test]
+fn killing_the_process_does_not_cost_anything() {
+    let hits = seeds(0..6).filter(|&seed| killed_round(seed)).count();
+    println!("ended {hits} times in the middle of a large file");
 }

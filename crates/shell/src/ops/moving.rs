@@ -1,30 +1,44 @@
 //! Moves within a volume: only names change, so nothing is copied and nothing can be lost halfway.
-use super::copying::{Item, Taken, side};
+use super::copying::{Item, Taken};
 use super::crew::Crew;
 use super::disk::{self, Trouble};
-use super::names::{NameSet, free_name, key};
+use super::held::{self, Facts, Id, Pinned};
+use super::names::{NameSet, free_name};
 use super::sink::Shared;
-use super::{Engine, How, Leftover, NOT_FOUND};
-use crate::util::{literal, plain};
-use fx_core::entry::ATTR_DIRECTORY;
-use fx_core::ops::{Conflict, OpRecord, Resolution};
+use super::{Engine, How, Leftover, NOT_FOUND, Shown, real};
+use crate::util::literal;
+use fx_core::ops::{Conflict, ConflictSide, OpRecord, Resolution};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// A folder things are moved out of, and the one they go into. Both paths are free of links.
+struct Place {
+    from: PathBuf,
+    from_id: Id,
+    to: PathBuf,
+    to_id: Id,
+    /// Path of `from` as the user knows it.
+    shown: PathBuf,
+    /// `to` grants other rights than `from`.
+    other_rights: bool,
+    /// `from` is a selected folder, or inside one, whose contents go into an existing folder.
+    merged: bool,
+}
+
 /// One change of place.
 struct Step {
-    from: PathBuf,
-    folder: PathBuf,
+    place: usize,
+    /// Name at the old place, and the item found there.
+    old_name: OsString,
+    facts: Facts,
     name: OsString,
-    is_dir: bool,
     root: usize,
+    /// The file in the way as it was shown to the user, who has agreed to replace it.
+    shown: Option<Facts>,
     replace: bool,
-    /// The new folder grants other rights than the old one.
-    other_rights: bool,
 }
 
 struct Root {
@@ -40,182 +54,224 @@ struct Root {
 pub struct Moving<'a> {
     shared: &'a Shared,
     dest_dir: &'a Path,
-
+    dest: Shown,
     roots: Vec<Root>,
+    /// Merged ones: each after the one it is in.
+    places: Vec<Place>,
     steps: Vec<Step>,
-    /// Source folders whose contents are moved into existing ones, outermost first.
-    merged: Vec<PathBuf>,
-    conflicts: Vec<(usize, Conflict)>,
-    /// (old folder, new folder, whether they grant different rights), latest last.
-    rights: Vec<(PathBuf, PathBuf, bool)>,
+    collisions: Vec<(usize, Conflict)>,
 }
 
 impl<'a> Moving<'a> {
     /// `items` must have different names (except with `NewName`), exist, and not contain the destination.
     pub fn run(engine: &'a Engine, items: Vec<Item>, dest_dir: &'a Path, taken: Taken) {
-        let Some(dest) = literal(dest_dir) else {
-            return engine
-                .shared
-                .error(dest_dir, "The destination folder is not valid.");
+        let shared = &*engine.shared;
+        // Without links in it, a path cannot be made to lead elsewhere while the folders on it are held.
+        let dest = real(dest_dir);
+        let dest_id = match held::facts(&dest, true) {
+            Ok(facts) => facts.id,
+            Err(e) => return shared.error(dest_dir, &e.text()),
         };
         let mut this = Self {
-            shared: &engine.shared,
+            shared,
             dest_dir,
-
+            dest: Shown {
+                real: dest.clone(),
+                given: dest_dir.to_owned(),
+            },
             roots: Vec::new(),
+            places: Vec::new(),
             steps: Vec::new(),
-            merged: Vec::new(),
-            conflicts: Vec::new(),
-            rights: Vec::new(),
+            collisions: Vec::new(),
         };
         let mut names = NameSet::default();
+        let mut parents: HashMap<PathBuf, usize> = HashMap::new();
         for Item { source, mut name } in items {
-            let meta = literal(&source).and_then(|p| std::fs::symlink_metadata(p).ok());
-            let (Some(from), Some(meta)) = (literal(&source), meta) else {
-                engine.shared.error(&source, NOT_FOUND);
+            let (Some(given), Some(leaf)) = (source.parent(), source.file_name()) else {
+                continue;
+            };
+            let place = match parents.get(given) {
+                Some(&place) => place,
+                None => {
+                    let from = real(given);
+                    let from_id = match held::facts(&from, true) {
+                        Ok(facts) => facts.id,
+                        Err(e) => {
+                            shared.error(&source, &e.text());
+                            continue;
+                        }
+                    };
+                    let place = this.add_place(
+                        from,
+                        from_id,
+                        dest.clone(),
+                        dest_id,
+                        given.to_owned(),
+                        false,
+                    );
+                    parents.insert(given.to_owned(), place);
+                    place
+                }
+            };
+            let Ok(facts) = held::facts(&this.places[place].from.join(leaf), false) else {
+                shared.error(&source, NOT_FOUND);
                 continue;
             };
             if taken == Taken::NewName {
-                let is_dir = meta.file_attributes() & ATTR_DIRECTORY != 0;
-                name = free_name(&name, is_dir, &|n| {
+                name = free_name(&name, facts.is_dir(), &|n| {
                     names.contains(n) || std::fs::symlink_metadata(dest.join(n)).is_ok()
                 });
                 names.insert(&name);
             }
             let root = this.roots.len();
             this.roots.push(Root {
-                source,
+                source: source.clone(),
                 name: name.clone(),
                 merged: false,
                 replaced: AtomicBool::new(false),
                 touched: AtomicBool::new(false),
             });
-            this.gather(from, dest.clone(), name, root, true);
+            let leaf = leaf.to_owned();
+            this.gather(Step {
+                place,
+                old_name: leaf,
+                facts,
+                name,
+                root,
+                shown: None,
+                replace: false,
+            });
         }
         let denied = this.work();
         engine.by_shell(How::Move, denied, dest_dir, taken == Taken::NewName);
     }
 
-    /// Finds the steps for one item: usually a single one, but a folder meeting a folder is taken apart.
-    fn gather(
+    fn add_place(
         &mut self,
         from: PathBuf,
-        folder: PathBuf,
-        name: OsString,
-        root: usize,
-        selected: bool,
-    ) {
-        let mut open = vec![(from, folder, name, selected)];
-        while let Some((from, folder, name, selected)) = open.pop() {
+        from_id: Id,
+        to: PathBuf,
+        to_id: Id,
+        shown: PathBuf,
+        merged: bool,
+    ) -> usize {
+        let other_rights = match (disk::passed_on(&from), disk::passed_on(&to)) {
+            (Some(old), Some(new)) => old != new,
+            _ => true,
+        };
+        self.places.push(Place {
+            from,
+            from_id,
+            to,
+            to_id,
+            shown,
+            other_rights,
+            merged,
+        });
+        self.places.len() - 1
+    }
+
+    /// Adds the steps for one item: usually a single one, but a folder meeting a folder is taken apart.
+    fn gather(&mut self, step: Step) {
+        let mut open = vec![step];
+        while let Some(mut step) = open.pop() {
             if self.shared.control().is_cancelled() {
                 return;
             }
-            let Ok(meta) = std::fs::symlink_metadata(&from) else {
-                self.shared.error(&plain(&from), NOT_FOUND);
-                continue;
-            };
-            let is_dir = meta.file_attributes() & ATTR_DIRECTORY != 0;
-            let to = folder.join(&name);
-            let other_rights = self.other_rights(&from, &folder);
-            let step = Step {
-                from,
-                folder,
-                name,
-                is_dir,
-                root,
-                replace: false,
-                other_rights,
-            };
-            let Ok(there) = std::fs::symlink_metadata(&to) else {
+            let place = &self.places[step.place];
+            let (from, to) = (place.from.join(&step.old_name), place.to.join(&step.name));
+            let known = place.shown.join(&step.old_name);
+            (step.shown, step.replace) = (None, false);
+            let Ok(there) = held::facts(&to, false) else {
                 self.steps.push(step);
                 continue;
             };
-            if disk::same_item(&step.from, &to) && is_dir {
+            let into = held::facts(&to, true).ok().filter(Facts::is_dir);
+            let is_real_folder = step.facts.is_dir() && !step.facts.is_link;
+            let Some(into) = into.filter(|_| is_real_folder) else {
+                let source = ConflictSide {
+                    path: known,
+                    is_dir: step.facts.is_dir(),
+                    size: step.facts.size,
+                    modified: step.facts.modified,
+                };
+                let target = ConflictSide {
+                    path: self.dest.path(&to),
+                    is_dir: there.is_dir(),
+                    size: there.size,
+                    modified: there.modified,
+                };
+                step.shown = Some(there);
+                self.collisions
+                    .push((self.steps.len(), Conflict { source, target }));
+                self.steps.push(step);
+                continue;
+            };
+            if into.id.is_same(&step.facts.id) {
                 self.shared.error(
-                    &plain(&step.from),
+                    &known,
                     "The source and the destination are the same folder.",
                 );
                 continue;
             }
-            let merge = is_dir
-                && !meta.file_type().is_symlink()
-                && std::fs::metadata(&to).is_ok_and(|m| m.is_dir());
-            if !merge {
-                let conflict = Conflict {
-                    source: side(&step.from, &meta),
-                    target: side(&to, &there),
-                };
-                self.conflicts.push((self.steps.len(), conflict));
-                self.steps.push(step);
-            } else {
-                match std::fs::read_dir(&step.from).and_then(Iterator::collect::<Result<Vec<_>, _>>)
-                {
-                    Ok(children) => {
-                        self.roots[root].merged |= selected;
-                        for child in children {
-                            open.push((child.path(), to.clone(), child.file_name(), false));
-                        }
-                        self.merged.push(step.from);
+            let read = held::pin(&from, Some(&step.facts.id), false)
+                .and_then(|pinned| pinned.entries(&from));
+            match read {
+                Ok(children) => {
+                    if !place.merged {
+                        self.roots[step.root].merged = true;
                     }
-                    Err(e) => self
-                        .shared
-                        .error(&plain(&step.from), &Trouble::from(e).text()),
+                    let place =
+                        self.add_place(from, step.facts.id, real(&to), into.id, known, true);
+                    for child in children {
+                        open.push(Step {
+                            place,
+                            old_name: child.name.clone(),
+                            facts: child.facts,
+                            name: child.name,
+                            root: step.root,
+                            shown: None,
+                            replace: false,
+                        });
+                    }
                 }
+                Err(e) => self.shared.error(&known, &e.text()),
             }
         }
-    }
-
-    fn other_rights(&mut self, item: &Path, folder: &Path) -> bool {
-        let Some(old) = item.parent() else {
-            return true;
-        };
-        let same = self
-            .rights
-            .last()
-            .is_some_and(|(o, n, _)| o == old && n == folder);
-        if !same {
-            let differ = match (disk::passed_on(old), disk::passed_on(folder)) {
-                (Some(a), Some(b)) => a != b,
-                _ => true,
-            };
-            self.rights
-                .push((old.to_owned(), folder.to_owned(), differ));
-        }
-        self.rights.last().is_none_or(|r| r.2)
     }
 
     /// Has the user decide about collisions; skipped steps are taken out of `waiting`. False = cancelled.
     fn settle(&mut self, waiting: &mut Vec<usize>) -> bool {
         let (steps, conflicts): (Vec<_>, Vec<_>) =
-            std::mem::take(&mut self.conflicts).into_iter().unzip();
+            std::mem::take(&mut self.collisions).into_iter().unzip();
         if conflicts.is_empty() {
             return true;
         }
         let Some(answers) = self.shared.ask(conflicts) else {
             return false;
         };
-        let mut coming: HashMap<String, NameSet> = HashMap::new();
+        // By folder rather than by place, because items from different places go into the same one.
+        let mut coming: HashMap<PathBuf, NameSet> = HashMap::new();
         for step in &self.steps {
             coming
-                .entry(key(&step.folder))
+                .entry(self.places[step.place].to.clone())
                 .or_default()
                 .insert(&step.name);
         }
         for (i, answer) in steps.into_iter().zip(answers) {
             let step = &mut self.steps[i];
-            step.replace = false;
             match answer {
-                Resolution::Replace if !step.is_dir => step.replace = true,
+                Resolution::Replace if !step.facts.is_dir() => step.replace = true,
                 Resolution::KeepBoth => {
-                    let coming = coming.entry(key(&step.folder)).or_default();
+                    let folder = &self.places[step.place].to;
+                    let coming = coming.entry(folder.clone()).or_default();
                     let taken = |n: &OsStr| {
-                        coming.contains(n) || std::fs::symlink_metadata(step.folder.join(n)).is_ok()
+                        coming.contains(n) || std::fs::symlink_metadata(folder.join(n)).is_ok()
                     };
-                    step.name = free_name(&step.name, step.is_dir, &taken);
+                    step.name = free_name(&step.name, step.facts.is_dir(), &taken);
                     coming.insert(&step.name);
-                    let root = &mut self.roots[step.root];
-                    if !root.merged {
-                        root.name.clone_from(&step.name);
+                    if !self.places[step.place].merged {
+                        self.roots[step.root].name.clone_from(&step.name);
                     }
                 }
                 _ => waiting.retain(|w| *w != i),
@@ -235,11 +291,18 @@ impl<'a> Moving<'a> {
         while go && !waiting.is_empty() {
             let failed = Mutex::new(Vec::new());
             let done = Mutex::new(0);
-            crew.each(4, waiting.len(), |n| {
+            // The two folders being worked in, held as long as steps for them follow.
+            let held = Mutex::new(None);
+            // One after the other: several threads renaming within the same folders only get in each other's way (measured
+            // with 1000 files: 0.8 ms each with one thread, 6 ms with four).
+            crew.each(1, waiting.len(), |n| {
                 let i = waiting[n];
                 let step = &self.steps[i];
                 crew.starting(&step.name);
-                match step.take() {
+                match self
+                    .hold(step.place, &mut held.lock())
+                    .and_then(|()| self.take(step))
+                {
                     Ok(()) => {
                         let root = &self.roots[step.root];
                         root.touched.store(true, Ordering::Relaxed);
@@ -251,59 +314,146 @@ impl<'a> Moving<'a> {
                 *done.lock() += 1;
             });
             unfinished = done.into_inner() < waiting.len();
-            if unfinished {
-                break;
-            }
             let mut failed = failed.into_inner();
             failed.sort_unstable_by_key(|f| f.0);
             waiting.clear();
             for (i, trouble) in failed {
                 match trouble {
-                    // Taken in the meantime. Looked at anew: two folders may have to be merged now.
-                    Trouble::Exists => {
+                    Trouble::Reported => {}
+                    // Taken or changed in the meantime. Looked at anew: two folders may have to be merged now.
+                    Trouble::Exists if !unfinished => {
                         let step = &self.steps[i];
-                        let (from, folder, name) =
-                            (step.from.clone(), step.folder.clone(), step.name.clone());
-                        let (root, first) = (step.root, self.steps.len());
-                        let selected =
-                            from.parent().map(key) == self.roots[root].source.parent().map(key);
-                        self.gather(from, folder, name, root, selected);
-                        waiting.extend(first..self.steps.len());
+                        let place = &self.places[step.place];
+                        match held::facts(&place.from.join(&step.old_name), false) {
+                            Ok(facts) => {
+                                let first = self.steps.len();
+                                let (old_name, name) = (step.old_name.clone(), step.name.clone());
+                                let (place, root) = (step.place, step.root);
+                                self.gather(Step {
+                                    place,
+                                    old_name,
+                                    facts,
+                                    name,
+                                    root,
+                                    shown: None,
+                                    replace: false,
+                                });
+                                waiting.extend(first..self.steps.len());
+                            }
+                            Err(e) => shared.error(&self.known(&self.steps[i]), &e.text()),
+                        }
                     }
+                    Trouble::Exists => {}
                     Trouble::Denied => denied.push(i),
-                    other => shared.error(&plain(&self.steps[i].from), &other.text()),
+                    other => shared.error(&self.known(&self.steps[i]), &other.text()),
                 }
+            }
+            if unfinished {
+                break;
             }
             if !self.settle(&mut waiting) {
                 unfinished = true;
+            }
+            if unfinished {
                 break;
             }
         }
-        // Innermost first. Folders that still contain something refuse to go, which is what we want.
-        for folder in self.merged.iter().rev() {
-            let _ = disk::delete(folder);
+        if unfinished {
+            shared.set_cancelled();
+        } else {
+            self.remove_merged();
+        }
+        self.record();
+        super::notify_folder(self.dest_dir);
+        for place in self.places.iter().filter(|p| !p.merged) {
+            super::notify_folder(&place.shown);
+        }
+        if shared.cancelled() {
+            Vec::new()
+        } else {
+            self.leftovers(&denied)
+        }
+    }
+
+    fn known(&self, step: &Step) -> PathBuf {
+        self.places[step.place].shown.join(&step.old_name)
+    }
+
+    fn hold(
+        &self,
+        place: usize,
+        held: &mut Option<(usize, Option<(Pinned, Pinned)>)>,
+    ) -> Result<(), Trouble> {
+        if let Some((current, pinned)) = held
+            && *current == place
+        {
+            return if pinned.is_some() {
+                Ok(())
+            } else {
+                Err(Trouble::Reported)
+            };
+        }
+        // Released first: a folder may be on its way out of one of these.
+        *held = Some((place, None));
+        let folders = &self.places[place];
+        let both = (|| {
+            Ok((
+                held::pin_target(&folders.from, &folders.from_id)?,
+                held::pin_target(&folders.to, &folders.to_id)?,
+            ))
+        })();
+        match both {
+            Ok(both) => {
+                *held = Some((place, Some(both)));
+                Ok(())
+            }
+            Err(e) => Err(Trouble::Other(Trouble::text(&e))),
+        }
+    }
+
+    fn take(&self, step: &Step) -> Result<(), Trouble> {
+        let place = &self.places[step.place];
+        let (from, to) = (place.from.join(&step.old_name), place.to.join(&step.name));
+        let shown = step.shown.as_ref().filter(|_| step.replace);
+        held::relocate(&from, &step.facts.id, &to, shown)?;
+        if place.other_rights && !step.facts.is_link {
+            // The item is where it belongs; like Explorer, do not make a fuss if only this fails.
+            let _ = disk::adopt_rights(&to);
+        }
+        Ok(())
+    }
+
+    /// Source folders whose contents have found their place elsewhere. Innermost first; those that still contain something
+    /// refuse to go, which is what we want.
+    fn remove_merged(&self) {
+        for place in self.places.iter().rev().filter(|p| p.merged) {
+            if self.shared.control().is_cancelled() {
+                self.shared.set_cancelled();
+                break;
+            }
+            let carry = || {
+                let _from = held::pin(&place.from, Some(&place.from_id), false)?;
+                if disk::named_streams(&place.from)?.is_empty() {
+                    return Ok(());
+                }
+                let _to = held::pin_target(&place.to, &place.to_id)?;
+                disk::carry_streams(&place.from, &place.to)
+            };
+            if let Err(e) = carry() {
+                let text = format!(
+                    "The folder's additional data could not be moved, so the folder was kept: {}",
+                    Trouble::text(&e)
+                );
+                self.shared.error(&place.shown, &text);
+                continue;
+            }
+            let _ = held::delete(&place.from, &place.from_id);
         }
         for root in self.roots.iter().filter(|r| r.merged) {
             // An empty folder has no contents to move, but is gone all the same.
             if literal(&root.source).is_some_and(|p| std::fs::symlink_metadata(p).is_err()) {
                 root.touched.store(true, Ordering::Relaxed);
             }
-        }
-        if unfinished {
-            shared.set_cancelled();
-        }
-        self.record();
-        super::notify_folder(self.dest_dir);
-        for root in &self.roots {
-            if let Some(parent) = root.source.parent() {
-                super::notify_folder(parent);
-                break;
-            }
-        }
-        if shared.cancelled() {
-            Vec::new()
-        } else {
-            self.leftovers(&denied)
         }
     }
 
@@ -324,45 +474,14 @@ impl<'a> Moving<'a> {
     fn leftovers(&self, denied: &[usize]) -> Vec<Leftover> {
         let left = denied.iter().map(|&i| {
             let step = &self.steps[i];
-            let root = &self.roots[step.root];
+            let place = &self.places[step.place];
             Leftover {
-                source: if root.merged {
-                    plain(&step.from)
-                } else {
-                    root.source.clone()
-                },
-                folder: step.folder.clone(),
+                source: self.known(step),
+                folder: place.to.clone(),
                 name: step.name.clone(),
-                replace: step.replace,
-                selected: !root.merged,
+                selected: !place.merged,
             }
         });
         left.collect()
-    }
-}
-
-impl Step {
-    fn take(&self) -> Result<(), Trouble> {
-        let to = self.folder.join(&self.name);
-        self.change_name(&to)?;
-        if self.other_rights {
-            // The item is where it belongs; like Explorer, do not make a fuss if only this fails.
-            let _ = disk::adopt_rights(&to);
-        }
-        Ok(())
-    }
-
-    fn change_name(&self, to: &Path) -> Result<(), Trouble> {
-        if !self.replace {
-            return disk::rename_new(&self.from, to);
-        }
-        match std::fs::symlink_metadata(to) {
-            Ok(meta) if meta.is_dir() => Err(Trouble::Exists),
-            Ok(_) if disk::same_item(&self.from, to) => Err(Trouble::Other(
-                "The source and the destination are the same file.".into(),
-            )),
-            Ok(_) => disk::rename_over(&self.from, to),
-            Err(_) => disk::rename_new(&self.from, to),
-        }
     }
 }

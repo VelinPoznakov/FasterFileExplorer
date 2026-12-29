@@ -146,19 +146,20 @@ impl Shared {
         state.out.records.split_off(at)
     }
     /// A temporary name was given up again: the item is back (`None`) or got another name.
-    pub fn correct_rename(&self, original: &Path, temporary: &Path, new: Option<PathBuf>) {
+    pub fn correct_move(&self, original: &Path, temporary: &Path, new: Option<PathBuf>) {
         let records = &mut self.state.lock().out.records;
-        let matches = |r: &OpRecord| matches!(r, OpRecord::Renamed { from, to } if from == original && to == temporary);
-        if let Some(at) = records.iter().position(matches) {
-            match new {
-                Some(to) => {
-                    records[at] = OpRecord::Renamed {
-                        from: original.to_owned(),
-                        to,
-                    }
-                }
-                None => drop(records.remove(at)),
+        let found = records.iter_mut().enumerate().find_map(|(at, r)| match r {
+            OpRecord::Renamed { from, to } | OpRecord::Moved { from, to, .. }
+                if from == original && to == temporary =>
+            {
+                Some((at, to))
             }
+            _ => None,
+        });
+        match (found, new) {
+            (Some((_, to)), Some(new)) => *to = new,
+            (Some((at, _)), None) => drop(records.remove(at)),
+            (None, _) => {}
         }
     }
     pub fn set_cancelled(&self) {
