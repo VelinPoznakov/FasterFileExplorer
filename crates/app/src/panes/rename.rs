@@ -1,7 +1,7 @@
 //! Inline rename box.
 use super::body::Frame;
 use super::ops::{self, OpInner};
-use super::util::{pos_of, recount};
+use super::util::{find_names, pos_of, recount};
 use super::{Then, View, grid, layout, merge};
 use crate::state::{LoadState, Pane};
 use eframe::egui::text::{CCursor, CCursorRange, CharIndex};
@@ -12,6 +12,8 @@ use fx_core::Location;
 use fx_core::ops::OpRequest;
 use fx_core::rename::{stem_range, validate_name};
 use fx_core::text::same_name;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 
 pub struct RenameBox {
     pub idx: u32,
@@ -148,7 +150,7 @@ pub fn show(v: &mut View, ui: &mut Ui, f: &Frame) {
             i.consume_key(Modifiers::NONE, Key::Tab).then_some(true)
         }
     });
-    ui.painter().rect_filled(edit, 2, v.theme.bg);
+    ui.painter().rect_filled(edit, 6, v.theme.bg);
     let te = TextEdit::singleline(&mut rb.text)
         .id(id)
         .font(f.font.clone())
@@ -158,17 +160,20 @@ pub fn show(v: &mut View, ui: &mut Ui, f: &Frame) {
         .align(Align2::LEFT_CENTER)
         .min_size(edit.size())
         .lock_focus(true);
+    // The usual height of controls is more than this box has.
+    let usual = std::mem::replace(&mut ui.spacing_mut().interact_size.y, edit.height());
     let resp = ui.put(edit, te);
+    ui.spacing_mut().interact_size.y = usual;
     if resp.changed() {
         rb.error = check(v.pane, rb.idx, &rb.text);
     }
     let color = if rb.error.is_some() {
         v.theme.danger
     } else {
-        v.theme.accent
+        v.theme.accent_text
     };
     ui.painter()
-        .rect_stroke(edit, 2, Stroke::new(1.5, color), StrokeKind::Outside);
+        .rect_stroke(edit, 6, Stroke::new(1.5, color), StrokeKind::Outside);
     if let Some(error) = &rb.error {
         problem(v, ui, edit, error);
     }
@@ -232,8 +237,8 @@ fn problem(v: &View, ui: &Ui, edit: Rect, text: &str) {
     let r = Rect::from_min_size(pos2(edit.left(), top), size);
     p.rect(
         r,
-        4,
-        v.theme.bg,
+        8,
+        v.theme.raised,
         Stroke::new(1.0, v.theme.danger),
         StrokeKind::Inside,
     );
@@ -257,7 +262,7 @@ fn commit(v: &mut View, rb: &RenameBox) {
     };
     // Show the new name at once; the shell needs a moment.
     v.pane.inner.renaming.push((rb.idx, name.clone()));
-    expect(v.pane, e_key(&path), merge::key(name.as_ref()));
+    expect(v.pane, e_key(&path), name.clone().into());
     let request = OpRequest::Rename {
         renames: vec![(path, name)],
     };
@@ -266,16 +271,110 @@ fn commit(v: &mut View, rb: &RenameBox) {
     let _ = v.st.tx.send(then);
 }
 
-fn e_key(path: &std::path::Path) -> std::ffi::OsString {
-    merge::key(path.file_name().unwrap_or_default())
+fn e_key(path: &std::path::Path) -> OsString {
+    path.file_name().unwrap_or_default().to_owned()
 }
 
-/// From now on an item disappearing as `old` and appearing as `new` counts as the same one.
-pub fn expect(pane: &mut Pane, old: std::ffi::OsString, new: std::ffi::OsString) {
-    const MAX: usize = 256;
-    let list = &mut pane.inner.renames;
-    if list.len() >= MAX {
-        list.drain(..MAX / 2);
+/// A rename of ours: an item disappearing as `old` while `new` exists (or soon will) counts as the same one.
+pub struct Expected {
+    old: OsString,
+    new: OsString,
+    stage: Stage,
+}
+
+/// The folder is read again after the operation has finished. Once that result is shown, the names mean nothing any more:
+/// an unrelated item must not inherit the selection. Clocks play no part, as a busy PC may take any time for each step.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Running,
+    Finished,
+    BeingRead,
+}
+
+pub fn expect(pane: &mut Pane, old: OsString, new: OsString) {
+    let stage = Stage::Running;
+    pane.inner.renames.push(Expected { old, new, stage });
+}
+
+/// An operation has finished, and the names it touched are waiting to be read again.
+pub fn settle(pane: &mut Pane) {
+    advance(pane, Stage::Running, Stage::Finished);
+}
+
+/// The names are being read now.
+pub fn reading(pane: &mut Pane) {
+    advance(pane, Stage::Finished, Stage::BeingRead);
+}
+
+fn advance(pane: &mut Pane, from: Stage, to: Stage) {
+    for r in pane.inner.renames.iter_mut().filter(|r| r.stage == from) {
+        r.stage = to;
     }
-    list.push((old, new));
+}
+
+/// What was read has been taken over.
+pub fn read(pane: &mut Pane) {
+    let inner = &mut pane.inner;
+    inner.renames.retain(|r| r.stage != Stage::BeingRead);
+    inner
+        .orphans
+        .retain(|o| inner.renames.iter().any(|r| r.new == o.new));
+}
+
+/// State of an item between losing its old name and appearing under the new one. Folder changes are noticed name by name,
+/// so there can be such a moment.
+pub struct Orphan {
+    new: OsString,
+    selected: bool,
+    focused: bool,
+}
+
+/// Before `pane.entries` is replaced: remember renamed items that `map` drops.
+pub fn orphan(pane: &mut Pane, map: &[u32]) {
+    let renames = &pane.inner.renames;
+    if renames.is_empty() || !map.contains(&merge::GONE) {
+        return;
+    }
+    let target: HashMap<&OsString, &OsString> = renames.iter().map(|r| (&r.old, &r.new)).collect();
+    let gone = (0u32..)
+        .zip(map)
+        .filter(|(_, to)| **to == merge::GONE)
+        .map(|(i, _)| i);
+    for i in gone {
+        let selected = pane.selection.contains(i);
+        let focused = pane.selection.focus == Some(i);
+        let Some(e) = pane.entries.get(i as usize).filter(|_| selected || focused) else {
+            continue;
+        };
+        if let Some(new) = target.get(&e.os_name().to_owned()) {
+            let new = (*new).clone();
+            pane.inner.orphans.push(Orphan {
+                new,
+                selected,
+                focused,
+            });
+        }
+    }
+}
+
+/// After `pane.entries` was replaced: give selection and focus back to renamed items that are listed now.
+pub fn adopt(pane: &mut Pane) {
+    let orphans = &pane.inner.orphans;
+    if orphans.is_empty() {
+        return;
+    }
+    let keys: HashSet<OsString> = orphans.iter().map(|o| o.new.clone()).collect();
+    for (i, name) in find_names(&pane.entries, &keys) {
+        let Some(at) = pane.inner.orphans.iter().position(|o| o.new == *name) else {
+            continue;
+        };
+        let o = pane.inner.orphans.swap_remove(at);
+        if o.selected {
+            pane.selection.insert(i);
+        }
+        if o.focused {
+            pane.selection.focus = Some(i);
+            pane.selection.anchor = Some(i);
+        }
+    }
 }

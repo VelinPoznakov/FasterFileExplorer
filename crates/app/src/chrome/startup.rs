@@ -120,6 +120,7 @@ pub fn before_exit(app: &mut App) {
         .collect();
     // `App::shutdown` writes the file next; an older version still being written must not overtake it.
     app.chrome.finish_saving();
+    super::remember_at_exit(app);
 }
 
 #[cfg(test)]
@@ -138,14 +139,17 @@ mod tests {
         let folder = Location::Folder(dir.path().to_path_buf());
         let s = Settings::default();
         let d = dir.path().to_str().unwrap();
-        assert_eq!(initial_locations(&s, &args(&[d])), [folder.clone()]);
+        assert_eq!(
+            initial_locations(&s, &args(&[d])),
+            std::slice::from_ref(&folder)
+        );
         assert_eq!(
             initial_locations(&s, &args(&[&format!("\"{d}\"")])),
-            [folder.clone()]
+            std::slice::from_ref(&folder)
         );
         assert_eq!(
             initial_locations(&s, &args(&[file.to_str().unwrap()])),
-            [folder.clone()]
+            std::slice::from_ref(&folder)
         );
         assert_eq!(
             initial_locations(&s, &args(&[&format!("/select,{}", file.display())])),

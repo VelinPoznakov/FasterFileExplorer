@@ -4,6 +4,8 @@ use super::places::used_share;
 use super::sidebar::folder_label;
 use super::theme::Theme;
 use super::widgets::{self, MenuItem, menu_separator};
+use crate::kinds;
+use crate::pictures::Pic;
 use crate::state::App;
 use crate::{Action, panes};
 use eframe::egui::{
@@ -11,22 +13,24 @@ use eframe::egui::{
 };
 use fx_core::Location;
 use fx_core::format;
-use fx_shell::images::{ImageKey, has_own_icon};
+use fx_shell::images::ImageKey;
 use std::path::{Path, PathBuf};
 
 pub fn show(ui: &mut Ui, app: &mut App, loc: &Location) {
     let t = app.chrome.theme;
     let rect = ui.available_rect_before_wrap();
-    ui.painter().rect_filled(rect, 0.0, t.surface);
+    ui.painter().rect_filled(rect, 0.0, t.bg);
     egui::ScrollArea::vertical()
         .id_salt(("start", loc.title()))
         .auto_shrink([false, false])
         .show(ui, |ui| {
             egui::Frame::new()
-                .inner_margin(egui::Margin::symmetric(18, 10))
+                .inner_margin(egui::Margin::symmetric(22, 14))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                    let title = egui::RichText::new(loc.title()).heading().color(t.text);
+                    ui.label(title);
                     match loc {
                         Location::ThisPc => this_pc(ui, app, &t),
                         Location::Network => network(ui, app, &t),
@@ -41,7 +45,7 @@ fn grid(ui: &mut Ui, n: usize, wish: f32, height: f32, mut card: impl FnMut(&mut
     if n == 0 {
         return;
     }
-    let gap = 8.0;
+    let gap = 12.0;
     let width = ui.available_width().max(80.0);
     let columns = ((width + gap) / (wish + gap)).floor().max(1.0) as usize;
     let w = (width - gap * (columns - 1) as f32) / columns as f32;
@@ -71,23 +75,16 @@ fn card(
     label: &str,
 ) -> Response {
     let resp = ui.interact(rect, ui.make_persistent_id(salt), Sense::click());
-    let fill = if resp.hovered() {
-        t.hover_strong()
-    } else {
-        t.panel
-    };
-    let line = if resp.has_focus() {
-        Stroke::new(1.5, t.accent)
-    } else {
-        Stroke::new(1.0, t.border)
-    };
-    ui.painter().rect(
-        rect,
-        egui::CornerRadius::same(6),
-        fill,
-        line,
-        StrokeKind::Inside,
-    );
+    let radius = egui::CornerRadius::same(super::theme::CARD_RADIUS);
+    ui.painter().rect_filled(rect, radius, t.field);
+    let hover = widgets::fade(ui, resp.id, resp.hovered());
+    ui.painter()
+        .rect_filled(rect, radius, t.tint().gamma_multiply(hover));
+    if resp.has_focus() {
+        let ring = Stroke::new(1.5, t.accent_text);
+        ui.painter()
+            .rect_stroke(rect, radius, ring, StrokeKind::Inside);
+    }
     widgets::describe(&resp, Role::Button, label);
     resp
 }
@@ -137,33 +134,28 @@ fn folder_menu(app: &mut App, t: &Theme, resp: &Response, path: &Path) {
             .clicked()
         {
             let paths = vec![path.to_path_buf()];
-            app.chrome.fire(ui.ctx(), "properties", move || {
-                fx_shell::launch::properties(&paths)
-            });
+            super::show_properties(app, paths);
         }
     });
 }
 
 fn folder_cards(ui: &mut Ui, app: &mut App, t: &Theme, salt: &str, folders: &[(String, PathBuf)]) {
-    grid(ui, folders.len(), 190.0, 58.0, |ui, i, rect| {
+    grid(ui, folders.len(), 200.0, 64.0, |ui, i, rect| {
         let (name, path) = &folders[i];
         let resp = card(ui, t, rect, (salt, i), name);
         let icon = Rect::from_center_size(
-            pos2(rect.left() + 28.0, rect.center().y),
-            egui::Vec2::splat(32.0),
+            pos2(rect.left() + 34.0, rect.center().y),
+            egui::Vec2::splat(40.0),
         );
-        let key = ImageKey::Item {
-            path: path.clone(),
-            px: widgets::px(ui, 32.0),
-        };
-        widgets::image(ui, &mut app.images, icon, &key, Icon::Folder, t.accent);
-        let left = icon.right() + 10.0;
+        let pic = super::tabs::folder_pic(app, path);
+        widgets::picture(ui, &mut app.images, icon, pic);
+        let left = icon.right() + 12.0;
         let room = rect.right() - left - 8.0;
         widgets::line(
             ui,
             pos2(left, rect.center().y - 9.0),
             name,
-            super::theme::medium(13.0),
+            super::fonts::medium(13.5),
             t.text,
             room,
         );
@@ -189,27 +181,29 @@ fn folder_cards(ui: &mut Ui, app: &mut App, t: &Theme, salt: &str, folders: &[(S
 fn drive_cards(ui: &mut Ui, app: &mut App, t: &Theme) {
     let drives = app.chrome.places.drives.clone();
     if drives.is_empty() && !app.chrome.places.drives_loaded {
-        ui.spinner();
+        // As high as a row of drives.
+        let size = vec2(ui.available_width(), 84.0);
+        ui.allocate_ui(size, |ui| {
+            ui.set_min_height(84.0);
+            widgets::spinner(ui, t);
+        });
     }
-    grid(ui, drives.len(), 250.0, 74.0, |ui, i, rect| {
+    grid(ui, drives.len(), 250.0, 84.0, |ui, i, rect| {
         let d = &drives[i];
         let resp = card(ui, t, rect, ("drive", i), &d.name);
         let icon = Rect::from_center_size(
-            pos2(rect.left() + 34.0, rect.center().y),
-            egui::Vec2::splat(40.0),
+            pos2(rect.left() + 38.0, rect.center().y),
+            egui::Vec2::splat(44.0),
         );
-        let key = ImageKey::Item {
-            path: d.root.clone(),
-            px: widgets::px(ui, 40.0),
-        };
-        widgets::image(ui, &mut app.images, icon, &key, Icon::Drive, t.text_dim);
+        let pic = super::tabs::folder_pic(app, &d.root);
+        widgets::picture(ui, &mut app.images, icon, pic);
         let left = icon.right() + 12.0;
         let room = rect.right() - left - 12.0;
         widgets::line(
             ui,
-            pos2(left, rect.top() + 17.0),
+            pos2(left, rect.top() + 22.0),
             &d.name,
-            super::theme::medium(13.0),
+            super::fonts::medium(13.5),
             t.text,
             room,
         );
@@ -217,13 +211,14 @@ fn drive_cards(ui: &mut Ui, app: &mut App, t: &Theme) {
             widgets::usage_bar(
                 ui,
                 t,
-                Rect::from_min_size(pos2(left, rect.top() + 32.0), vec2(room, 6.0)),
+                Rect::from_min_size(pos2(left, rect.top() + 39.0), vec2(room, 6.0)),
                 used,
+                false,
             );
             let text = format!("{} free of {}", format::size(d.free), format::size(d.total));
             widgets::line(
                 ui,
-                pos2(left, rect.top() + 54.0),
+                pos2(left, rect.top() + 61.0),
                 &text,
                 widgets::small(ui),
                 t.text_dim,
@@ -232,7 +227,7 @@ fn drive_cards(ui: &mut Ui, app: &mut App, t: &Theme) {
         } else {
             widgets::line(
                 ui,
-                pos2(left, rect.top() + 40.0),
+                pos2(left, rect.top() + 46.0),
                 "Not ready",
                 widgets::small(ui),
                 t.text_dim,
@@ -272,6 +267,10 @@ fn home(ui: &mut Ui, app: &mut App, t: &Theme) {
     }
     folder_cards(ui, app, t, "home-pin", &pinned);
 
+    // Everything below would move when the drives arrive a moment later.
+    if !app.chrome.places.settled() {
+        return;
+    }
     widgets::section(ui, t, "Drives");
     drive_cards(ui, app, t);
 
@@ -296,6 +295,7 @@ fn home(ui: &mut Ui, app: &mut App, t: &Theme) {
 }
 
 fn recent_files(ui: &mut Ui, app: &mut App, t: &Theme) {
+    app.chrome.places.show_recent(ui.ctx());
     let files = app.chrome.places.recent_files.clone();
     if files.is_empty() {
         return;
@@ -303,10 +303,8 @@ fn recent_files(ui: &mut Ui, app: &mut App, t: &Theme) {
     widgets::section(ui, t, "Recent files");
     ui.spacing_mut().item_spacing.y = 1.0;
     for (i, path) in files.iter().enumerate() {
-        let (rect, _) = ui.allocate_exact_size(
-            vec2(ui.available_width(), t.row_height + 2.0),
-            Sense::hover(),
-        );
+        let (rect, _) =
+            ui.allocate_exact_size(vec2(ui.available_width(), t.row_height), Sense::hover());
         if !ui.is_rect_visible(rect) {
             continue;
         }
@@ -319,27 +317,24 @@ fn recent_files(ui: &mut Ui, app: &mut App, t: &Theme) {
         widgets::paint_state(ui, t, rect, &resp, false);
         widgets::describe(&resp, Role::Button, &name);
         let icon = Rect::from_center_size(
-            pos2(rect.left() + 18.0, rect.center().y),
-            egui::Vec2::splat(16.0),
+            pos2(rect.left() + 23.0, rect.center().y),
+            egui::Vec2::splat(22.0),
         );
-        let px = widgets::px(ui, 16.0);
-        let ext = path
-            .extension()
-            .map(|e| e.to_string_lossy().to_lowercase())
-            .unwrap_or_default();
-        let key = if has_own_icon(&ext) {
-            ImageKey::Item {
+        let ext = path.extension().unwrap_or_default().to_string_lossy();
+        let ours = kinds::picture(&ext);
+        if kinds::has_own_icon(&ext) {
+            let key = ImageKey::Item {
                 path: path.clone(),
-                px,
-            }
+                px: widgets::px(ui, 22.0),
+            };
+            widgets::file_image(ui, &mut app.images, icon, &key, ours);
         } else {
-            ImageKey::Ext { ext, px }
-        };
-        widgets::image(ui, &mut app.images, icon, &key, Icon::Document, t.text_dim);
+            widgets::picture(ui, &mut app.images, icon, ours);
+        }
         let split = rect.left() + rect.width() * 0.45;
         widgets::line(
             ui,
-            pos2(icon.right() + 10.0, rect.center().y),
+            pos2(icon.right() + 12.0, rect.center().y),
             &name,
             widgets::body(ui),
             t.text,
@@ -378,6 +373,9 @@ fn recent_files(ui: &mut Ui, app: &mut App, t: &Theme) {
 }
 
 fn this_pc(ui: &mut Ui, app: &mut App, t: &Theme) {
+    if !app.chrome.places.settled() {
+        return;
+    }
     widgets::section(ui, t, "Folders");
     let known: Vec<_> = app
         .chrome
@@ -401,10 +399,16 @@ fn network(ui: &mut Ui, app: &mut App, t: &Theme) {
         app.chrome.places.refresh_network(&ctx);
     }
     let loading = app.chrome.places.network_loading();
+    // Above the results, which arrive after seconds.
     ui.horizontal(|ui| {
-        widgets::section(ui, t, "Network");
+        if widgets::plain_button(ui, "Search again", !loading).clicked() {
+            app.chrome.places.refresh_network(&ctx);
+        }
+        if widgets::plain_button(ui, "Map network drive...", true).clicked() {
+            app.push(Action::MapNetworkDrive);
+        }
         if loading {
-            ui.spinner();
+            widgets::spinner(ui, t);
             widgets::dim(ui, t, "Looking for computers and shares...");
         }
     });
@@ -416,35 +420,25 @@ fn network(ui: &mut Ui, app: &mut App, t: &Theme) {
             "Nothing found. Network discovery may be switched off. You can type \\\\server\\share in the address bar.",
         );
     }
-    grid(ui, found.len(), 210.0, 48.0, |ui, i, rect| {
+    grid(ui, found.len(), 220.0, 56.0, |ui, i, rect| {
         let p = &found[i];
         let resp = card(ui, t, rect, ("net", i), &p.name);
-        super::icons::paint(
-            ui.painter(),
-            pos2(rect.left() + 24.0, rect.center().y),
-            Icon::ThisPc,
-            20.0,
-            t.accent,
+        let icon = Rect::from_center_size(
+            pos2(rect.left() + 31.0, rect.center().y),
+            egui::Vec2::splat(34.0),
         );
+        widgets::picture(ui, &mut app.images, icon, Pic::Server);
         widgets::line(
             ui,
-            pos2(rect.left() + 46.0, rect.center().y),
+            pos2(rect.left() + 58.0, rect.center().y),
             &p.name,
             widgets::body(ui),
             t.text,
-            rect.width() - 54.0,
+            rect.width() - 68.0,
         );
         if resp.clicked() {
             app.push(super::sidebar::open_network_place(&p.path));
         }
         resp.on_hover_text(p.path.display().to_string());
-    });
-    ui.horizontal(|ui| {
-        if widgets::plain_button(ui, "Search again", !loading).clicked() {
-            app.chrome.places.refresh_network(&ctx);
-        }
-        if widgets::plain_button(ui, "Map network drive...", true).clicked() {
-            app.push(Action::MapNetworkDrive);
-        }
     });
 }

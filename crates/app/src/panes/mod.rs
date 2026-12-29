@@ -12,14 +12,33 @@ mod merge;
 mod nav;
 mod ops;
 mod paint;
+mod pool;
 mod rename;
 mod rows;
 mod sizes;
 mod sync;
+mod temps;
 mod transfer;
+mod undoing;
 mod util;
 
-pub use ops::OpInner;
+#[cfg(test)]
+#[path = "../../tests/panes_common/fake.rs"]
+mod fake_files;
+#[cfg(test)]
+mod fake {
+    pub fn engine() -> super::Engine {
+        super::Engine {
+            run: super::fake_files::runner(),
+            open: std::sync::Arc::new(|_| Ok(())),
+        }
+    }
+}
+#[cfg(test)]
+mod races;
+
+pub use ops::{Engine, OpInner};
+pub(crate) use paint::thumbnail;
 
 use crate::state::{App, ImageCache, Pane};
 use crate::{Action, chrome};
@@ -33,6 +52,7 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 /// How long the previous folder stays visible while the next one is being read.
@@ -54,6 +74,13 @@ struct SelectAfter {
     keys: HashSet<OsString>,
     rename: bool,
     until: Instant,
+}
+
+struct Kept {
+    place: Place,
+    /// Names of the selected items, or of the others if those are fewer.
+    names: HashSet<OsString>,
+    all_but: bool,
 }
 
 /// Where a location was left, to restore it on Back / Forward / Up.
@@ -78,16 +105,28 @@ pub struct PaneInner {
     watcher: util::Watched,
     events: Option<Receiver<WatchEvent>>,
     visible: bool,
+    /// Opposite of `visible`, shared with workers: they don't cause repaints for a pane nobody sees.
+    hidden: Arc<AtomicBool>,
+    hidden_since: Option<Instant>,
+    /// Selection of a listing that was dropped to save memory while its tab was in the background.
+    kept: Option<Kept>,
     /// The listing may be out of date because it was not watched.
     stale: bool,
     leaving: bool,
     /// Resume watching at this time.
     watch_again: Option<Instant>,
-    /// (old, new) names of renames in progress, so that selection and focus follow them.
-    renames: Vec<(OsString, OsString)>,
+    /// Renames in progress, so that selection and focus follow them.
+    renames: Vec<rename::Expected>,
+    /// Items that vanished under their old name and whose new name has not been listed yet.
+    orphans: Vec<rename::Orphan>,
     /// New name of an item while the shell is still renaming it.
     renaming: Vec<(u32, String)>,
     select_after: Option<SelectAfter>,
+    /// Counts what the user does to selection, focus, scroll position and location. A finishing operation selects its
+    /// items only if nothing of that has happened since it was started.
+    moves: u64,
+    /// "Select all" was chosen while the listing is still coming in: applies to what is yet to come as well.
+    all: bool,
     places: Vec<(Location, Place)>,
     restore: Option<Place>,
 
@@ -111,6 +150,8 @@ pub struct PaneInner {
 
     // Input.
     press: Option<input::Press>,
+    /// Item of the last click, so that a double click can't end on another one that moved there in between.
+    clicked: Option<u32>,
     marquee: Option<input::Marquee>,
     typed: input::TypeAhead,
     wheel: f32,
@@ -119,6 +160,18 @@ pub struct PaneInner {
 }
 
 impl PaneInner {
+    /// The user selects something else: nothing that is still on its way may change that.
+    fn new_selection(&mut self) {
+        self.user_moved();
+        self.orphans.clear();
+        self.all = false;
+        self.rename_wait = None;
+    }
+    /// The user is working with what is selected and visible now: leave it alone.
+    fn user_moved(&mut self) {
+        self.moves += 1;
+        self.select_after = None;
+    }
     fn source(&self) -> (Option<PathBuf>, bool) {
         self.shown.clone().unwrap_or_default()
     }
@@ -134,6 +187,9 @@ pub struct PanesState {
     dnd: dnd::Dnd,
     cut: Option<transfer::Cut>,
     archive_clip: Option<transfer::ArchiveClip>,
+    engine: ops::Engine,
+    undoing: undoing::Undoing,
+    temps: temps::Temps,
     sizes: sizes::Sizes,
     /// Share of the left pane in dual-pane mode.
     split: f32,
@@ -142,15 +198,55 @@ pub struct PanesState {
     deleted_width: f32,
 }
 
+/// Remove what is left of earlier sessions, and tell the user about files of theirs among it.
+fn tidy_temporary_files(ctx: &egui::Context, tx: Sender<Then>) {
+    let ctx = ctx.clone();
+    pool::run(move || {
+        for dir in temps::clean_up(&temps::base()).into_iter().take(3) {
+            let text =
+                "Files you saved while looking at something from a .zip are still in a temporary \
+                        folder. Move them to a safe place."
+                    .to_owned();
+            let action = Box::new(Action::ShowKept(dir));
+            let offer = Action::Offer {
+                text,
+                button: "Open folder".into(),
+                action,
+            };
+            let _ = tx.send(Box::new(move |_, app| app.push(offer)));
+            ctx.request_repaint();
+        }
+    });
+}
+
+/// Number of file operations that have not ended, including those that are about to start.
+pub fn working(app: &App) -> usize {
+    app.ops.len() + undoing::held(app)
+}
+
+/// Stop all file operations; they still need a moment to end.
+pub fn cancel_all(app: &mut App) {
+    undoing::drop_held(app);
+    for op in &app.ops {
+        op.handle.control.cancel();
+    }
+}
+
 impl PanesState {
     pub fn new(ctx: &egui::Context, hwnd: isize) -> Self {
         let (tx, rx) = unbounded();
+        if hwnd != 0 {
+            tidy_temporary_files(ctx, tx.clone());
+        }
         Self {
             tx,
             rx,
             dnd: dnd::Dnd::new(ctx, hwnd),
             cut: None,
             archive_clip: None,
+            engine: ops::Engine::default(),
+            undoing: Default::default(),
+            temps: Default::default(),
             sizes: sizes::Sizes::default(),
             split: 0.5,
             folder_width: 260.0,
@@ -188,6 +284,11 @@ pub fn drop_zone(app: &mut App, response: &egui::Response, dest: &Path, spring: 
 pub fn start_drag(app: &mut App, paths: Vec<PathBuf>) {
     let ctx = app.ctx.clone();
     app.panes.dnd.start(&ctx, paths);
+}
+
+/// Tests use this to stay away from the shell and the Recycle Bin.
+pub fn set_engine(app: &mut App, engine: Engine) {
+    app.panes.engine = engine;
 }
 
 /// Something that `Action::Paste` could paste: files on the clipboard, or items copied inside a .zip.
@@ -241,15 +342,46 @@ pub fn rebuild_all(app: &mut App) {
     }
 }
 
+/// The user has just pressed something that may act on the selection. What it acts on is what was on screen at that moment,
+/// so results of background work have to wait for the next frame.
+fn acting(ctx: &egui::Context) -> bool {
+    use egui::{Event, Key};
+    let moves_only = |key: &Key| {
+        matches!(
+            key,
+            Key::ArrowUp
+                | Key::ArrowDown
+                | Key::ArrowLeft
+                | Key::ArrowRight
+                | Key::PageUp
+                | Key::PageDown
+                | Key::Home
+                | Key::End
+        )
+    };
+    ctx.input(|i| {
+        i.events.iter().any(|e| match e {
+            Event::Key { key, pressed, .. } => *pressed && !moves_only(key),
+            Event::Copy | Event::Cut | Event::Paste(_) | Event::PasteImage(_) => true,
+            Event::PointerButton { .. } | Event::AccessKitActionRequest(_) => true,
+            _ => false,
+        })
+    })
+}
+
 pub fn pump(ctx: &egui::Context, app: &mut App) {
-    run_continuations(ctx, app);
-    ops::pump(ctx, app);
+    let hold = acting(ctx);
+    if hold {
+        ctx.request_repaint();
+    } else {
+        run_continuations(ctx, app);
+        ops::pump(ctx, app);
+        undoing::pump(app);
+    }
     dnd::begin_frame(ctx, app);
     transfer::pump(app);
-    if app.panes.sizes.poll() {
-        ctx.request_repaint();
-    }
-    sync::pump(ctx, app);
+    app.panes.sizes.poll();
+    sync::pump(ctx, app, hold);
 }
 
 fn run_continuations(ctx: &egui::Context, app: &mut App) {
@@ -354,7 +486,9 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             app.panes.split = 0.5;
         }
     }
-    run_continuations(&ctx, app);
+    if !acting(&ctx) {
+        run_continuations(&ctx, app);
+    }
 }
 
 /// Any button pressed over a pane makes it the active one before the click is processed.
@@ -380,7 +514,7 @@ fn show_pane(ui: &mut egui::Ui, app: &mut App, index: usize, rect: Rect, keys: b
         return;
     };
     let (id, loc) = (pane.id, pane.location().clone());
-    ui.painter().rect_filled(rect, 0, theme.surface);
+    ui.painter().rect_filled(rect, 0, theme.bg);
     let mut rect = rect;
     if dual {
         let title = rect.with_max_y(rect.top() + 26.0);
@@ -404,7 +538,7 @@ fn pane_title(ui: &egui::Ui, app: &App, index: usize, rect: Rect, loc: &Location
     let active = app.tab().active == index;
     let p = ui.painter().with_clip_rect(rect);
     p.rect_filled(rect, 0, theme.bg);
-    let line = if active { theme.accent } else { theme.border };
+    let line = if active { theme.accent } else { theme.line };
     p.rect_filled(rect.with_max_y(rect.top() + 2.0), 0, line);
     let text = paint::Text {
         text: &loc.address(),

@@ -1,10 +1,13 @@
 //! Feedback from the copy engine: progress, cancel, pause and what happened to each item.
-use super::names::{key, leaf};
+use super::names::{exact, key, leaf};
 use crate::places::attributes;
 use crate::util::{hresult_message, item_path, pump_pending};
-use fx_core::ops::{OpControl, OpError, OpOutcome, OpProgress, OpRecord, Wake};
+use fx_core::ops::{
+    Conflict, OpControl, OpError, OpOutcome, OpProgress, OpRecord, Resolution, Wake,
+};
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,7 +19,10 @@ use windows::core::{HRESULT, PCWSTR, Ref, Result, implement};
 /// The items of one pass, by the path under which the shell reports them.
 #[derive(Default)]
 pub struct Job {
+    /// By exact path, because in case-sensitive folders "a" and "A" are two items.
     items: HashMap<String, PathBuf>,
+    /// Exact paths by key, in case the shell writes one differently.
+    alike: HashMap<String, Vec<String>>,
     /// Key as reported by the shell, and the path as requested.
     dest: Option<(String, PathBuf)>,
     /// Name planned for each item and whether it was taken right before the item's turn.
@@ -28,16 +34,31 @@ impl Job {
         items: impl IntoIterator<Item = (&'a Path, &'a IShellItem)>,
         dest: Option<(&Path, &IShellItem)>,
     ) -> Self {
-        let shell_key = |path: &Path, item: &IShellItem| {
-            key(&item_path(item).unwrap_or_else(|| path.to_owned()))
+        let shell_path =
+            |path: &Path, item: &IShellItem| item_path(item).unwrap_or_else(|| path.to_owned());
+        let mut job = Self {
+            dest: dest.map(|(p, i)| (key(&shell_path(p, i)), p.to_owned())),
+            ..Self::default()
         };
-        Self {
-            items: items
-                .into_iter()
-                .map(|(p, i)| (shell_key(p, i), p.to_owned()))
-                .collect(),
-            dest: dest.map(|(p, i)| (shell_key(p, i), p.to_owned())),
-            planned: HashMap::new(),
+        for (path, item) in items {
+            let known = shell_path(path, item);
+            job.alike
+                .entry(key(&known))
+                .or_default()
+                .push(exact(&known));
+            job.items.insert(exact(&known), path.to_owned());
+        }
+        job
+    }
+    /// Under which an item reported by the shell is filed in `items` and `planned`.
+    fn id(&self, path: &Path) -> String {
+        let exact = exact(path);
+        if self.items.contains_key(&exact) {
+            return exact;
+        }
+        match self.alike.get(&key(path)).map(Vec::as_slice) {
+            Some([only]) => only.clone(),
+            _ => exact,
         }
     }
     pub fn any_path(&self) -> PathBuf {
@@ -64,6 +85,10 @@ struct State {
     verified: usize,
     /// Number of errors from before the current pass.
     errors_before: usize,
+    /// Keys of items the current pass has dealt with: those that got a record, and those that did not. The latter are
+    /// normally the contents of one of the former, which is reported last.
+    filed: HashSet<String>,
+    loose: Vec<String>,
     last_wake: Instant,
 }
 
@@ -100,6 +125,8 @@ impl Shared {
             out: OpOutcome::default(),
             verified: 0,
             errors_before: 0,
+            filed: HashSet::new(),
+            loose: Vec::new(),
             last_wake: Instant::now(),
         };
         Self {
@@ -115,6 +142,12 @@ impl Shared {
         state.job = job;
         state.verified = state.out.records.len();
         state.errors_before = state.out.errors.len();
+        state.filed.clear();
+        state.loose.clear();
+    }
+    /// Something was done that no record will tell about.
+    pub fn unrecorded(&self) {
+        self.state.lock().out.not_undoable = true;
     }
     pub fn take_outcome(&self) -> OpOutcome {
         std::mem::take(&mut self.state.lock().out)
@@ -143,19 +176,20 @@ impl Shared {
         state.out.records.split_off(at)
     }
     /// A temporary name was given up again: the item is back (`None`) or got another name.
-    pub fn correct_rename(&self, original: &Path, temporary: &Path, new: Option<PathBuf>) {
+    pub fn correct_move(&self, original: &Path, temporary: &Path, new: Option<PathBuf>) {
         let records = &mut self.state.lock().out.records;
-        let matches = |r: &OpRecord| matches!(r, OpRecord::Renamed { from, to } if from == original && to == temporary);
-        if let Some(at) = records.iter().position(matches) {
-            match new {
-                Some(to) => {
-                    records[at] = OpRecord::Renamed {
-                        from: original.to_owned(),
-                        to,
-                    }
-                }
-                None => drop(records.remove(at)),
+        let found = records.iter_mut().enumerate().find_map(|(at, r)| match r {
+            OpRecord::Renamed { from, to } | OpRecord::Moved { from, to, .. }
+                if from == original && to == temporary =>
+            {
+                Some((at, to))
             }
+            _ => None,
+        });
+        match (found, new) {
+            (Some((_, to)), Some(new)) => *to = new,
+            (Some((at, _)), None) => drop(records.remove(at)),
+            (None, _) => {}
         }
     }
     pub fn set_cancelled(&self) {
@@ -176,8 +210,37 @@ impl Shared {
         self.checkpoint()
     }
 
+    pub fn control(&self) -> &OpControl {
+        &self.control
+    }
+
+    pub fn error_count(&self) -> usize {
+        self.state.lock().out.errors.len()
+    }
+
+    /// Has the user decide about collisions. `None` = cancelled.
+    pub fn ask(&self, conflicts: Vec<Conflict>) -> Option<Vec<Resolution>> {
+        let answers = self.control.ask(conflicts, &self.wake);
+        if answers.is_none() {
+            self.set_cancelled();
+        }
+        answers
+    }
+
+    /// Progress of our own engine.
+    pub fn show(&self, current: Option<&OsStr>, done: u64, total: u64, in_bytes: bool) {
+        {
+            let mut progress = self.progress.lock();
+            (progress.done, progress.total, progress.in_bytes) = (done.min(total), total, in_bytes);
+            if let Some(name) = current {
+                progress.current = name.to_string_lossy().into_owned();
+            }
+        }
+        self.notify();
+    }
+
     /// Waits while paused. False once cancelled.
-    fn checkpoint(&self) -> bool {
+    pub fn checkpoint(&self) -> bool {
         while self.control.is_paused() && !self.control.is_cancelled() {
             std::thread::sleep(Duration::from_millis(30));
             // This thread owns (hidden) windows, so it has to stay responsive.
@@ -209,8 +272,16 @@ impl Shared {
             out,
             verified,
             errors_before,
+            filed,
+            loose,
             ..
         } = &mut *state;
+        let is_filed = |key: &String| {
+            Path::new(key)
+                .ancestors()
+                .any(|a| a.to_str().is_some_and(|a| filed.contains(a)))
+        };
+        out.not_undoable |= !loose.iter().all(is_filed);
         let mut unfinished = Vec::new();
         let recent = out.records.split_off((*verified).min(out.records.len()));
         for record in recent {
@@ -231,6 +302,7 @@ impl Shared {
             }
         }
         *verified = out.records.len();
+        out.not_undoable |= !unfinished.is_empty();
         if !out.aborted && out.errors.len() == *errors_before {
             let message = "The operation could not be completed for this item.";
             out.errors
@@ -255,7 +327,8 @@ impl Shared {
             let mut state = self.state.lock();
             if let Some((_, dest)) = state.job.matches(&path, folder) {
                 let taken = attributes(&dest.join(&name)).is_some();
-                state.job.planned.insert(key(&path), (name.clone(), taken));
+                let id = state.job.id(&path);
+                state.job.planned.insert(id, (name.clone(), taken));
             }
             drop(state);
             self.progress.lock().current = name;
@@ -288,12 +361,14 @@ impl Shared {
             }
             Fate::Done => {
                 let Some((requested, dest)) = state.job.matches(&path, folder) else {
+                    state.loose.push(key(&path));
                     return;
                 };
+                let id = state.job.id(&path);
                 let (planned, taken) = state
                     .job
                     .planned
-                    .remove(&key(&path))
+                    .remove(&id)
                     .unwrap_or((String::new(), true));
                 let created = path_of(new);
                 let name = created
@@ -305,9 +380,12 @@ impl Shared {
                     !planned.is_empty() && !name.to_string_lossy().eq_ignore_ascii_case(&planned);
                 let replaced = hr == COPYENGINE_S_MERGE || (taken && !own_name);
                 let target = dest.join(name);
-                state.job.items.remove(&key(&path));
+                state.job.items.remove(&id);
                 if let Some(record) = make(requested, created, target, replaced) {
                     state.out.records.push(record);
+                    state.filed.insert(key(&path));
+                } else {
+                    state.loose.push(key(&path));
                 }
             }
         }
@@ -317,7 +395,7 @@ impl Shared {
 impl Job {
     /// For a requested item (not one nested in a requested folder): its path as requested and its new folder.
     fn matches(&self, path: &Path, folder: Option<Ref<IShellItem>>) -> Option<(PathBuf, PathBuf)> {
-        let requested = self.items.get(&key(path))?;
+        let requested = self.items.get(&self.id(path))?;
         let dest = match folder {
             None => requested.parent().unwrap_or(requested).to_owned(),
             Some(folder) => {
@@ -491,6 +569,7 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
     fn UpdateProgress(&self, total: u32, done: u32) -> Result<()> {
         {
             let mut progress = self.shared.progress.lock();
+            progress.in_bytes = false;
             (progress.total, progress.done) = (u64::from(total), u64::from(done.min(total)));
         }
         self.shared.notify();

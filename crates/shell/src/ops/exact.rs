@@ -1,33 +1,34 @@
 //! Operations with an exact target name that must never overwrite: rename, undo moves, restore.
-use super::names::{key, unique};
+use super::copying::{Copying, Item, Taken};
+use super::disk::{self, Trouble};
+use super::held;
+use super::names::{EntryKeys, key, unique};
 use super::sink::Job;
 use super::{
-    EXISTS, Engine, INTO_ITSELF, NOT_FOUND, forget_recycled, in_recycle_bin, is_inside, real,
+    EXISTS, Engine, How, INTO_ITSELF, Leftover, NOT_FOUND, forget_recycled, in_recycle_bin,
+    is_inside,
 };
 use crate::places::attributes;
-use crate::util::{disk_path, message, plain, shell_path, verbatim};
+use crate::util::{Apartment, disk_path, plain};
 use fx_core::entry::{ATTR_DIRECTORY, ATTR_REPARSE_POINT};
 use fx_core::ops::OpRecord;
 use fx_core::rename::validate_name;
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use windows::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_LOCK_VIOLATION,
-    ERROR_NOT_SAME_DEVICE, ERROR_SHARING_VIOLATION, WIN32_ERROR,
-};
-use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Shell::{
-    FFFP_EXACTMATCH, FOF_RENAMEONCOLLISION, FOF_SILENT, IKnownFolderManager, KnownFolderManager,
-    SHCNE_RENAMEFOLDER, SHCNE_RENAMEITEM, SHCNF_PATHW, SHChangeNotify,
+    FOF_RENAMEONCOLLISION, FOF_SILENT, SHCNE_RENAMEFOLDER, SHCNE_RENAMEITEM, SHCNF_PATHW,
+    SHChangeNotify,
 };
-use windows::core::{Error, HSTRING};
+use windows::core::HSTRING;
 
-/// Rename or move within a volume. Without flags the system refuses to replace anything.
-fn move_raw(from: &Path, to: &Path) -> windows::core::Result<()> {
+/// Rename or move within a volume, and tell Explorer windows about it.
+fn move_raw(from: &Path, to: &Path) -> Result<(), Trouble> {
     let is_dir = attributes(from).is_some_and(|a| a & ATTR_DIRECTORY != 0);
-    // SAFETY: valid strings.
-    unsafe { MoveFileExW(&verbatim(from), &verbatim(to), MOVE_FILE_FLAGS(0)) }?;
+    disk::rename_new(&disk_path(from), &disk_path(to))?;
+    if cfg!(test) {
+        return Ok(());
+    }
     let (old, new) = (
         HSTRING::from(plain(from).as_path()),
         HSTRING::from(plain(to).as_path()),
@@ -37,6 +38,7 @@ fn move_raw(from: &Path, to: &Path) -> windows::core::Result<()> {
     } else {
         SHCNE_RENAMEITEM
     };
+    let _com = Apartment::enter();
     // SAFETY: with SHCNF_PATHW both items are NUL-terminated strings, read during the call.
     unsafe {
         SHChangeNotify(
@@ -49,24 +51,9 @@ fn move_raw(from: &Path, to: &Path) -> windows::core::Result<()> {
     Ok(())
 }
 
-/// Documents, Downloads, ...: only the shell also updates where such a folder is registered.
-fn is_known_folder(path: &Path) -> bool {
-    // SAFETY: plain COM calls with a valid string.
-    unsafe {
-        CoCreateInstance::<_, IKnownFolderManager>(&KnownFolderManager, None, CLSCTX_INPROC_SERVER)
-            .and_then(|m| m.FindFolderFromPath(&shell_path(path)?, FFFP_EXACTMATCH))
-            .is_ok()
-    }
-}
-
 /// Both paths name the same directory entry (differing in letter case, prefix or the way the folder is written).
 fn same_item(a: &Path, b: &Path) -> bool {
-    let same_name = || Some(key(Path::new(a.file_name()?)) == key(Path::new(b.file_name()?)));
-    key(a) == key(b)
-        || same_name() == Some(true)
-            && a.parent()
-                .zip(b.parent())
-                .is_some_and(|(a, b)| real(a) == real(b))
+    held::same_entry(a, b).unwrap_or_else(|| key(a) == key(b))
 }
 
 /// An item waiting under an intermediate name for a later step of the same request.
@@ -76,95 +63,101 @@ struct Parked {
 }
 
 impl Engine {
-    /// Strictly in the order given: bulk renames resolve cycles through temporary names, so later steps may refer to
-    /// the results of earlier ones.
     pub(super) fn rename(&self, renames: &[(PathBuf, String)]) {
-        let last_use: HashMap<String, usize> = renames
+        let steps = renames
+            .iter()
+            .filter(|(from, name)| from.file_name() != Some(OsStr::new(name)))
+            .map(|(from, name)| {
+                let to = match (from.file_name().and(from.parent()), validate_name(name)) {
+                    (None, _) => Err("This item cannot be renamed.".to_owned()),
+                    (_, Err(e)) => Err(format!("{e}.")),
+                    (Some(parent), Ok(())) => Ok(parent.join(name)),
+                };
+                (from.clone(), to)
+            });
+        self.run_steps(steps.collect(), |from, to| OpRecord::Renamed { from, to });
+    }
+
+    pub(super) fn move_exact(&self, pairs: &[(PathBuf, PathBuf)]) {
+        let steps = pairs
+            .iter()
+            .map(|(from, to)| (from.clone(), Ok(to.clone())))
+            .collect();
+        self.run_steps(steps, |from, to| OpRecord::Moved {
+            from,
+            to,
+            replaced: false,
+        });
+    }
+
+    /// Strictly in the order given: cycles are resolved through temporary names, so later steps may refer to the results
+    /// of earlier ones. If a cycle breaks, whatever waits under a temporary name gets its old one back.
+    fn run_steps(
+        &self,
+        steps: Vec<(PathBuf, Result<PathBuf, String>)>,
+        record: fn(PathBuf, PathBuf) -> OpRecord,
+    ) {
+        // For all the notifications together.
+        let _com = (!cfg!(test)).then(Apartment::enter);
+        let mut keys = EntryKeys::default();
+        let mut key = |path: &Path| keys.of(path);
+        let last_use: HashMap<String, usize> = steps
             .iter()
             .enumerate()
             .map(|(i, (p, _))| (key(p), i))
             .collect();
-        let mut parked: HashMap<String, Parked> = HashMap::new();
+        let mut parked: Vec<Parked> = Vec::new();
         // Intermediate names that never came into being; the failure behind them has been reported.
         let mut broken = HashSet::new();
-        for (i, (from, name)) in renames.iter().enumerate() {
-            let source = key(from);
+        for (i, (from, to)) in steps.into_iter().enumerate() {
+            let source = key(&from);
             if broken.contains(&source) {
                 continue;
             }
-            let shown = parked.get(&source).map_or(from, |p| &p.original).clone();
+            let waiting = parked.iter().position(|p| key(&p.current) == source);
+            let shown = waiting.map_or(&from, |p| &parked[p].original).clone();
             if !self.shared.step(&shown) {
                 break;
             }
-            let (Some(old), Some(parent)) = (from.file_name(), from.parent()) else {
-                self.shared.error(&shown, "This item cannot be renamed.");
-                continue;
-            };
-            if old == name.as_str() {
-                continue;
-            }
-            let to = parent.join(name);
-            let result = match validate_name(name) {
-                Ok(()) => self.relocate(from, &to),
-                Err(e) => Err(format!("{e}.")),
-            };
+            let result = to.clone().and_then(|to| self.relocate(&from, &to));
             if let Err(e) = &result {
                 self.shared.error(&shown, e);
             }
+            let Ok(target) = to else { continue };
             let intermediate =
-                key(&to) != source && last_use.get(&key(&to)).is_some_and(|&j| j > i);
+                key(&target) != source && last_use.get(&key(&target)).is_some_and(|&j| j > i);
             if let Ok(Some(to)) = result {
-                self.shared.record(OpRecord::Renamed {
-                    from: from.clone(),
-                    to: to.clone(),
-                });
-                parked.remove(&source);
-                if intermediate {
-                    parked.insert(
-                        key(&to),
-                        Parked {
-                            original: from.clone(),
-                            current: to,
-                        },
-                    );
+                self.shared.record(record(from.clone(), to.clone()));
+                if let Some(waiting) = waiting {
+                    parked.remove(waiting);
                 }
-            } else if intermediate && attributes(&to).is_none() {
-                broken.insert(key(&to));
+                if intermediate {
+                    parked.push(Parked {
+                        original: from,
+                        current: to,
+                    });
+                }
+            } else if intermediate && attributes(&target).is_none() {
+                broken.insert(key(&target));
             }
         }
-        for item in parked.into_values() {
-            self.put_back(&item);
+        for item in parked.iter().rev() {
+            self.put_back(item);
         }
     }
 
     /// The final step for a parked item did not happen: it must not keep its temporary name.
     fn put_back(&self, item: &Parked) {
-        let is_dir = attributes(&item.current).is_some_and(|a| a & ATTR_DIRECTORY != 0);
-        let home = unique(&item.original, is_dir);
+        let Some(attrs) = attributes(&item.current) else {
+            return;
+        };
+        let home = unique(&item.original, attrs & ATTR_DIRECTORY != 0);
         match move_raw(&item.current, &home) {
             Ok(()) => {
                 let new = (home != item.original).then_some(home);
-                self.shared
-                    .correct_rename(&item.original, &item.current, new);
+                self.shared.correct_move(&item.original, &item.current, new);
             }
-            Err(e) => self.shared.error(&item.current, &message(&e)),
-        }
-    }
-
-    pub(super) fn move_exact(&self, pairs: &[(PathBuf, PathBuf)]) {
-        for (from, to) in pairs {
-            if !self.shared.step(from) {
-                return;
-            }
-            match self.relocate(from, to) {
-                Ok(Some(to)) => self.shared.record(OpRecord::Moved {
-                    from: from.clone(),
-                    to,
-                    replaced: false,
-                }),
-                Ok(None) => {}
-                Err(e) => self.shared.error(from, &e),
-            }
+            Err(e) => self.shared.error(&item.current, &e.text()),
         }
     }
 
@@ -194,68 +187,124 @@ impl Engine {
     }
 
     /// Moves an item to an unoccupied path, recreating the folder if necessary. Never overwrites; changing only the case
-    /// of a name works. Returns the final path, or `None` when the shell took over and has already reported why nothing
-    /// was moved.
+    /// of a name works. Returns the final path, or `None` when what happened has been reported already.
     pub(super) fn relocate(&self, from: &Path, to: &Path) -> Result<Option<PathBuf>, String> {
         let attrs = attributes(from).ok_or(NOT_FOUND)?;
         if attributes(to).is_some() && !same_item(from, to) {
             return Err(EXISTS.to_owned());
         }
-        let parent = to.parent().ok_or("The original location is not valid.")?;
+        let (Some(parent), Some(name)) = (to.parent(), to.file_name()) else {
+            return Err("The original location is not valid.".into());
+        };
         if is_inside(parent, from, attrs & ATTR_REPARSE_POINT == 0) {
             return Err(INTO_ITSELF.to_owned());
         }
-        std::fs::create_dir_all(disk_path(parent)).map_err(|e| message(&e.into()))?;
-        if attrs & ATTR_DIRECTORY != 0 && is_known_folder(from) {
-            return Ok(self.relocate_by_shell(from, to));
+        if let Some(refusal) = self.guard().refusal(from) {
+            return Err(refusal.to_owned());
         }
-        let error = match move_raw(from, to) {
-            Ok(()) => return Ok(Some(to.to_owned())),
-            Err(e) => e,
-        };
-        match WIN32_ERROR::from_error(&error) {
-            // Other volume, administrator rights or a file in use: the shell copies, elevates or offers to try again.
-            Some(
-                ERROR_NOT_SAME_DEVICE
-                | ERROR_ACCESS_DENIED
-                | ERROR_SHARING_VIOLATION
-                | ERROR_LOCK_VIOLATION,
-            ) => Ok(self.relocate_by_shell(from, to)),
-            Some(ERROR_ALREADY_EXISTS | ERROR_FILE_EXISTS) => Err(EXISTS.to_owned()),
-            _ => Err(message(&Error::from_hresult(error.code()))),
+        if attributes(parent).is_some() {
+            return self.relocate_into(from, attrs, to, parent, name);
+        }
+        std::fs::create_dir_all(disk_path(parent)).map_err(|e| Trouble::from(e).text())?;
+        let result = self.relocate_into(from, attrs, to, parent, name);
+        if !matches!(result, Ok(Some(_))) {
+            // The new folder stays, without a record.
+            self.shared.unrecorded();
+        }
+        result
+    }
+
+    fn relocate_into(
+        &self,
+        from: &Path,
+        attrs: u32,
+        to: &Path,
+        parent: &Path,
+        name: &OsStr,
+    ) -> Result<Option<PathBuf>, String> {
+        let same_folder = from
+            .parent()
+            .is_some_and(|p| held::same_entry(p, parent) == Some(true));
+        if attrs & ATTR_DIRECTORY != 0 && self.guard().is_known_folder(from) {
+            return Ok(self.relocate_by_shell(from, to, same_folder));
+        }
+        if !same_folder && !self.same_volume(from, parent) {
+            let before = self.shared.record_count();
+            let item = Item {
+                source: from.to_owned(),
+                name: name.to_owned(),
+            };
+            Copying::run(self, vec![item], parent, Taken::Fail, true);
+            return Ok(self.take_moved(before));
+        }
+        let (old, new) = (from.parent().unwrap_or(from), disk_path(parent));
+        let other_rights = !same_folder
+            && !in_recycle_bin(from)
+            && disk::passed_on(&disk_path(old)) != disk::passed_on(&new);
+        let rights = other_rights
+            .then(|| disk::Rights::of(&disk_path(from)).ok())
+            .flatten();
+        match move_raw(from, to) {
+            Ok(()) => {
+                if let Some(rights) = rights {
+                    let _ = disk::adopt_rights(&disk_path(to), &rights);
+                }
+                Ok(Some(to.to_owned()))
+            }
+            // Administrator rights, or a folder in use: Windows asks, or offers to try again.
+            Err(Trouble::Denied) => Ok(self.relocate_by_shell(from, to, same_folder)),
+            Err(e) => Err(e.text()),
         }
     }
 
-    pub(super) fn relocate_by_shell(&self, from: &Path, to: &Path) -> Option<PathBuf> {
-        let (item, parent) = (self.item(from)?, to.parent()?);
-        let folder = self.folder(parent)?;
-        let name = HSTRING::from(to.file_name()?);
-        let same_dir = from.parent().is_some_and(|p| key(p) == key(parent));
+    pub(super) fn relocate_by_shell(
+        &self,
+        from: &Path,
+        to: &Path,
+        same_folder: bool,
+    ) -> Option<PathBuf> {
         let before = self.shared.record_count();
-        let dest = (!same_dir).then_some((parent, &folder));
-        // Should the name be taken in the meantime, the item gets a new one instead of replacing anything.
-        self.perform(
-            FOF_SILENT | FOF_RENAMEONCOLLISION,
-            Job::new([(from, &item)], dest),
-            |op| {
-                // SAFETY: plain COM calls with live items and string.
-                let queued = unsafe {
-                    if same_dir {
-                        op.RenameItem(&item, &name, None)
-                    } else {
-                        op.MoveItem(&item, &folder, &name, None)
-                    }
-                };
-                self.check(from, queued)
-            },
-        );
-        // The caller writes the record that fits the request.
-        self.shared
-            .take_records_since(before)
-            .into_iter()
-            .find_map(|r| match r {
-                OpRecord::Moved { to, .. } | OpRecord::Renamed { to, .. } => Some(to),
-                _ => None,
-            })
+        let (parent, name) = (to.parent()?, to.file_name()?);
+        if same_folder {
+            let item = self.item(from)?;
+            // Should the name be taken in the meantime, the item gets a new one instead of replacing anything.
+            self.perform(
+                FOF_SILENT | FOF_RENAMEONCOLLISION,
+                Job::new([(from, &item)], None),
+                |op| {
+                    // SAFETY: plain COM call with a live item and string.
+                    self.check(from, unsafe {
+                        op.RenameItem(&item, &HSTRING::from(name), None)
+                    })
+                },
+            );
+        } else {
+            let (source, folder) = (from.to_owned(), parent.to_owned());
+            let left = Leftover {
+                source,
+                folder,
+                name: name.to_owned(),
+                selected: true,
+            };
+            self.by_shell(How::Move, vec![left], parent, true);
+        }
+        self.take_moved(before)
+    }
+
+    /// Takes back the record of a complete move: the caller writes the one that fits the request.
+    fn take_moved(&self, before: usize) -> Option<PathBuf> {
+        let mut moved = None;
+        for record in self.shared.take_records_since(before) {
+            match record {
+                OpRecord::Moved {
+                    to,
+                    replaced: false,
+                    ..
+                }
+                | OpRecord::Renamed { to, .. } => moved = Some(to),
+                other => self.shared.record(other),
+            }
+        }
+        moved
     }
 }

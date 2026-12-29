@@ -4,17 +4,22 @@
 //! * `sidebar` + `tree`, `sidepane`, `start`: the areas around and instead of the file list;
 //! * `menu`, `dialogs` + `bulk`, `palette`, `ops_panel`, `toasts`: what floats above it;
 //! * `keys`: global shortcuts, `startup`: arguments, session and window geometry;
-//! * `theme`, `icons`, `widgets`: the look; `places`, `worker`: background work.
+//! * `theme`, `icons` (glyphs), `widgets`, `motion`: the look; `places`, `worker`: background work.
 mod address;
 mod bulk;
+mod conflicts;
 mod dialogs;
+mod fonts;
 mod icons;
 mod keys;
 mod menu;
+mod motion;
 mod nav;
 mod ops_panel;
 mod palette;
 mod places;
+mod properties;
+mod remember;
 mod search;
 mod sidebar;
 mod sidepane;
@@ -31,6 +36,10 @@ mod worker;
 
 pub use startup::{before_exit, initial_locations};
 pub use theme::Theme;
+// Also used by the file panes.
+pub(crate) use fonts::medium;
+pub(crate) use icons::{Icon, paint as paint_glyph};
+pub(crate) use widgets::{Mark, MenuItem, menu_separator};
 
 use crate::state::{App, LoadState};
 use crate::{Action, panes};
@@ -39,19 +48,30 @@ use eframe::egui::{self, ViewportCommand};
 use fx_core::Location;
 use fx_core::location::{is_same_or_inside, same_path};
 use fx_core::settings::{Settings, SidePane};
-use std::path::PathBuf;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use theme::SystemLook;
 use worker::{Job, Poll, take};
 
-/// A running shell call and the message for its success.
-type Call = (Job<Result<(), String>>, Option<String>);
+/// How often unannounced changes of the settings are looked for.
+const COMPARE_EVERY: Duration = Duration::from_secs(3);
+
+/// A running shell call.
+struct Call {
+    job: Job<Result<(), String>>,
+    /// Message for its success.
+    success: Option<String>,
+    /// Run afterwards in any case.
+    then: Option<Action>,
+}
 
 pub struct ChromeState {
     pub theme: Theme,
     system: SystemLook,
-    /// Theme and title bar still have to be told to the native window.
-    title_bar: Option<bool>,
+    /// The native window still has to be told the colours of its title bar.
+    color_title_bar: bool,
+    /// Version of the places whose pictures are in the image cache.
+    pictures_of: u32,
     window_title: String,
     tabs: tabs::TabStrip,
     address: address::Address,
@@ -74,6 +94,12 @@ pub struct ChromeState {
     calls: Vec<Call>,
     pin_job: Option<Job<Vec<PathBuf>>>,
     settings_dirty: bool,
+    /// Settings as last written or read, to notice changes nobody announced (columns, views of folders).
+    saved_settings: Settings,
+    compared_at: Instant,
+    /// Lists in the file for the next start.
+    remembered: Option<remember::Remembered>,
+    remember_job: Option<Job<()>>,
     save_job: Option<Job<Result<(), String>>>,
     /// Drives, Recycle Bin and folder tree may have changed.
     refresh_places: bool,
@@ -88,17 +114,22 @@ pub struct ChromeState {
 }
 
 impl ChromeState {
-    pub fn new(ctx: &egui::Context, settings: &Settings) -> Self {
-        theme::install_fonts(ctx);
+    /// `settings_file` tells where the lists of the last run are.
+    pub fn new(ctx: &egui::Context, settings: &Settings, settings_file: Option<&Path>) -> Self {
+        fonts::install(ctx);
         let system = SystemLook::read();
         let theme = Theme::new(settings, system);
-        theme::apply(ctx, &theme, settings.compact);
-        let mut places = places::Places::default();
-        places.load_all(ctx);
+        theme::apply(ctx, &theme, settings.compact, system.animations);
+        // The window geometry is stored at the first exit, so without one this is the first start.
+        let seed_pins =
+            settings.pinned.is_empty() && settings.window.is_none() && !settings.origin.is_unread();
+        let remembered = settings_file.and_then(remember::Remembered::load);
+        let places = places::Places::new(remembered.clone(), seed_pins);
         Self {
             theme,
             system,
-            title_bar: Some(theme.dark),
+            color_title_bar: true,
+            pictures_of: 0,
             window_title: String::new(),
             tabs: Default::default(),
             address: Default::default(),
@@ -119,11 +150,14 @@ impl ChromeState {
             calls: Vec::new(),
             pin_job: None,
             settings_dirty: false,
+            saved_settings: settings.clone(),
+            compared_at: Instant::now(),
+            remembered,
+            remember_job: None,
             save_job: None,
             refresh_places: false,
             noted: None,
-            // The window geometry is stored at the first exit, so without one this is the first start.
-            seed_pins: settings.pinned.is_empty() && settings.window.is_none(),
+            seed_pins,
             open_folder_palette: false,
             window_focused: true,
             captured: false,
@@ -165,8 +199,11 @@ impl ChromeState {
         name: &str,
         work: impl FnOnce() -> Result<(), String> + Send + 'static,
     ) {
-        self.calls
-            .push((Job::spawn(ctx, name, move |_| work()), None));
+        self.calls.push(Call {
+            job: Job::spawn(ctx, name, move |_| work()),
+            success: None,
+            then: None,
+        });
     }
 
     /// Pin those of the dropped items that are folders.
@@ -185,21 +222,20 @@ impl ChromeState {
     }
 
     /// Recompute the theme after a change of the settings or of the system.
-    fn apply_look(&mut self, ctx: &egui::Context, hwnd: isize, settings: &Settings) {
+    fn apply_look(&mut self, ctx: &egui::Context, settings: &Settings) {
         self.theme = Theme::new(settings, self.system);
-        theme::apply(ctx, &self.theme, settings.compact);
-        if hwnd != 0 {
-            fx_shell::system::set_title_bar_dark(hwnd, self.theme.dark);
-        }
+        theme::apply(ctx, &self.theme, settings.compact, self.system.animations);
+        self.color_title_bar = true;
         ctx.request_repaint();
     }
 }
 
 pub fn pump(ctx: &egui::Context, app: &mut App) {
-    if let Some(dark) = app.chrome.title_bar.take()
-        && app.hwnd != 0
-    {
-        fx_shell::system::set_title_bar_dark(app.hwnd, dark);
+    if std::mem::take(&mut app.chrome.color_title_bar) && app.hwnd != 0 {
+        let t = &app.chrome.theme;
+        // Also decides the colour of the buttons.
+        fx_shell::system::set_title_bar_dark(app.hwnd, t.dark);
+        crate::native::color_title_bar(app.hwnd, t.sidebar, t.text, t.line);
     }
     app.chrome.geometry.update(ctx);
     system_changes(ctx, app);
@@ -207,6 +243,12 @@ pub fn pump(ctx: &egui::Context, app: &mut App) {
     if app.chrome.places.pump(ctx) {
         seed_pins(app);
     }
+    let version = app.chrome.places.version();
+    if app.chrome.pictures_of != version {
+        app.chrome.pictures_of = version;
+        app.images.specials = std::sync::Arc::new(app.chrome.places.pictures());
+    }
+    remember_places(ctx, app);
     app.chrome.sidebar.pump();
     address::pump(ctx, app);
     menu::pump(app);
@@ -221,6 +263,7 @@ pub fn pump(ctx: &egui::Context, app: &mut App) {
     if std::mem::take(&mut app.chrome.open_folder_palette) {
         app.chrome.palette = Some(palette::Palette::new(app, true));
     }
+    conflicts::pump(app);
     note_location(app);
     save_when_dirty(ctx, app);
     close_request(ctx, app);
@@ -234,7 +277,7 @@ fn system_changes(ctx: &egui::Context, app: &mut App) {
             places::Change::Look(look) => {
                 app.chrome.system = look;
                 let settings = app.settings.clone();
-                app.chrome.apply_look(ctx, app.hwnd, &settings);
+                app.chrome.apply_look(ctx, &settings);
             }
         }
     }
@@ -246,6 +289,41 @@ fn system_changes(ctx: &egui::Context, app: &mut App) {
             .refresh_if_old(ctx, Duration::from_secs(10));
     }
     app.chrome.window_focused = focused;
+}
+
+/// Keep the lists for the next start, when more than the free space has changed.
+fn remember_places(ctx: &egui::Context, app: &mut App) {
+    take(&mut app.chrome.remember_job);
+    if app.chrome.remember_job.is_some() || !app.chrome.places.take_changed() {
+        return;
+    }
+    let (Some(file), Some(now)) = (app.settings_file.clone(), app.chrome.places.remembered())
+    else {
+        return;
+    };
+    let old = app.chrome.remembered.as_ref();
+    if old.is_none_or(|old| old.differs_notably(&now)) {
+        app.chrome.remembered = Some(now.clone());
+        app.chrome.remember_job = Some(Job::spawn(ctx, "remember", move |_| {
+            // Only costs some speed at the next start.
+            let _ = now.save(&file);
+        }));
+    }
+}
+
+/// At exit: the last numbers.
+fn remember_at_exit(app: &mut App) {
+    if let Some(job) = app.chrome.remember_job.take() {
+        job.wait();
+    }
+    let Some(file) = app.settings_file.clone() else {
+        return;
+    };
+    if let Some(now) = app.chrome.places.remembered()
+        && app.chrome.remembered.as_ref() != Some(&now)
+    {
+        let _ = now.save(&file);
+    }
 }
 
 /// Very first start: take over the folders pinned in Explorer.
@@ -265,18 +343,18 @@ fn seed_pins(app: &mut App) {
 
 fn finished_calls(app: &mut App) {
     let mut messages = Vec::new();
-    app.chrome.calls.retain(|(job, success)| match job.poll() {
-        Poll::Pending => true,
-        Poll::Ready(Ok(())) => {
-            messages.extend(success.clone().map(|text| (text, false)));
-            false
+    let mut then = Vec::new();
+    app.chrome.calls.retain_mut(|call| {
+        match call.job.poll() {
+            Poll::Pending => return true,
+            Poll::Ready(Ok(())) => messages.extend(call.success.take().map(|text| (text, false))),
+            Poll::Ready(Err(e)) => messages.push((e, true)),
+            Poll::Lost => {}
         }
-        Poll::Ready(Err(e)) => {
-            messages.push((e, true));
-            false
-        }
-        Poll::Lost => false,
+        then.extend(call.then.take());
+        false
     });
+    app.actions.extend(then);
     for (text, error) in messages {
         app.chrome.toasts.add(text, error, None);
     }
@@ -315,10 +393,12 @@ fn save_when_dirty(ctx: &egui::Context, app: &mut App) {
             .toasts
             .add(format!("Could not save settings: {e}"), true, None);
     }
+    notice_changes(app);
     if !app.chrome.settings_dirty || app.chrome.save_job.is_some() {
         return;
     }
     app.chrome.settings_dirty = false;
+    app.chrome.saved_settings = app.settings.clone();
     if let Some(file) = app.settings_file.clone() {
         let settings = app.settings.clone();
         app.chrome.save_job = Some(Job::spawn(ctx, "save", move |_| {
@@ -327,10 +407,22 @@ fn save_when_dirty(ctx: &egui::Context, app: &mut App) {
     }
 }
 
+/// Widths of columns and views of folders change without telling us; look every few seconds, but only in frames that are
+/// drawn anyway.
+fn notice_changes(app: &mut App) {
+    if app.settings_file.is_none() || app.chrome.compared_at.elapsed() < COMPARE_EVERY {
+        return;
+    }
+    app.chrome.compared_at = Instant::now();
+    if app.settings != app.chrome.saved_settings {
+        app.chrome.settings_dirty = true;
+    }
+}
+
 /// Closing the window while files are being processed asks first.
 fn close_request(ctx: &egui::Context, app: &mut App) {
     if ctx.input(|i| i.viewport().close_requested())
-        && !app.ops.is_empty()
+        && (crate::panes::working(app) > 0 || menu::busy(app))
         && !app.chrome.dialogs.close_confirmed
     {
         ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -340,10 +432,20 @@ fn close_request(ctx: &egui::Context, app: &mut App) {
 }
 
 fn update_title(ctx: &egui::Context, app: &mut App) {
-    let title = format!("{} - New File Explorer", app.pane().location().title());
+    let title = format!("{} - {}", app.pane().location().title(), crate::NAME);
     if app.chrome.window_title != title {
         ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
         app.chrome.window_title = title;
+    }
+}
+
+/// Our own properties dialog for one or several items.
+pub fn show_properties(app: &mut App, paths: Vec<PathBuf>) {
+    if let Some(dialog) = properties::Properties::new(app, paths) {
+        app.chrome
+            .dialogs
+            .open(Dialog::Properties(Box::new(dialog)));
+        app.ctx.request_repaint();
     }
 }
 
@@ -352,11 +454,8 @@ pub fn shortcuts(ui: &mut egui::Ui, app: &mut App) {
     keys::handle(ui, app);
 }
 
-/// Tab strip, toolbar, address bar, search box.
+/// Tab strip, path row and command row.
 pub fn top(ui: &mut egui::Ui, app: &mut App) {
-    // Seams between the panels must not show the clear colour of the window.
-    ui.painter()
-        .rect_filled(ui.max_rect(), 0.0, app.chrome.theme.bg);
     tabs::show(ui, app);
     nav::show(ui, app);
     toolbar::show(ui, app);
@@ -366,7 +465,11 @@ pub fn status_bar(ui: &mut egui::Ui, app: &mut App) {
     statusbar::show(ui, app);
 }
 
+/// Comes first: it takes the full height.
 pub fn sidebar(ui: &mut egui::Ui, app: &mut App) {
+    // Seams between the panels must not show the clear colour of the window.
+    ui.painter()
+        .rect_filled(ui.max_rect(), 0.0, app.chrome.theme.bg);
     sidebar::show(ui, app);
 }
 
@@ -388,14 +491,31 @@ pub fn start_page(ui: &mut egui::Ui, app: &mut App) {
     start::show(ui, app, &loc);
 }
 
+/// A menu of Windows is open or its command has not returned yet.
+pub fn native_command_running(app: &App) -> bool {
+    menu::waiting(app)
+}
+
+/// Any dialog is on screen.
+pub fn dialog_open(app: &App) -> bool {
+    app.chrome.dialogs.is_open()
+}
+
+/// Ordinary button; returns true when it was clicked.
+pub(crate) fn plain_button(ui: &mut egui::Ui, text: &str) -> bool {
+    widgets::plain_button(ui, text, true).clicked()
+}
+
 /// Context menus, dialogs, palette, operations panel, toasts.
 pub fn overlays(ui: &mut egui::Ui, app: &mut App) {
     sidebar::intercept_drops(app);
+    sidebar::show_floating(ui, app);
     menu::show(ui, app);
     ops_panel::show(ui, app);
     toasts::show(ui, app);
     palette::show(ui, app);
     dialogs::show(ui, app);
+    motion::slide_in(ui.ctx());
     app.chrome.captured = app.chrome.captures_now(ui.ctx());
 }
 
@@ -425,6 +545,25 @@ pub fn handle(ctx: &egui::Context, app: &mut App, action: Action) {
         Action::ConfirmDelete { paths, permanent } if !paths.is_empty() => {
             app.chrome.dialogs.open(Dialog::Delete { paths, permanent })
         }
+        Action::ConfirmPartial { verb, count, then } => {
+            app.chrome
+                .dialogs
+                .open(Dialog::Partial { verb, count, then })
+        }
+        Action::Offer {
+            text,
+            button,
+            action,
+        } => app.chrome.toasts.offer(text, button, *action),
+        Action::ConfirmUndo {
+            label,
+            redo,
+            changed,
+        } => app.chrome.dialogs.open(Dialog::UndoChanged {
+            label,
+            redo,
+            changed,
+        }),
         Action::ConfirmEmptyRecycleBin => {
             app.chrome.places.refresh_bin(ctx);
             app.chrome.dialogs.open(Dialog::EmptyBin);
@@ -461,9 +600,10 @@ pub fn handle(ctx: &egui::Context, app: &mut App, action: Action) {
             label,
             outcome,
             was_undo,
+            undo,
         } => {
             app.chrome.refresh_places = true;
-            toasts::op_finished(app, &label, &outcome, was_undo);
+            toasts::op_finished(app, &label, &outcome, was_undo, undo);
             ctx.request_repaint();
         }
         other => change_setting(app, other),
@@ -515,7 +655,11 @@ fn eject(ctx: &egui::Context, app: &mut App, root: PathBuf) {
         std::thread::sleep(Duration::from_millis(400));
         fx_shell::launch::eject(&root)
     });
-    app.chrome.calls.push((job, Some(done)));
+    app.chrome.calls.push(Call {
+        job,
+        success: Some(done),
+        then: None,
+    });
 }
 
 fn toggle_pin(app: &mut App, path: PathBuf) {

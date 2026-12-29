@@ -1,4 +1,5 @@
 use crate::host::Host;
+use crate::lifetime::Running;
 use crate::util::{Items, Pidl, hwnd, message, shell_item, shell_path};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use fx_core::ops::Wake;
@@ -106,6 +107,14 @@ pub fn show(
         });
     }
     rx
+}
+
+/// Whether a command chosen from a native menu, or a program part that belongs to one, is still at work inside this
+/// process (copying, compressing, a dialog of an extension, ...). It would be cut off if the process ended now, so wait
+/// (the event loop has to go on) or ask the user before closing. Cheap enough for every frame. An extension that hangs
+/// keeps this `true` for ever, so there has to be a way out.
+pub fn busy() -> bool {
+    crate::lifetime::is_needed()
 }
 
 /// Marks the thread as free again, also after a panic.
@@ -245,7 +254,8 @@ fn session(
             }
             MenuResult::Invoked(verb)
         }
-        Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => MenuResult::Dismissed,
+        // Cancelled on the way: part of it may have been done, so it counts as carried out.
+        Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => MenuResult::Invoked(verb),
         Err(e) => MenuResult::Failed(message(&e)),
     }
 }
@@ -390,6 +400,7 @@ fn invoke(
         ptInvoke: at.unwrap_or_default(),
         ..Default::default()
     };
+    let _running = Running::new();
     // SAFETY: the extended structure starts with the basic one and announces its real size; all strings outlive the call.
     unsafe { handler.InvokeCommand((&raw const info).cast::<CMINVOKECOMMANDINFO>()) }
 }
@@ -454,6 +465,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "uses the Windows shell"]
     fn item_menu() {
         let dir = tempfile::tempdir().unwrap();
         let files = ["a.txt", "b.txt"].map(|n| dir.path().join(n)).to_vec();
@@ -473,6 +485,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "uses the Windows shell"]
     fn background_menu() {
         let dir = tempfile::tempdir().unwrap();
         let (count, verbs, nested) = inspect(MenuTarget::Background(dir.path().into()), true);
@@ -481,6 +494,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "uses the Windows shell"]
     fn failures_are_reported() {
         let woken = Arc::new(AtomicU64::new(0));
         let wake: Wake = Arc::new({

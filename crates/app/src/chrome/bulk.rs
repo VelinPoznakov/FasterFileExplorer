@@ -212,7 +212,7 @@ impl BulkRename {
             ui,
             t,
             Icon::Rename,
-            t.accent,
+            t.accent_text,
             &format!("Rename {}", super::statusbar::plural(n, "item", "items")),
         );
         ui.horizontal_wrapped(|ui| {
@@ -259,6 +259,7 @@ impl BulkRename {
                 let width = (ui.available_width() - 4.0).clamp(60.0, 420.0);
                 let resp = ui.add(
                     TextEdit::singleline(text)
+                        .id_salt(label)
                         .desired_width(width)
                         .hint_text(hint),
                 );
@@ -285,8 +286,8 @@ impl BulkRename {
                 field(ui, "Find", &mut self.find, "Text to look for");
                 field(ui, "Replace with", &mut self.replace, "Nothing: remove it");
                 ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut self.case_sensitive, "Match case");
-                    ui.checkbox(&mut self.include_ext, "Include the extension");
+                    widgets::check(ui, t, &mut self.case_sensitive, "Match case");
+                    widgets::check(ui, t, &mut self.include_ext, "Include the extension");
                 });
             }
             Mode::Template => {
@@ -316,7 +317,7 @@ impl BulkRename {
                         ("UPPER CASE", CaseMode::Upper),
                         ("Title Case", CaseMode::Title),
                     ] {
-                        ui.radio_value(&mut self.case, mode, text);
+                        widgets::radio(ui, t, &mut self.case, mode, text);
                     }
                 });
             }
@@ -376,6 +377,7 @@ impl BulkRename {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 egui::ScrollArea::vertical()
                     .max_height(height)
+                    .min_scrolled_height(height)
                     .auto_shrink([false, true])
                     .show_rows(ui, row, plan.previews.len(), |ui, range| {
                         for p in &plan.previews[range] {

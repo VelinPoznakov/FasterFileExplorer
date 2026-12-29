@@ -1,12 +1,12 @@
 //! Running file operations: progress, speed, remaining time, pause and cancel.
+use super::fonts::medium;
 use super::icons::Icon;
-use super::theme::{Theme, medium};
+use super::theme::Theme;
 use super::widgets::{self, IconButton};
 use crate::state::{App, RunningOp};
 use eframe::egui::{self, Align2, Area, Id, Order, Ui, vec2};
 use fx_core::format;
 use fx_core::ops::OpProgress;
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -49,18 +49,29 @@ impl Speed {
     }
 }
 
+/// One line of the panel. It outlives its operation while the pointer is over the panel: otherwise the next operation would
+/// slip under the pointer just before a click on "Cancel".
+struct Slot {
+    key: usize,
+    label: String,
+    speed: Speed,
+}
+
 pub struct OpsPanel {
     open: bool,
-    speeds: HashMap<usize, Speed>,
+    /// Newest first: the panel grows upwards, so the older ones stay where they are.
+    slots: Vec<Slot>,
     height: f32,
+    hovered: bool,
 }
 
 impl Default for OpsPanel {
     fn default() -> Self {
         Self {
             open: true,
-            speeds: HashMap::new(),
+            slots: Vec::new(),
             height: 0.0,
+            hovered: false,
         }
     }
 }
@@ -113,7 +124,8 @@ fn describe(p: &OpProgress, speed: &Speed, paused: bool) -> String {
 }
 
 pub fn show(ui: &Ui, app: &mut App) {
-    if app.ops.is_empty() {
+    let panel = &app.chrome.ops_panel;
+    if app.ops.is_empty() && (panel.slots.is_empty() || !panel.hovered) {
         app.chrome.ops_panel = OpsPanel::default();
         return;
     }
@@ -122,30 +134,45 @@ pub fn show(ui: &Ui, app: &mut App) {
         .ops
         .iter()
         .map(|o| now.saturating_duration_since(o.started))
-        .max()
-        .unwrap_or_default();
-    if oldest < DELAY {
+        .max();
+    if let Some(oldest) = oldest.filter(|o| *o < DELAY && panel.slots.is_empty()) {
         ui.ctx().request_repaint_after(DELAY - oldest);
         return;
     }
-    if !app.chrome.ops_panel.open {
+    // Never on top of a dialog and its buttons.
+    if !panel.open || app.chrome.dialogs.is_open() {
         app.chrome.ops_panel.height = 0.0;
         return;
     }
     // Keeps speed and remaining time moving even when an engine reports rarely.
-    ui.ctx().request_repaint_after(SAMPLE);
+    let working =
+        |o: &RunningOp| !o.handle.control.is_paused() && o.handle.control.question().is_none();
+    if app.ops.iter().any(working) {
+        widgets::repaint_while_visible(ui.ctx(), SAMPLE);
+    }
     let t = app.chrome.theme;
-    let mut speeds = std::mem::take(&mut app.chrome.ops_panel.speeds);
-    speeds.retain(|k, _| app.ops.iter().any(|o| key(o) == *k));
+    let mut slots = std::mem::take(&mut app.chrome.ops_panel.slots);
+    let hovered = app.chrome.ops_panel.hovered;
+    slots.retain(|s| hovered || app.ops.iter().any(|o| key(o) == s.key));
+    for op in &app.ops {
+        if !slots.iter().any(|s| s.key == key(op)) {
+            let slot = Slot {
+                key: key(op),
+                label: op.label.clone(),
+                speed: Speed::new(op.handle.progress.lock().done),
+            };
+            slots.insert(0, slot);
+        }
+    }
     let mut hide = false;
     let shown = Area::new(Id::unique("chrome-ops"))
         .order(Order::Foreground)
-        .anchor(Align2::RIGHT_BOTTOM, vec2(-14.0, -34.0))
+        .anchor(Align2::RIGHT_BOTTOM, vec2(-14.0, -44.0))
         .show(ui.ctx(), |ui| {
-            let frame = egui::Frame::popup(ui.style()).inner_margin(12);
+            let frame = egui::Frame::popup(ui.style()).inner_margin(16);
             frame.show(ui, |ui| {
                 let screen = ui.ctx().content_rect();
-                ui.set_width((screen.width() - 52.0).clamp(160.0, 360.0));
+                ui.set_width((screen.width() - 60.0).clamp(160.0, 360.0));
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("File operations").font(medium(13.5)));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -160,81 +187,81 @@ pub fn show(ui: &Ui, app: &mut App) {
                 });
                 egui::ScrollArea::vertical()
                     .max_height((screen.height() * 0.5).max(60.0))
+                    .min_scrolled_height((screen.height() * 0.5).max(60.0))
                     .show(ui, |ui| {
-                        for op in &app.ops {
-                            let k = key(op);
-                            ui.push_id(k, |ui| {
-                                let p = op.handle.progress.lock().clone();
-                                let speed = speeds.entry(k).or_insert_with(|| Speed::new(p.done));
-                                speed.update(p.done, now);
-                                operation(ui, &t, op, &p, speed);
-                            });
+                        for slot in &mut slots {
+                            let op = app.ops.iter().find(|o| key(o) == slot.key);
+                            ui.push_id(slot.key, |ui| operation(ui, &t, slot, op, now));
                         }
                     });
             });
         });
+    let rect = shown.response.rect;
     let panel = &mut app.chrome.ops_panel;
-    panel.speeds = speeds;
-    panel.height = shown.response.rect.height() + 8.0;
+    panel.slots = slots;
+    panel.height = rect.height() + 8.0;
     panel.open = !hide;
+    panel.hovered = ui.input(|i| i.pointer.latest_pos().is_some_and(|p| rect.contains(p)));
 }
 
-fn operation(ui: &mut Ui, t: &Theme, op: &RunningOp, p: &OpProgress, speed: &Speed) {
-    let control = &op.handle.control;
-    let (paused, cancelled) = (control.is_paused(), control.is_cancelled());
+fn operation(ui: &mut Ui, t: &Theme, slot: &mut Slot, op: Option<&RunningOp>, now: Instant) {
+    let p = op
+        .map(|op| op.handle.progress.lock().clone())
+        .unwrap_or_default();
+    let control = op.map(|op| &op.handle.control);
+    slot.speed.update(p.done, now);
+    let paused = control.is_some_and(|c| c.is_paused());
+    let asking = control.is_some_and(|c| c.question().is_some());
+    let running = control.is_some_and(|c| !c.is_cancelled());
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if IconButton::new(Icon::Close, "Cancel operation")
-                .enabled(!cancelled)
+            let cancel = IconButton::new(Icon::Close, "Cancel operation")
+                .enabled(running)
                 .size(24.0)
-                .show(ui, t)
-                .clicked()
-            {
-                control.cancel();
-            }
+                .show(ui, t);
             let (icon, label) = if paused {
                 (Icon::Play, "Resume operation")
             } else {
                 (Icon::Pause, "Pause operation")
             };
-            if IconButton::new(icon, label)
-                .enabled(!cancelled)
+            let pause = IconButton::new(icon, label)
+                .enabled(running)
                 .size(24.0)
-                .show(ui, t)
-                .clicked()
-            {
-                control.set_paused(!paused);
+                .show(ui, t);
+            if let Some(control) = control {
+                if cancel.clicked() {
+                    control.cancel();
+                }
+                if pause.clicked() {
+                    control.set_paused(!paused);
+                }
             }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.add(egui::Label::new(op.label.as_str()).truncate());
+                ui.add(egui::Label::new(slot.label.as_str()).truncate());
             });
         });
     });
-    let share = if p.total > 0 {
-        (p.done as f64 / p.total as f64).clamp(0.0, 1.0) as f32
-    } else {
-        0.0
+    let share = match control {
+        None => Some(1.0),
+        Some(_) if p.total == 0 => None,
+        Some(_) => Some((p.done as f64 / p.total as f64) as f32),
     };
-    let bar = egui::ProgressBar::new(share)
-        .desired_height(6.0)
-        .fill(if paused { t.text_dim } else { t.accent });
-    ui.add(bar.animate(p.total == 0 && !paused));
-    let state = if cancelled {
-        "Cancelling...".to_owned()
-    } else {
-        describe(p, speed, paused)
+    widgets::progress(ui, t, share, running && !paused && !asking);
+    let state = match control {
+        None => "Done".to_owned(),
+        Some(_) if !running => "Cancelling...".to_owned(),
+        Some(_) if asking => "Waiting for your decision".to_owned(),
+        Some(_) => describe(&p, &slot.speed, paused),
     };
-    widgets::dim(ui, t, state);
-    if !p.current.is_empty() {
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(p.current.as_str())
-                    .small()
-                    .color(t.text_dim),
-            )
-            .truncate(),
-        );
+    // Both lines are always there, so that the buttons above keep their place.
+    for (text, small) in [(state.as_str(), false), (p.current.as_str(), true)] {
+        let mut text =
+            egui::RichText::new(if text.is_empty() { " " } else { text }).color(t.text_dim);
+        if small {
+            text = text.small();
+        }
+        ui.add(egui::Label::new(text).truncate());
     }
 }
 

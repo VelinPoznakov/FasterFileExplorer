@@ -214,8 +214,8 @@ pub fn highlight(p: &Painter, rect: Rect, theme: &Theme) {
     p.rect(
         rect,
         theme.rounding,
-        theme.accent.gamma_multiply(0.18),
-        Stroke::new(1.5, theme.accent),
+        theme.accent_text.gamma_multiply(0.18),
+        Stroke::new(1.5, theme.accent_text),
         StrokeKind::Inside,
     );
 }
@@ -229,10 +229,6 @@ pub fn pane_zones(v: &mut View, ui: &Ui, f: &Frame) {
         return;
     }
     input::auto_scroll(v.pane, ui, f, at, 28.0);
-    if v.st.dnd.drag.as_ref().is_some_and(|d| d.external) {
-        // OLE keeps the mouse for itself, so nothing else would wake us up.
-        ui.ctx().request_repaint_after_secs(0.05);
-    }
     let layer = ui.layer_id();
     let folder_like = matches!(
         v.pane.location(),
@@ -278,7 +274,7 @@ pub fn pane_zones(v: &mut View, ui: &Ui, f: &Frame) {
         ui.painter().rect_stroke(
             f.view.shrink(1.0),
             2,
-            Stroke::new(1.5, v.theme.accent),
+            Stroke::new(1.5, v.theme.accent_text),
             StrokeKind::Inside,
         );
     }
@@ -353,7 +349,16 @@ fn hand_over(app: &mut App) {
     app.panes.dnd.events.lock().clear();
     match result {
         Ok(DragResult::ReturnedToWindow) => return,
-        Ok(DragResult::Dropped(_)) => ops::touch_paths(app, paths.iter()),
+        Ok(DragResult::Dropped(action)) => {
+            if action == DropAction::Move {
+                // Done by another program, which alone can take it back.
+                app.undo.barrier(format!(
+                    "Move {} to another program",
+                    super::transfer::what(&paths)
+                ));
+            }
+            ops::touch_paths(app, paths.iter());
+        }
         Ok(DragResult::Cancelled) => {}
         Err(e) => app.push(Action::Toast {
             text: format!("Dragging failed: {e}"),
@@ -503,36 +508,26 @@ fn ghost(ctx: &egui::Context, app: &mut App, action: DropAction, target: Option<
                 mark: None,
             },
         );
-        let r = Rect::from_min_size(top, vec2(g.size().x + 46.0, 32.0));
+        let r = Rect::from_min_size(top, vec2(g.size().x + 54.0, 34.0));
+        p.add(theme.shadow().as_shape(r, theme.rounding));
         p.rect(
             r,
-            6,
-            theme.bg.gamma_multiply(0.92),
-            Stroke::new(1.0, theme.border),
+            theme.rounding,
+            theme.raised,
+            Stroke::new(1.0, theme.line),
             StrokeKind::Inside,
         );
-        let icon = Rect::from_center_size(pos2(r.left() + 20.0, r.center().y), vec2(20.0, 20.0));
-        let px = (20.0 * ctx.pixels_per_point()).round() as u32;
-        let image = drag.paths.first().and_then(|path| {
-            app.images
-                .get(&ImageKey::Item {
-                    path: path.clone(),
-                    px,
-                })
-                .flatten()
-        });
-        match image {
-            Some(tex) => {
-                p.image(
-                    tex.id(),
-                    icon,
-                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                    egui::Color32::WHITE,
-                );
+        let icon = Rect::from_center_size(pos2(r.left() + 21.0, r.center().y), vec2(22.0, 22.0));
+        let px = (22.0 * ctx.pixels_per_point()).round() as u32;
+        if let Some(path) = drag.paths.first().cloned() {
+            // Only what the name tells.
+            let ours = app.images.pic_of(&path);
+            let own = app.images.get(&ImageKey::Item { path, px }).flatten();
+            if let Some(tex) = own.or_else(|| app.images.picture(ours, px)) {
+                paint::picture(&p, &tex, icon, 1.0);
             }
-            None => paint::stand_in(&p, icon, false, 0.9),
         }
-        paint::text_in(&p, r.with_min_x(r.left() + 36.0), g, theme.text);
+        paint::text_in(&p, r.with_min_x(r.left() + 40.0), g, theme.text);
         top.y = r.bottom() + 4.0;
     }
     if let Some(hint) = hint {
@@ -551,9 +546,9 @@ fn ghost(ctx: &egui::Context, app: &mut App, action: DropAction, target: Option<
         let r = Rect::from_min_size(top, g.size() + vec2(16.0, 8.0));
         p.rect(
             r,
-            4,
-            theme.bg,
-            Stroke::new(1.0, theme.accent),
+            8,
+            theme.raised,
+            Stroke::new(1.0, theme.accent_text),
             StrokeKind::Inside,
         );
         p.galley(
@@ -647,6 +642,7 @@ mod foreign {
                 move |ui, s: &mut Option<App>| {
                     let app = s.get_or_insert_with(|| {
                         let mut app = App::new(ui.ctx(), Default::default(), None, 0, Vec::new());
+                        app.panes.engine = super::super::fake::engine();
                         app.tabs = vec![app.make_tab(start.clone())];
                         app
                     });

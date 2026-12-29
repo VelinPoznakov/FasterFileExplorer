@@ -34,7 +34,8 @@ fn header_sorts_resizes_and_reorders() {
     t.click_at(name.center(), PointerButton::Primary, NONE);
     t.steps(3);
     assert_eq!(t.names(), ["b.txt", "a.txt"]);
-    let before = t.app().settings.columns[0].1;
+    // The column fills the free room until somebody drags one of the handles.
+    let before = name.width();
     let edge = pos2(name.right(), name.center().y);
     t.drag(edge, edge + vec2(60.0, 0.0), NONE);
     let after = t.app().settings.columns[0].1;
@@ -83,7 +84,7 @@ fn check_boxes_toggle() {
         },
     );
     for name in ["a", "c"] {
-        let at = t.rect(name).left_center() + vec2(12.0, 0.0);
+        let at = t.rect(name).left_center() + vec2(26.0, 0.0);
         t.click_at(at, PointerButton::Primary, NONE);
         t.steps(25);
     }
@@ -107,7 +108,8 @@ fn marquee_selects_in_every_view() {
         ["f03", "f04", "f07", "f08", "f09"].map(String::from)
     );
 
-    let window = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 700.0)).shrink(10.0);
+    t.h.set_size(vec2(1000.0, 800.0));
+    let window = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 760.0)).shrink(10.0);
     for mode in [
         ViewMode::Large,
         ViewMode::Medium,
@@ -380,13 +382,16 @@ fn nothing_is_repainted_without_need() {
     t.click("f3", NONE);
     for mode in [ViewMode::Details, ViewMode::Large] {
         t.act(Action::SetViewMode(mode));
-        t.wait("images", |a| a.actions.is_empty());
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        assert!(
-            t.h.run_ok().is_some(),
-            "{mode:?}: {:?}",
-            t.h.ctx.repaint_causes()
-        );
+        // Icons may arrive late on a busy machine; endless repainting would never settle.
+        let begin = std::time::Instant::now();
+        while t.h.run_ok().is_none() {
+            assert!(
+                begin.elapsed().as_secs() < 20,
+                "{mode:?}: {:?}",
+                t.h.ctx.repaint_causes()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 }
 

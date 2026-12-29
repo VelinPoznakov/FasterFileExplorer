@@ -6,7 +6,11 @@
 //! * `state` / `action` / this file - the contract between them.
 pub mod action;
 pub mod chrome;
+pub mod kinds;
+mod links;
+mod native;
 pub mod panes;
+pub mod pictures;
 pub mod state;
 
 pub use action::Action;
@@ -16,9 +20,16 @@ use eframe::egui;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::path::PathBuf;
 
-/// %APPDATA%\NewFileExplorer\settings.json
+/// Name of the product.
+pub const NAME: &str = "Faster File Explorer";
+
+/// %APPDATA%\FasterFileExplorer\settings.json
 pub fn settings_file() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("NewFileExplorer").join("settings.json"))
+    std::env::var_os("APPDATA").map(|d| {
+        PathBuf::from(d)
+            .join("FasterFileExplorer")
+            .join("settings.json")
+    })
 }
 
 pub fn run(args: Vec<std::ffi::OsString>) {
@@ -26,9 +37,12 @@ pub fn run(args: Vec<std::ffi::OsString>) {
         eprintln!("OLE initialisation failed: {e}");
     }
     let file = settings_file();
-    let settings = file.as_deref().map(fx_core::settings::Settings::load).unwrap_or_default();
+    let settings = file
+        .as_deref()
+        .map(fx_core::settings::Settings::load)
+        .unwrap_or_default();
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("New File Explorer")
+        .with_title(NAME)
         .with_min_inner_size([560.0, 360.0])
         .with_inner_size([1180.0, 740.0])
         .with_drag_and_drop(false);
@@ -51,7 +65,7 @@ pub fn run(args: Vec<std::ffi::OsString>) {
         ..Default::default()
     };
     let result = eframe::run_native(
-        "New File Explorer",
+        NAME,
         options,
         Box::new(move |cc| {
             let hwnd = match cc.window_handle().map(|h| h.as_raw()) {
@@ -62,7 +76,7 @@ pub fn run(args: Vec<std::ffi::OsString>) {
         }),
     );
     if let Err(e) = result {
-        fx_shell::system::fatal_message(&format!("New File Explorer could not start:\n{e}"));
+        fx_shell::system::fatal_message(&format!("{NAME} could not start:\n{e}"));
     }
 }
 
@@ -80,12 +94,16 @@ impl App {
     pub fn frame(&mut self, ui: &mut egui::Ui) {
         self.pump(ui.ctx());
         chrome::shortcuts(ui, self);
+        chrome::sidebar(ui, self);
         chrome::top(ui, self);
         chrome::status_bar(ui, self);
-        chrome::sidebar(ui, self);
         chrome::side_pane(ui, self);
         egui::CentralPanel::no_frame().show(ui, |ui| {
-            if chrome::is_start_page(self) { chrome::start_page(ui, self) } else { panes::show(ui, self) }
+            if chrome::is_start_page(self) {
+                chrome::start_page(ui, self)
+            } else {
+                panes::show(ui, self)
+            }
         });
         panes::drag_overlay(ui, self);
         chrome::overlays(ui, self);

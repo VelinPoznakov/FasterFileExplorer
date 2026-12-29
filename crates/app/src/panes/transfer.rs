@@ -108,8 +108,17 @@ pub fn copy(app: &mut App, cut: bool) {
         ));
         return;
     }
+    put_files(app, &paths, cut);
+}
+
+/// These very files, whatever is selected by now.
+pub fn cut(app: &mut App, paths: &[PathBuf]) {
+    put_files(app, paths, true);
+}
+
+fn put_files(app: &mut App, paths: &[PathBuf], cut: bool) {
     app.panes.archive_clip = None;
-    match clipboard::set_files(&paths, cut) {
+    match clipboard::set_files(paths, cut) {
         Ok(()) => {
             let keys = || paths.iter().map(|p| merge::key(p.as_os_str())).collect();
             app.panes.cut = cut.then(|| Cut {

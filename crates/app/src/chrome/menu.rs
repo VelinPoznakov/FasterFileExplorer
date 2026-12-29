@@ -400,9 +400,15 @@ fn background(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, pos: Pos2) {
     {
         app.push(Action::PasteShortcut);
     }
+    // Always there: it may become possible while the menu is open.
     let undo = app.undo.undo_label().map(|l| format!("Undo {l}"));
-    if let Some(text) = undo {
-        entry(ui, app, t, Icon::Undo, &text, "Ctrl+Z", Action::Undo);
+    if MenuItem::new(Icon::Undo, undo.as_deref().unwrap_or("Undo"))
+        .shortcut("Ctrl+Z")
+        .enabled(undo.is_some())
+        .show(ui, t)
+        .clicked()
+    {
+        app.push(Action::Undo);
     }
     menu_separator(ui, t);
     MenuItem::new(Icon::Add, "New").submenu(ui, t, |ui| toolbar::new_menu(ui, app, t));
@@ -495,6 +501,66 @@ fn screen_position(ctx: &egui::Context, pos: Pos2) -> (i32, i32) {
     (p.x.round() as i32, p.y.round() as i32)
 }
 
+/// Commands that leave files and folders alone (or start a program, which is another matter).
+fn changes_nothing(verb: &str) -> bool {
+    const HARMLESS: [&str; 30] = [
+        "open",
+        "openas",
+        "opennew",
+        "opennewtab",
+        "opennewwindow",
+        "opennewprocess",
+        "opencontaining",
+        "openinfiles",
+        "explore",
+        "edit",
+        "print",
+        "preview",
+        "play",
+        "find",
+        "runas",
+        "runasuser",
+        "properties",
+        "copy",
+        "cut",
+        "copyaspath",
+        "windows.copyaspath",
+        "share",
+        "windows.share",
+        "windows.modernshare",
+        "pintohome",
+        "unpinfromhome",
+        "pintostartscreen",
+        "taskbarpin",
+        "taskbarunpin",
+        "refresh",
+    ];
+    HARMLESS.iter().any(|h| verb.eq_ignore_ascii_case(h))
+}
+
+/// For the message that it can't be undone.
+fn command_name(verb: Option<&str>) -> String {
+    let name = match verb.map(str::to_ascii_lowercase).as_deref() {
+        Some("delete") => "Delete",
+        Some("paste") => "Paste",
+        Some("pastelink") => "Paste shortcut",
+        Some("link") => "Create shortcut",
+        Some("rename") => "Rename",
+        _ => return "Command from Windows' menu".to_owned(),
+    };
+    format!("{name} (Windows' menu)")
+}
+
+/// The result of Windows' menu is still to come.
+pub fn waiting(app: &App) -> bool {
+    app.chrome.menus.native.is_some()
+}
+
+/// A command of Windows' menu is at work in this process and would be cut off if it ended now.
+pub fn busy(app: &App) -> bool {
+    app.chrome.menus.native.is_some() || fx_shell::context_menu::busy()
+}
+
 pub fn pump(app: &mut App) {
     let Some(rx) = &app.chrome.menus.native else {
         return;
@@ -502,13 +568,111 @@ pub fn pump(app: &mut App) {
     let result = match rx.try_recv() {
         Ok(r) => r,
         Err(TryRecvError::Empty) => return,
-        Err(TryRecvError::Disconnected) => MenuResult::Dismissed,
+        // It went down in the middle of something.
+        Err(TryRecvError::Disconnected) => MenuResult::Invoked(None),
     };
     app.chrome.menus.native = None;
     match result {
         MenuResult::Dismissed => {}
         MenuResult::Rename => app.push(Action::Rename),
-        MenuResult::Invoked(_) => app.chrome.refresh_places = true,
-        MenuResult::Failed(text) => app.push(Action::Toast { text, error: true }),
+        MenuResult::Invoked(verb) => {
+            app.chrome.refresh_places = true;
+            if !verb.as_deref().is_some_and(changes_nothing) {
+                // Ctrl+Z must not reach for something older instead.
+                app.undo.barrier(command_name(verb.as_deref()));
+            }
+        }
+        MenuResult::Failed(text) => {
+            // Perhaps half-way.
+            app.undo.barrier(command_name(None));
+            app.push(Action::Toast { text, error: true });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::kittest::Queryable;
+    use fx_core::ops::{OpOutcome, OpRecord};
+
+    /// Ending the process would cut the command off.
+    #[test]
+    fn closing_waits_for_a_command_of_the_native_menu() {
+        let mut ui = egui_kittest::Harness::builder().build_ui_state(
+            |ui, app: &mut Option<App>| {
+                app.get_or_insert_with(|| {
+                    App::new(ui.ctx(), Default::default(), None, 0, Vec::new())
+                })
+                .frame(ui)
+            },
+            None,
+        );
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        ui.state_mut().as_mut().unwrap().chrome.menus.native = Some(rx);
+        let root = |ui: &mut egui_kittest::Harness<'_, Option<App>>| {
+            let input = ui.input_mut();
+            std::mem::take(
+                &mut input
+                    .viewports
+                    .entry(egui::ViewportId::ROOT)
+                    .or_default()
+                    .events,
+            )
+        };
+        root(&mut ui);
+        let viewports = &mut ui.input_mut().viewports;
+        let window = viewports.entry(egui::ViewportId::ROOT).or_default();
+        window.events.push(egui::ViewportEvent::Close);
+        ui.step();
+        let sent = &ui.output().viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(sent.contains(&egui::ViewportCommand::CancelClose));
+        root(&mut ui);
+        ui.run_steps(3);
+        ui.get_by_label("A command from Windows' menu is still running");
+        ui.get_by_label("Close when done").click();
+        ui.run_steps(3);
+        ui.get_by_label("Close right now");
+        tx.send(MenuResult::Invoked(None)).unwrap();
+        let mut closed = false;
+        for _ in 0..3 {
+            ui.step();
+            let sent = &ui.output().viewport_output[&egui::ViewportId::ROOT].commands;
+            closed |= sent.contains(&egui::ViewportCommand::Close);
+        }
+        assert!(closed, "as the user asked for");
+    }
+
+    #[test]
+    fn commands_of_the_native_menu_stop_undo_from_reaching_further_back() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, Default::default(), None, 0, Vec::new());
+        let path = r"C:\x\older".into();
+        let older = OpOutcome {
+            records: vec![OpRecord::Created { path }],
+            ..Default::default()
+        };
+        let mut check = |result: Option<MenuResult>, stopped: bool| {
+            let id = app.undo.push("older".into(), &older);
+            assert!(id.is_some());
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            app.chrome.menus.native = Some(rx);
+            if let Some(result) = result.clone() {
+                tx.send(result).unwrap();
+            }
+            drop(tx);
+            pump(&mut app);
+            assert_eq!(app.undo.undo_id().is_none(), stopped, "{result:?}");
+        };
+        let invoked = |verb: &str| Some(MenuResult::Invoked(Some(verb.into())));
+        check(invoked("delete"), true);
+        check(invoked("Paste"), true);
+        check(invoked("7-zip.extract"), true);
+        check(Some(MenuResult::Invoked(None)), true);
+        check(None, true);
+        check(Some(MenuResult::Failed("x".into())), true);
+        check(invoked("Open"), false);
+        check(invoked("properties"), false);
+        check(Some(MenuResult::Dismissed), false);
     }
 }

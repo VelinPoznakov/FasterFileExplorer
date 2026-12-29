@@ -4,8 +4,8 @@ fn main() {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/app.ico")
             .set_manifest_file("assets/app.manifest")
-            .set("ProductName", "New File Explorer")
-            .set("FileDescription", "New File Explorer");
+            .set("ProductName", "Faster File Explorer")
+            .set("FileDescription", "Faster File Explorer");
         if let Err(e) = res.compile() {
             panic!("cannot compile the Windows resources (is the Windows SDK installed?): {e}");
         }

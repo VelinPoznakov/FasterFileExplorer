@@ -5,8 +5,7 @@ use super::widgets;
 use crate::Action;
 use crate::state::App;
 use eframe::egui::{
-    self, Id, Key, Modifiers, Popup, PopupCloseBehavior, Rect, Sense, Stroke, StrokeKind, TextEdit,
-    Ui,
+    self, Id, Key, Modifiers, Popup, PopupCloseBehavior, Rect, Sense, TextEdit, Ui,
     accesskit::Role,
     pos2,
     text::{CCursor, CCursorRange},
@@ -161,20 +160,13 @@ pub fn show(ui: &mut Ui, app: &mut App, rect: Rect) {
     let escape =
         ui.memory(|m| m.had_focus_last_frame(id)) && ui.input(|i| i.key_pressed(Key::Escape));
 
-    let line = if focused { t.accent } else { t.border };
-    ui.painter().rect(
-        rect,
-        t.radius(),
-        t.field,
-        Stroke::new(1.0, line),
-        StrokeKind::Inside,
-    );
+    super::nav::paint_field(ui, &t, rect, focused);
     icons::paint(
         ui.painter(),
-        pos2(rect.left() + 16.0, rect.center().y),
+        pos2(rect.left() + 21.0, rect.center().y),
         Icon::Search,
         13.0,
-        t.text_dim,
+        t.text_faint,
     );
 
     let mut search = std::mem::take(&mut app.chrome.search);
@@ -192,9 +184,9 @@ pub fn show(ui: &mut Ui, app: &mut App, rect: Rect) {
         search.cursor_to_end = false;
     }
     let has_text = !search.text.is_empty();
-    let right = if has_text { 28.0 } else { 6.0 };
+    let right = if has_text { 34.0 } else { 14.0 };
     let inner = Rect::from_min_max(
-        pos2(rect.left() + 30.0, rect.top() + 2.0),
+        pos2(rect.left() + 36.0, rect.top() + 2.0),
         pos2(rect.right() - right, rect.bottom() - 2.0),
     );
     let hint = match &loc {
@@ -210,7 +202,7 @@ pub fn show(ui: &mut Ui, app: &mut App, rect: Rect) {
         .margin(egui::Margin::ZERO)
         .align(egui::Align2::LEFT_CENTER)
         .desired_width(inner.width().max(1.0))
-        .hint_text(egui::RichText::new(hint).color(t.text_dim));
+        .hint_text(egui::RichText::new(hint).color(t.text_faint));
     let resp = ui.place(inner, field);
     resp.widget_info(|| egui::WidgetInfo::labeled(Role::SearchInput, true, "Search"));
     app.chrome.search = search;
@@ -220,11 +212,11 @@ pub fn show(ui: &mut Ui, app: &mut App, rect: Rect) {
     }
     if has_text {
         let r = Rect::from_center_size(
-            pos2(rect.right() - 15.0, rect.center().y),
+            pos2(rect.right() - 18.0, rect.center().y),
             egui::Vec2::splat(20.0),
         );
         let x = ui.interact(r, Id::unique("search-clear"), Sense::click());
-        widgets::paint_state(ui, &t, r, &x, false);
+        widgets::paint_round(ui, &t, r, &x, false);
         icons::paint(ui.painter(), r.center(), Icon::Close, 9.0, t.text_dim);
         widgets::describe(&x, Role::Button, "Clear search");
         if x.clicked() {
@@ -269,7 +261,9 @@ fn help(ui: &Ui, app: &mut App, t: &Theme, anchor: Rect, loc: &Location) {
     .show(|ui| {
         ui.set_width(320.0);
         if can_filter(loc) {
-            ui.checkbox(
+            widgets::check(
+                ui,
+                t,
                 &mut app.chrome.search.sub_folders,
                 "Search subfolders with Enter",
             );

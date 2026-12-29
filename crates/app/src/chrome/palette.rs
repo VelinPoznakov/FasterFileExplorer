@@ -579,11 +579,12 @@ pub fn show(ui: &Ui, app: &mut App) {
         vec2(0.0, (screen.height() * 0.1).min(80.0)),
     );
     let frame = egui::Frame::popup(ui.style())
-        .corner_radius(10)
-        .inner_margin(8);
+        .corner_radius(super::theme::DIALOG_RADIUS)
+        .inner_margin(10);
     let mut chosen: Option<Choice> = None;
     let modal = Modal::new(Id::unique("chrome-palette"))
         .area(area)
+        .backdrop_color(t.veil())
         .frame(frame)
         .show(&ctx, |ui| {
             ui.set_width(width);
@@ -632,11 +633,12 @@ pub fn show(ui: &Ui, app: &mut App) {
                 widgets::dim(ui, &t, "Nothing found");
             }
             p.picked = p.picked.min(count.saturating_sub(1));
-            let row = t.row_height.max(26.0) + 4.0;
+            let row = t.row_height.max(30.0);
             ui.spacing_mut().item_spacing.y = 0.0;
             let height = (screen.height() * 0.65).clamp(row * 2.0, 440.0);
             egui::ScrollArea::vertical()
                 .max_height(height)
+                .min_scrolled_height(height)
                 .auto_shrink([false, true])
                 .show_viewport(ui, |ui, view| {
                     let origin = ui.max_rect().min;
@@ -665,13 +667,15 @@ pub fn show(ui: &Ui, app: &mut App) {
                             &p.all[p.hits[n - usize::from(address)]]
                         };
                         let resp = ui.interact(rect, Id::unique(("palette-row", n)), Sense::CLICK);
-                        widgets::paint_state(ui, &t, rect, &resp, n == p.picked);
+                        let on = n == p.picked;
+                        widgets::paint_state(ui, &t, rect, &resp, on);
+                        let pick = |ink| if on { t.on_accent } else { ink };
                         icons::paint(
                             ui.painter(),
                             pos2(rect.left() + 18.0, rect.center().y),
                             c.icon,
                             15.0,
-                            t.text_dim,
+                            pick(t.accent_text),
                         );
                         let left = rect.left() + 38.0;
                         let used = widgets::line(
@@ -679,7 +683,7 @@ pub fn show(ui: &Ui, app: &mut App) {
                             pos2(left, rect.center().y),
                             &c.title,
                             widgets::body(ui),
-                            t.text,
+                            pick(t.text),
                             rect.width() - 60.0,
                         );
                         let room = rect.right() - 10.0 - (left + used + 16.0);
@@ -688,14 +692,14 @@ pub fn show(ui: &Ui, app: &mut App) {
                                 ui,
                                 &c.detail,
                                 widgets::small(ui),
-                                t.text_dim,
+                                pick(t.text_dim),
                                 room,
                             );
                             let at = pos2(
                                 rect.right() - 10.0 - g.size().x,
                                 rect.center().y - g.size().y / 2.0,
                             );
-                            ui.painter().galley(at, g, t.text_dim);
+                            ui.painter().galley(at, g, t.text);
                         }
                         widgets::describe(&resp, Role::ListBoxOption, &c.title);
                         if resp.clicked() || (enter && n == p.picked) {

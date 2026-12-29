@@ -30,6 +30,17 @@ pub struct Press {
     before: Selection,
 }
 
+impl Press {
+    /// The listing changed: follow the item. `None` if it is gone.
+    pub fn remap(mut self, map: &dyn Fn(u32) -> Option<u32>) -> Option<Self> {
+        if let Some(idx) = self.idx {
+            self.idx = Some(map(idx)?);
+        }
+        self.before.remap(map);
+        Some(self)
+    }
+}
+
 pub struct Marquee {
     origin: (f64, f64),
     pub base: Selection,
@@ -115,7 +126,7 @@ pub fn pointer(v: &mut View, ui: &Ui, resp: &egui::Response, f: &Frame) -> Optio
             drag(v, ui, f, at, mods);
         }
         if released && let Some(p) = v.pane.inner.press.take_if(|p| !p.dragging) {
-            click(v, ui, f, &p, at, mods, resp.double_clicked(), time);
+            click(v, ui, &p, mods, resp.double_clicked(), time);
         }
         if resp.secondary_clicked() {
             context_menu(v, ui, f, at, mods.shift);
@@ -152,8 +163,7 @@ fn press(v: &mut View, ui: &Ui, f: &Frame, at: Pos2, mods: Modifiers) {
     let probe = probe(v, ui, f, at);
     let content = f.layout.to_content(at, f.origin, f.offset);
     let inner = &mut v.pane.inner;
-    inner.rename_wait = None;
-    inner.select_after = None;
+    inner.new_selection();
     inner.marquee = None;
     let mut p = Press {
         at,
@@ -338,21 +348,11 @@ pub fn auto_scroll(pane: &mut Pane, ui: &Ui, f: &Frame, at: Pos2, inset: f32) {
     }
 }
 
-#[expect(clippy::too_many_arguments)]
-fn click(
-    v: &mut View,
-    ui: &Ui,
-    f: &Frame,
-    p: &Press,
-    at: Pos2,
-    mods: Modifiers,
-    double: bool,
-    time: f64,
-) {
+fn click(v: &mut View, ui: &Ui, p: &Press, mods: Modifiers, double: bool, time: f64) {
+    let before = std::mem::replace(&mut v.pane.inner.clicked, p.idx);
     let Some(idx) = p.idx else { return };
-    if probe(v, ui, f, at).idx != Some(idx) {
-        return;
-    }
+    let double = double && before == Some(idx);
+    // The item counts that was pressed, even if a refresh has moved it away from under the pointer since.
     if mods.shift {
         return;
     }
@@ -385,6 +385,7 @@ fn slow_click_rename(v: &mut View, ui: &Ui, time: f64) {
         v.pane.inner.rename_wait = None;
     } else if time >= at {
         v.pane.inner.rename_wait = None;
+        v.pane.inner.user_moved();
         rename::begin(v.pane, idx);
     } else {
         ui.ctx().request_repaint_after_secs((at - time) as f32);
@@ -394,9 +395,15 @@ fn slow_click_rename(v: &mut View, ui: &Ui, time: f64) {
 fn context_menu(v: &mut View, ui: &Ui, f: &Frame, at: Pos2, extended: bool) {
     let probe = probe(v, ui, f, at);
     match probe.idx {
-        Some(idx) if !v.pane.selection.contains(idx) => v.pane.selection.select_only(idx),
-        Some(idx) => v.pane.selection.focus = Some(idx),
-        None => v.pane.selection.clear(),
+        Some(idx) if v.pane.selection.contains(idx) => v.pane.selection.focus = Some(idx),
+        Some(idx) => {
+            v.pane.inner.new_selection();
+            v.pane.selection.select_only(idx);
+        }
+        None => {
+            v.pane.inner.new_selection();
+            v.pane.selection.clear();
+        }
     }
     recount(v.pane);
     v.pane.inner.rename_wait = None;
@@ -563,8 +570,7 @@ fn go_to(pane: &mut Pane, idx: u32, mods: Modifiers) {
         sel.select_only(idx);
     }
     pane.inner.reveal = Some(idx);
-    pane.inner.rename_wait = None;
-    pane.inner.select_after = None;
+    pane.inner.new_selection();
     recount(pane);
 }
 
@@ -583,6 +589,7 @@ fn command_key(v: &mut View, f: &Frame, key: Key, mods: Modifiers, time: f64) {
             let Some(idx) = v.pane.selection.focus else {
                 return;
             };
+            v.pane.inner.new_selection();
             if mods.command {
                 v.pane.selection.toggle(idx);
             } else if !v.pane.selection.contains(idx) {

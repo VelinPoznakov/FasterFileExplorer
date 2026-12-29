@@ -30,6 +30,8 @@ pub enum Action {
     OpenTerminal,
     Properties,
     Cut,
+    /// After `ConfirmPartial`.
+    CutConfirmed(Vec<PathBuf>),
     Copy,
     /// Paste into the current folder.
     Paste,
@@ -39,14 +41,21 @@ pub enum Action {
     CopyTo(PathBuf),
     MoveTo(PathBuf),
     /// Items dropped on a folder.
-    Drop { paths: Vec<PathBuf>, dest: PathBuf, action: DropAction },
+    Drop {
+        paths: Vec<PathBuf>,
+        dest: PathBuf,
+        action: DropAction,
+    },
     Duplicate,
     /// Recycle; asks first if settings say so.
     Delete,
     /// Always asks.
     DeletePermanently,
     /// After confirmation.
-    DeleteConfirmed { paths: Vec<PathBuf>, permanent: bool },
+    DeleteConfirmed {
+        paths: Vec<PathBuf>,
+        permanent: bool,
+    },
     NewFolder,
     /// (default name) e.g. "New Text Document.txt"
     NewFile(String),
@@ -62,9 +71,18 @@ pub enum Action {
     /// After confirmation.
     EmptyRecycleBinConfirmed,
     Undo,
+    /// Undo this operation (`UndoEntry::id`), but only if it is still the newest one.
+    UndoOperation(u64),
+    /// Answer to `ConfirmUndo`.
+    UndoConfirmed(bool),
+    /// Show a temporary folder in which the user has left files.
+    ShowKept(PathBuf),
     Redo,
     /// Start a raw request with an undo label.
-    RunOp { label: String, request: OpRequest },
+    RunOp {
+        label: String,
+        request: OpRequest,
+    },
     SelectAll,
     SelectNone,
     InvertSelection,
@@ -85,7 +103,13 @@ pub enum Action {
     ToggleDualPane,
     SwitchPane,
     /// Fired by `panes` when an operation finished (toast etc. shown by `chrome`).
-    OpFinished { label: String, outcome: OpOutcome, was_undo: bool },
+    OpFinished {
+        label: String,
+        outcome: OpOutcome,
+        was_undo: bool,
+        /// Id for `UndoOperation`, if this can be undone.
+        undo: Option<u64>,
+    },
 
     // ---- handled by `chrome` ----
     NewTab,
@@ -95,7 +119,10 @@ pub enum Action {
     ActivateTab(usize),
     NextTab,
     PrevTab,
-    MoveTab { from: usize, to: usize },
+    MoveTab {
+        from: usize,
+        to: usize,
+    },
     DuplicateTab(usize),
     NewWindow,
     CloseWindow,
@@ -105,12 +132,40 @@ pub enum Action {
     ShowSettings,
     ShowShortcuts,
     ShowBulkRename,
-    ConfirmDelete { paths: Vec<PathBuf>, permanent: bool },
+    ConfirmDelete {
+        paths: Vec<PathBuf>,
+        permanent: bool,
+    },
     ConfirmEmptyRecycleBin,
+    /// Everything was selected while the list was still growing: may `then` be done with the `count` items found so far?
+    ConfirmPartial {
+        verb: String,
+        count: usize,
+        then: Box<Action>,
+    },
+    /// A message with a button.
+    Offer {
+        text: String,
+        button: String,
+        action: Box<Action>,
+    },
+    /// Items have changed since the operation that is to be undone (or redone). Answer with `UndoConfirmed`.
+    ConfirmUndo {
+        label: String,
+        redo: bool,
+        changed: Vec<PathBuf>,
+    },
     /// Our instant context menu at the pointer, for the current selection or the folder background.
-    ContextMenu { pos: eframe::egui::Pos2, background: bool },
+    ContextMenu {
+        pos: eframe::egui::Pos2,
+        background: bool,
+    },
     /// The native Windows menu with third-party entries.
-    NativeMenu { pos: eframe::egui::Pos2, background: bool, extended: bool },
+    NativeMenu {
+        pos: eframe::egui::Pos2,
+        background: bool,
+        extended: bool,
+    },
     TogglePin(PathBuf),
     SetSidePane(SidePane),
     ToggleSidebar,
@@ -124,5 +179,8 @@ pub enum Action {
     Eject(PathBuf),
     OpenInExplorer(String),
     Zoom(f32),
-    Toast { text: String, error: bool },
+    Toast {
+        text: String,
+        error: bool,
+    },
 }

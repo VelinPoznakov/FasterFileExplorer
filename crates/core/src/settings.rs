@@ -1,3 +1,7 @@
+mod shared;
+
+pub use shared::Origin;
+
 use crate::Location;
 use crate::location::{same_path, storage_key};
 use crate::view::{Column, GroupBy, SortSpec, ViewMode};
@@ -60,6 +64,8 @@ impl Default for FolderView {
 #[serde(default)]
 pub struct Settings {
     pub theme: ThemeChoice,
+    /// Accent colour of Windows instead of our own blue.
+    pub use_system_accent: bool,
     pub start_with: StartWith,
     pub show_hidden: bool,
     pub show_system: bool,
@@ -86,12 +92,16 @@ pub struct Settings {
     pub last_session: Vec<Location>,
     /// x, y, w, h, maximized
     pub window: Option<(f32, f32, f32, f32, bool)>,
+    /// Maintained by `load` and `save`.
+    #[serde(skip)]
+    pub origin: Origin,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: ThemeChoice::System,
+            use_system_accent: false,
             start_with: StartWith::Home,
             show_hidden: false,
             show_system: false,
@@ -117,6 +127,7 @@ impl Default for Settings {
             recent_folders: Vec::new(),
             last_session: Vec::new(),
             window: None,
+            origin: Origin::default(),
         }
     }
 }
@@ -124,20 +135,24 @@ impl Default for Settings {
 impl Settings {
     /// Missing file -> defaults. Corrupt file -> kept aside as `<file>.bad`, defaults returned. Unknown fields ignored;
     /// one invalid field must not reset the others.
+    /// A file that can't be read (locked by another program) also yields defaults, after some patience; `save` will not
+    /// write these over it.
     pub fn load(file: &Path) -> Self {
-        // An unreadable file (locked, access denied) is not corrupt: leave it alone.
-        let Ok(bytes) = std::fs::read(file) else {
-            return Self::default();
+        let content = shared::read(file);
+        let unread = content.is_err();
+        let mut settings = match content {
+            Ok(Some(bytes)) => match shared::parse(&bytes) {
+                Some(fields) => Self::from_fields(fields),
+                None => {
+                    // Best effort: with or without the backup, the program has to start.
+                    let _ = std::fs::rename(file, with_suffix(file, ".bad"));
+                    Self::default()
+                }
+            },
+            Ok(None) | Err(_) => Self::default(),
         };
-        let json = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
-        match serde_json::from_slice(json) {
-            Ok(Value::Object(fields)) => Self::from_fields(fields),
-            _ => {
-                // Best effort: with or without the backup, the program has to start.
-                let _ = std::fs::rename(file, with_suffix(file, ".bad"));
-                Self::default()
-            }
-        }
+        settings.origin = Origin::of(&settings, unread);
+        settings
     }
 
     fn from_fields(fields: Map<String, Value>) -> Self {
@@ -190,24 +205,42 @@ impl Settings {
     }
 
     /// Atomic: write a temp file next to it, flush, then rename over.
+    /// Settings that came from `load` don't replace the file: what has changed in them since is brought into the file as it
+    /// is now, item by item for pins, recent folders and folder views. Other windows may have saved in between. Fails, and
+    /// leaves the file alone, while it can't be read.
     pub fn save(&self, file: &Path) -> io::Result<()> {
-        static COUNTER: AtomicU32 = AtomicU32::new(0);
-        let json = serde_json::to_vec_pretty(self)
-            .or_else(|_| serde_json::to_vec_pretty(&self.without_broken_paths()))?;
         if let Some(dir) = file.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let unique = format!(
-            ".{}-{}.tmp",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        );
-        let temp = with_suffix(file, &unique);
-        let result = write_synced(&temp, &json).and_then(|()| replace_file(&temp, file));
-        if result.is_err() {
-            let _ = std::fs::remove_file(&temp);
+        let Some(origin) = &self.origin.agreed else {
+            let _turn = shared::take_turn(file);
+            return write(
+                file,
+                &serde_json::to_vec_pretty(&self.without_broken_paths())?,
+            );
+        };
+        let mine = self.without_broken_paths();
+        let mut base = origin.lock();
+        let _turn = shared::take_turn(file);
+        let found = shared::read(file)?;
+        let fields = found.as_deref().and_then(shared::parse);
+        if found.is_some() && fields.is_none() {
+            let _ = std::fs::rename(file, with_suffix(file, ".bad"));
         }
-        result
+        let json = match fields {
+            Some(fields) => serde_json::to_vec_pretty(&shared::merge(
+                &base.without_broken_paths(),
+                &mine,
+                fields,
+            )?),
+            None => serde_json::to_vec_pretty(&mine),
+        }?;
+        write(file, &json)?;
+        *base = Self {
+            origin: Origin::default(),
+            ..mine
+        };
+        Ok(())
     }
 
     /// JSON cannot hold paths that are not valid Unicode; one of those must not prevent saving everything else.
@@ -284,6 +317,17 @@ fn with_suffix(file: &Path, suffix: &str) -> PathBuf {
     let mut name = file.as_os_str().to_owned();
     name.push(suffix);
     name.into()
+}
+
+fn write(file: &Path, json: &[u8]) -> io::Result<()> {
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp = with_suffix(file, &format!(".{}-{count}.tmp", std::process::id()));
+    let result = write_synced(&temp, json).and_then(|()| replace_file(&temp, file));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
 }
 
 fn write_synced(file: &Path, bytes: &[u8]) -> io::Result<()> {

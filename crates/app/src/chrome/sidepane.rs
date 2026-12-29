@@ -1,9 +1,13 @@
 //! Preview and details pane on the right.
-use super::icons::{self, Icon};
-use super::theme::{Theme, medium};
+use super::fonts::medium;
+use super::icons::Icon;
+use super::theme::Theme;
 use super::widgets::{self, IconButton};
 use super::worker::{Job, Poll};
 use crate::Action;
+use crate::kinds;
+use crate::panes;
+use crate::pictures::Pic;
 use crate::state::App;
 use eframe::egui::{self, Rect, Sense, Ui, pos2, vec2};
 use fx_core::entry::{
@@ -13,8 +17,8 @@ use fx_core::entry::{
 use fx_core::settings::SidePane;
 use fx_core::{Entry, FileKind, Location, format};
 use fx_fs::size::DirSize;
-use fx_shell::images::{ImageKey, has_own_icon};
-use fx_shell::system::{format_time, type_name};
+use fx_shell::images::ImageKey;
+use fx_shell::system::format_time;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -197,8 +201,8 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     }
     let t = app.chrome.theme;
     let frame = egui::Frame::new()
-        .fill(t.surface)
-        .inner_margin(egui::Margin::symmetric(12, 8));
+        .fill(t.bg)
+        .inner_margin(egui::Margin::symmetric(14, 10));
     egui::Panel::right("chrome-side-pane")
         .resizable(true)
         .default_size(300.0)
@@ -310,30 +314,17 @@ fn several(ui: &mut Ui, app: &App, t: &Theme) {
     table(ui, t, &rows);
 }
 
-fn icon_key(entry: &Entry, path: &Path, px: u32) -> ImageKey {
-    if entry.is_dir() || has_own_icon(&entry.ext().to_lowercase()) {
-        ImageKey::Item {
-            path: path.to_path_buf(),
-            px,
-        }
-    } else {
-        ImageKey::Ext {
-            ext: entry.ext().to_lowercase(),
-            px,
-        }
-    }
-}
-
-fn fallback_glyph(entry: &Entry) -> Icon {
-    if entry.is_dir() {
-        Icon::Folder
-    } else {
-        Icon::Document
+/// Our picture for an item; `None` as path = inside an archive.
+fn picture_of(app: &App, entry: &Entry, path: Option<&Path>) -> Pic {
+    match path {
+        _ if !entry.is_dir() => kinds::picture(entry.ext()),
+        Some(p) => super::tabs::folder_pic(app, p),
+        None => Pic::Folder,
     }
 }
 
 fn kind_text(entry: &Entry) -> String {
-    type_name(&entry.ext().to_lowercase(), entry.is_dir())
+    kinds::name(entry.ext(), entry.is_dir())
 }
 
 /// Big icon, name and type.
@@ -342,23 +333,17 @@ fn header(ui: &mut Ui, app: &mut App, t: &Theme, entry: &Entry, path: Option<&Pa
     let side = 96.0;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), side), Sense::hover());
     let rect = Rect::from_center_size(rect.center(), egui::Vec2::splat(side));
-    let px = widgets::px(ui, side);
-    let key = match path {
-        Some(p) => icon_key(entry, p, px),
-        None if entry.is_dir() => ImageKey::Folder { px },
-        None => ImageKey::Ext {
-            ext: entry.ext().to_lowercase(),
-            px,
-        },
-    };
-    widgets::image(
-        ui,
-        &mut app.images,
-        rect,
-        &key,
-        fallback_glyph(entry),
-        t.text_dim,
-    );
+    let ours = picture_of(app, entry, path);
+    match path.filter(|_| !entry.is_dir() && kinds::has_own_icon(entry.ext())) {
+        Some(path) => {
+            let key = ImageKey::Item {
+                path: path.to_path_buf(),
+                px: widgets::px(ui, side),
+            };
+            widgets::file_image(ui, &mut app.images, rect, &key, ours);
+        }
+        None => widgets::picture(ui, &mut app.images, rect, ours),
+    }
     ui.add_space(6.0);
     name_block(ui, t, entry);
 }
@@ -383,7 +368,7 @@ fn preview(ui: &mut Ui, app: &mut App, t: &Theme, entry: &Entry, path: &Path) {
             truncated,
             encoding,
         }) => text(ui, t, entry, lines, *truncated, encoding),
-        Some(Loaded::Zip { items, more }) => zip(ui, t, entry, items, *more),
+        Some(Loaded::Zip { items, more }) => zip(ui, app, t, entry, items, *more),
         Some(Loaded::Failed(e)) => {
             header(ui, app, t, entry, Some(path));
             widgets::dim(ui, t, format!("No preview: {e}"));
@@ -391,7 +376,7 @@ fn preview(ui: &mut Ui, app: &mut App, t: &Theme, entry: &Entry, path: &Path) {
         Some(Loaded::Plain) => summary(ui, app, t, entry, path, &state),
         None if state.content_job.is_some() => {
             ui.add_space(24.0);
-            ui.vertical_centered(|ui| ui.spinner());
+            ui.vertical_centered(|ui| widgets::spinner(ui, t));
         }
         // Not settled yet: showing the summary now would make it flash by before the picture.
         None if !state.started && !entry.is_dir() => {}
@@ -423,7 +408,7 @@ fn picture(ui: &mut Ui, app: &mut App, t: &Theme, entry: &Entry, path: &Path) ->
     match app.images.get(&key) {
         None => {
             ui.add_space(24.0);
-            ui.vertical_centered(|ui| ui.spinner());
+            ui.vertical_centered(|ui| widgets::spinner(ui, t));
             true
         }
         Some(None) => false,
@@ -431,7 +416,8 @@ fn picture(ui: &mut Ui, app: &mut App, t: &Theme, entry: &Entry, path: &Path) ->
             let size = tex.resolution_vec2();
             let scale = (width / size.x).min(height / size.y).min(1.0);
             let (rect, _) = ui.allocate_exact_size(vec2(width, size.y * scale), Sense::hover());
-            widgets::draw_texture(ui, &tex, rect);
+            let shown = app.images.fade_in(&key, ui.ctx());
+            panes::thumbnail(ui.painter(), &tex, rect, shown, t);
             ui.add_space(8.0);
             name_block(ui, t, entry);
             table(ui, t, &basic_rows(entry));
@@ -487,7 +473,14 @@ fn text(ui: &mut Ui, t: &Theme, entry: &Entry, lines: &[String], truncated: bool
         });
 }
 
-fn zip(ui: &mut Ui, t: &Theme, entry: &Entry, items: &[(String, bool, u64)], more: usize) {
+fn zip(
+    ui: &mut Ui,
+    app: &mut App,
+    t: &Theme,
+    entry: &Entry,
+    items: &[(String, bool, u64)],
+    more: usize,
+) {
     ui.add(egui::Label::new(egui::RichText::new(&*entry.name).font(medium(13.0))).truncate());
     let total = items.len() + more;
     widgets::dim(
@@ -519,16 +512,19 @@ fn zip(ui: &mut Ui, t: &Theme, entry: &Entry, items: &[(String, bool, u64)], mor
                     );
                     continue;
                 };
-                icons::paint(
-                    ui.painter(),
+                let icon = Rect::from_center_size(
                     pos2(rect.left() + 9.0, rect.center().y),
-                    if *dir { Icon::Folder } else { Icon::Document },
-                    14.0,
-                    t.text_dim,
+                    egui::Vec2::splat(18.0),
                 );
+                let ext = Path::new(name).extension().unwrap_or_default();
+                let pic = match dir {
+                    true => Pic::Folder,
+                    false => kinds::picture(&ext.to_string_lossy()),
+                };
+                widgets::picture(ui, &mut app.images, icon, pic);
                 widgets::line(
                     ui,
-                    pos2(rect.left() + 24.0, rect.center().y),
+                    pos2(rect.left() + 26.0, rect.center().y),
                     name,
                     widgets::body(ui),
                     t.text,
@@ -571,39 +567,47 @@ fn basic_rows(entry: &Entry) -> Vec<(&'static str, String)> {
     rows
 }
 
-fn folder_rows(state: &SideState) -> Vec<(&'static str, String)> {
-    let mut rows = Vec::new();
-    match &state.folder {
-        Some(Ok(info)) => rows.push((
-            "Contains",
-            format!(
-                "{} files, {} folders",
-                format::count(info.files),
-                format::count(info.folders)
-            ),
-        )),
-        Some(Err(e)) => rows.push(("Contains", e.clone())),
-        None => {}
+/// Always the same rows for a folder, so that nothing below them moves when the numbers arrive.
+fn folder_rows(entry: &Entry, state: &SideState) -> Vec<(&'static str, String)> {
+    if !entry.is_dir() || entry.is_link() || entry.is_cloud_only() {
+        return Vec::new();
     }
-    if let Some(s) = &state.size {
-        let mut text = format!(
-            "{} in {}",
-            format::size(s.bytes),
-            super::statusbar::plural(s.files as usize, "file", "files")
-        );
-        if s.inaccessible > 0 {
-            text.push_str(" (some folders are not accessible)");
+    let unknown = |running: bool| {
+        if running || !state.started {
+            "Calculating..."
+        } else {
+            "Unknown"
         }
-        rows.push(("Total size", text));
-    } else if state.size_job.is_some() {
-        rows.push(("Total size", "Calculating...".into()));
-    }
-    rows
+        .to_owned()
+    };
+    let contains = match &state.folder {
+        Some(Ok(info)) => format!(
+            "{} files, {} folders",
+            format::count(info.files),
+            format::count(info.folders)
+        ),
+        Some(Err(e)) => e.clone(),
+        None => unknown(state.folder_job.is_some()),
+    };
+    let size = match &state.size {
+        Some(s) => format!(
+            "{} in {}{}",
+            format::size(s.bytes),
+            super::statusbar::plural(s.files as usize, "file", "files"),
+            if s.inaccessible > 0 {
+                " (incomplete)"
+            } else {
+                ""
+            }
+        ),
+        None => unknown(state.size_job.is_some()),
+    };
+    vec![("Contains", contains), ("Total size", size)]
 }
 
 fn summary(ui: &mut Ui, app: &mut App, t: &Theme, entry: &Entry, path: &Path, state: &SideState) {
     header(ui, app, t, entry, Some(path));
-    let mut rows = folder_rows(state);
+    let mut rows = folder_rows(entry, state);
     rows.extend(basic_rows(entry));
     if entry.is_cloud_only() {
         rows.push(("Availability", "Only in the cloud".into()));
@@ -639,15 +643,7 @@ fn details(ui: &mut Ui, app: &mut App, t: &Theme, entry: &Entry, path: &Path) {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             header(ui, app, t, entry, Some(path));
-            let mut rows = vec![("Type", kind_text(entry))];
-            rows.extend(folder_rows(&app.chrome.side));
-            rows.extend(basic_rows(entry));
-            rows.push(("Attributes", attributes(entry)));
-            if entry.is_cloud_only() {
-                rows.push(("Availability", "Only in the cloud".into()));
-            }
-            table(ui, t, &rows);
-            ui.add_space(6.0);
+            // Buttons come before everything that is still being calculated: they never move.
             ui.horizontal(|ui| {
                 widgets::dim(ui, t, "Path");
                 if IconButton::new(Icon::Copy, "Copy path")
@@ -667,10 +663,19 @@ fn details(ui: &mut Ui, app: &mut App, t: &Theme, entry: &Entry, path: &Path) {
                     .wrap()
                     .selectable(true),
             );
-            ui.add_space(10.0);
+            ui.add_space(6.0);
             if widgets::plain_button(ui, "Properties", true).clicked() {
                 app.push(Action::Properties);
             }
+            ui.add_space(8.0);
+            let mut rows = vec![("Kind", kind_text(entry))];
+            rows.extend(basic_rows(entry));
+            rows.push(("Attributes", attributes(entry)));
+            if entry.is_cloud_only() {
+                rows.push(("Availability", "Only in the cloud".into()));
+            }
+            rows.extend(folder_rows(entry, &app.chrome.side));
+            table(ui, t, &rows);
         });
 }
 

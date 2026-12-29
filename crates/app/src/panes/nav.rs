@@ -37,6 +37,7 @@ fn enter(ctx: &egui::Context, app: &mut App, id: u64) {
     if let Some(pane) = find_in(&mut app.tabs, id) {
         pane.folder_view = initial_view(&app.settings, pane.history.current());
         pane.filter.clear();
+        pane.inner.kept = None;
         sync::start_load(ctx, &app.settings, pane);
     }
 }
@@ -120,7 +121,7 @@ fn child_towards(to: &Location, from: &Location) -> Option<std::ffi::OsString> {
                 return None;
             }
         }
-        parts.next().map(|c| merge::key(c.as_os_str()))
+        parts.next().map(|c| c.as_os_str().to_owned())
     };
     match (to, from) {
         (Location::Folder(to), Location::Folder(from)) => below(to, from),
@@ -138,7 +139,7 @@ fn child_towards(to: &Location, from: &Location) -> Option<std::ffi::OsString> {
                 from.strip_prefix(to.as_str())?.strip_prefix('/')?
             };
             let first = rest.split('/').next().filter(|s| !s.is_empty())?;
-            Some(merge::key(first.as_ref()))
+            Some(first.into())
         }
         _ => None,
     }
@@ -157,13 +158,13 @@ mod tests {
         };
         assert_eq!(
             child_towards(&f(r"C:\"), &f(r"c:\Users\me")),
-            Some("USERS".into())
+            Some("Users".into())
         );
         assert_eq!(child_towards(&f(r"C:\Users"), &f(r"C:\Windows")), None);
         assert_eq!(child_towards(&f(r"C:\Users"), &f(r"C:\Users")), None);
-        assert_eq!(child_towards(&f(r"C:\x"), &a("b")), Some("A.ZIP".into()));
-        assert_eq!(child_towards(&a(""), &a("b/c")), Some("B".into()));
-        assert_eq!(child_towards(&a("b"), &a("b/c/d")), Some("C".into()));
+        assert_eq!(child_towards(&f(r"C:\x"), &a("b")), Some("a.zip".into()));
+        assert_eq!(child_towards(&a(""), &a("b/c")), Some("b".into()));
+        assert_eq!(child_towards(&a("b"), &a("b/c/d")), Some("c".into()));
         assert_eq!(child_towards(&a("b"), &a("bc")), None);
     }
 }

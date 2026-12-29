@@ -1,8 +1,10 @@
 //! Tab strip and everything that opens, closes and moves tabs.
+use super::fonts::medium;
 use super::icons::{self, Icon};
-use super::theme::{Theme, medium};
+use super::theme::Theme;
 use super::widgets::{self, IconButton, MenuItem, menu_separator};
-use crate::state::{App, Tab};
+use crate::pictures::Pic;
+use crate::state::{App, Tab, special_key};
 use crate::{Action, panes};
 use eframe::egui::{
     self, Id, Popup, Rect, Sense, Stroke, Ui, ViewportCommand, accesskit::Role, pos2, vec2,
@@ -10,12 +12,12 @@ use eframe::egui::{
 use fx_core::Location;
 use fx_core::history::History;
 use fx_core::settings::StartWith;
-use fx_shell::images::ImageKey;
 use std::time::Duration;
 
 const MAX_CLOSED: usize = 25;
 const MIN_WIDTH: f32 = 96.0;
-const MAX_WIDTH: f32 = 236.0;
+const MAX_WIDTH: f32 = 190.0;
+const GAP: f32 = 6.0;
 /// Files dragged over a tab for this long bring it to the front.
 const DRAG_SWITCH: Duration = Duration::from_millis(500);
 
@@ -36,11 +38,11 @@ pub struct TabStrip {
 
 pub fn show(ui: &mut Ui, app: &mut App) {
     let t = app.chrome.theme;
-    let height = if app.settings.compact { 32.0 } else { 38.0 };
+    let height = if app.settings.compact { 36.0 } else { 42.0 };
     let frame = egui::Frame::new().fill(t.bg).inner_margin(egui::Margin {
-        left: 6,
-        right: 6,
-        top: 4,
+        left: 12,
+        right: 12,
+        top: 6,
         bottom: 0,
     });
     egui::Panel::top("chrome-tabs")
@@ -55,11 +57,13 @@ pub fn show(ui: &mut Ui, app: &mut App) {
                 app.push(Action::NewTab);
             }
             ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.spacing_mut().item_spacing.x = GAP;
+                super::sidebar::toggle_button(ui, app, &t);
                 let count = app.tabs.len() as f32;
-                let room = (ui.available_width() - 36.0).max(40.0);
-                let width = ((room - (count - 1.0) * 2.0) / count).clamp(MIN_WIDTH, MAX_WIDTH);
-                let total = width * count + (count - 1.0) * 2.0;
+                let gaps = (count - 1.0) * GAP;
+                let room = (ui.available_width() - 30.0 - GAP).max(40.0);
+                let width = ((room - gaps) / count).clamp(MIN_WIDTH, MAX_WIDTH);
+                let total = width * count + gaps;
                 let mut style = (**ui.style()).clone();
                 style.always_scroll_the_only_direction = true;
                 ui.set_style(style);
@@ -77,7 +81,7 @@ pub fn show(ui: &mut Ui, app: &mut App) {
                     });
                 let add = IconButton::new(Icon::Add, "New tab")
                     .shortcut("Ctrl+T")
-                    .size(28.0)
+                    .size(30.0)
                     .show(ui, &t);
                 if add.clicked() {
                     app.push(Action::NewTab);
@@ -86,22 +90,23 @@ pub fn show(ui: &mut Ui, app: &mut App) {
         });
 }
 
-/// What represents a location in tabs, menus and the palette.
-pub fn location_image(loc: &Location, px: u32) -> Option<ImageKey> {
+/// Picture of a location; a search has none.
+pub fn location_pic(app: &App, loc: &Location) -> Option<Pic> {
     Some(match loc {
-        Location::ThisPc => ImageKey::ThisPc { px },
-        Location::RecycleBin => ImageKey::RecycleBin { px, full: false },
-        Location::Network => ImageKey::Network { px },
-        Location::Folder(p) => ImageKey::Item {
-            path: p.clone(),
-            px,
-        },
-        Location::Archive { .. } => ImageKey::Ext {
-            ext: "zip".into(),
-            px,
-        },
-        Location::Home | Location::Search { .. } => return None,
+        Location::Home => Pic::Home,
+        Location::ThisPc => Pic::Computer,
+        Location::RecycleBin if app.chrome.places.bin.0 > 0 => Pic::RecycleFull,
+        Location::RecycleBin => Pic::RecycleEmpty,
+        Location::Network => Pic::Network,
+        Location::Folder(p) => folder_pic(app, p),
+        Location::Archive { .. } => Pic::Archive,
+        Location::Search { .. } => return None,
     })
+}
+
+pub fn folder_pic(app: &App, path: &std::path::Path) -> Pic {
+    let special = app.images.specials.get(&special_key(path));
+    special.copied().unwrap_or(Pic::Folder)
 }
 
 pub fn location_glyph(loc: &Location) -> Icon {
@@ -117,24 +122,19 @@ pub fn location_glyph(loc: &Location) -> Icon {
 }
 
 pub fn paint_location(ui: &Ui, app: &mut App, loc: &Location, rect: Rect) {
-    let t = app.chrome.theme;
-    let glyph = location_glyph(loc);
-    let key = match location_image(loc, widgets::px(ui, rect.height())) {
-        Some(ImageKey::RecycleBin { px, .. }) => Some(ImageKey::RecycleBin {
-            px,
-            full: app.chrome.places.bin.0 > 0,
-        }),
-        key => key,
-    };
-    match key {
-        Some(key) => widgets::image(ui, &mut app.images, rect, &key, glyph, t.accent),
-        None => icons::paint(
-            ui.painter(),
-            rect.center(),
-            glyph,
-            rect.height() * 0.95,
-            t.accent,
-        ),
+    match location_pic(app, loc) {
+        Some(pic) => widgets::picture(ui, &mut app.images, rect, pic),
+        None => {
+            let color = app.chrome.theme.accent_text;
+            let glyph = location_glyph(loc);
+            icons::paint(
+                ui.painter(),
+                rect.center(),
+                glyph,
+                rect.height() * 0.9,
+                color,
+            );
+        }
     }
 }
 
@@ -154,59 +154,41 @@ fn tab(ui: &mut Ui, app: &mut App, t: &Theme, i: usize, width: f32) {
     };
     let (rect, _) = ui.allocate_exact_size(vec2(width, ui.available_height()), Sense::hover());
     let resp = ui.interact(rect, Id::unique(("tab", id)), Sense::click_and_drag());
+    let rect = Rect::from_center_size(rect.center(), vec2(rect.width(), rect.height().min(30.0)));
     let close_rect = Rect::from_center_size(
-        pos2(rect.right() - 15.0, rect.center().y),
+        pos2(rect.right() - 16.0, rect.center().y),
         egui::Vec2::splat(20.0),
     );
 
     if ui.is_rect_visible(rect) {
-        let top = egui::CornerRadius {
-            nw: 8,
-            ne: 8,
-            sw: 0,
-            se: 0,
-        };
-        if active {
-            ui.painter().rect_filled(rect, top, t.panel);
-        } else if resp.contains_pointer() {
-            ui.painter().rect_filled(
-                rect.shrink2(vec2(0.0, 2.0)),
-                egui::CornerRadius::same(6),
-                t.hover,
-            );
-        } else if i + 1 != app.active_tab && i + 1 < app.tabs.len() {
-            ui.painter().vline(
-                rect.right() + 1.0,
-                rect.shrink(9.0).y_range(),
-                Stroke::new(1.0, t.border),
-            );
-        }
+        let hover = widgets::fade(ui, resp.id, resp.contains_pointer() && !active);
+        ui.painter()
+            .rect_filled(rect, t.radius(), t.tint().gamma_multiply(hover));
+        let on = widgets::fade(ui, resp.id.with("on"), active);
+        let fill = if t.dark { t.raised } else { t.field };
+        ui.painter()
+            .rect_filled(rect, t.radius(), fill.gamma_multiply(on));
         if resp.has_focus() {
             ui.painter().rect_stroke(
-                rect.shrink(1.0),
-                top,
-                Stroke::new(1.5, t.accent),
+                rect,
+                t.radius(),
+                Stroke::new(1.5, t.accent_text),
                 egui::StrokeKind::Inside,
             );
         }
         let icon = Rect::from_center_size(
-            pos2(rect.left() + 18.0, rect.center().y),
+            pos2(rect.left() + 21.0, rect.center().y),
             egui::Vec2::splat(16.0),
         );
         paint_location(ui, app, &loc, icon);
-        let font = if active {
-            medium(widgets::body(ui).size)
+        let (font, color) = if active {
+            (medium(widgets::body(ui).size), t.text)
         } else {
-            widgets::body(ui)
+            (widgets::body(ui), t.text_dim)
         };
-        widgets::line(
-            ui,
-            pos2(icon.right() + 8.0, rect.center().y),
-            &title,
-            font,
-            t.text,
-            close_rect.left() - icon.right() - 12.0,
-        );
+        let left = icon.right() + 8.0;
+        let room = close_rect.left() - left - 4.0;
+        widgets::line(ui, pos2(left, rect.center().y), &title, font, color, room);
     }
     widgets::describe_selected(&resp, Role::Tab, active, &format!("Tab {title}"));
 
@@ -214,7 +196,7 @@ fn tab(ui: &mut Ui, app: &mut App, t: &Theme, i: usize, width: f32) {
         let close = ui.interact(close_rect, Id::unique(("tab-close", id)), Sense::click());
         if close.hovered() {
             ui.painter()
-                .rect_filled(close_rect, t.radius(), t.hover_strong());
+                .rect_filled(close_rect, widgets::PILL, t.tint());
         }
         icons::paint(
             ui.painter(),
@@ -247,7 +229,7 @@ fn tab(ui: &mut Ui, app: &mut App, t: &Theme, i: usize, width: f32) {
         // Swap as soon as the pointer is inside a neighbour's place; the id moves along with the tab.
         if p.x < rect.left() && i > 0 {
             app.push(Action::MoveTab { from: i, to: i - 1 });
-        } else if p.x > rect.right() + 2.0 && i + 1 < app.tabs.len() {
+        } else if p.x > rect.right() + GAP && i + 1 < app.tabs.len() {
             app.push(Action::MoveTab { from: i, to: i + 1 });
         }
     }

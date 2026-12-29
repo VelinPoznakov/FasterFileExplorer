@@ -1,5 +1,7 @@
 use crate::Action;
-use crate::{chrome, panes};
+use crate::links::{Links, Target};
+use crate::pictures::{Pic, Pictures};
+use crate::{chrome, kinds, panes};
 use eframe::egui;
 use fx_core::history::History;
 use fx_core::ops::{OpHandle, Wake};
@@ -10,8 +12,9 @@ use fx_core::view::ViewModel;
 use fx_core::{Entry, Location};
 use fx_shell::images::{ImageKey, ImageLoader};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum LoadState {
@@ -48,7 +51,11 @@ impl Pane {
     /// Full path of an entry of this pane (physical path for Recycle Bin items).
     pub fn path_of(&self, idx: u32) -> Option<PathBuf> {
         let e = self.entries.get(idx as usize)?;
-        let dir = self.location().folder().map(PathBuf::from).unwrap_or_default();
+        let dir = self
+            .location()
+            .folder()
+            .map(PathBuf::from)
+            .unwrap_or_default();
         Some(e.path(&dir))
     }
     /// Selected paths in view order. Empty for archives (their items are not on disk).
@@ -56,7 +63,12 @@ impl Pane {
         if matches!(self.location(), Location::Archive { .. }) {
             return Vec::new();
         }
-        self.view.order.iter().filter(|&&i| self.selection.contains(i)).filter_map(|&i| self.path_of(i)).collect()
+        self.view
+            .order
+            .iter()
+            .filter(|&&i| self.selection.contains(i))
+            .filter_map(|&i| self.path_of(i))
+            .collect()
     }
     /// The single selected entry, if exactly one is selected.
     pub fn single_selected(&self) -> Option<(u32, &Entry)> {
@@ -88,28 +100,118 @@ impl Tab {
 pub struct RunningOp {
     pub label: String,
     pub handle: OpHandle,
-    pub started: std::time::Instant,
+    pub started: Instant,
     /// Undo/redo/normal bookkeeping, private to `panes`.
     pub inner: panes::OpInner,
 }
 
-/// Texture cache in front of the shell image loader. `get` never blocks.
+/// Folders with a picture of their own (Desktop, Downloads, drives, cloud folders...), by lower-cased path.
+pub type Specials = HashMap<String, Pic>;
+
+/// All images: our own pictures for kinds of files, folders and places; the shell only for thumbnails and for files that bring
+/// their own icon. `get` never blocks.
 pub struct ImageCache {
     loader: ImageLoader,
+    pictures: Pictures,
+    links: Links,
+    /// Set by `chrome` whenever drives or special folders change.
+    pub specials: Arc<Specials>,
     /// `None` = the shell has no image for this key.
     map: HashMap<ImageKey, (Option<egui::TextureHandle>, u64)>,
+    /// Thumbnails that arrived a moment ago.
+    born: HashMap<ImageKey, Instant>,
     bytes: usize,
     tick: u64,
+}
+
+/// Key of a path in `Specials`.
+pub fn special_key(path: &Path) -> String {
+    path.to_string_lossy().trim_end_matches('\\').to_lowercase()
 }
 
 impl ImageCache {
     const BUDGET: usize = 256 << 20;
 
-    pub fn new(wake: Wake) -> Self {
-        Self { loader: ImageLoader::new(wake), map: HashMap::new(), bytes: 0, tick: 0 }
+    pub fn new(ctx: &egui::Context, wake: Wake) -> Self {
+        Self {
+            loader: ImageLoader::new(wake.clone()),
+            pictures: Pictures::new(ctx, wake.clone()),
+            links: Links::new(wake),
+            specials: Arc::default(),
+            map: HashMap::new(),
+            born: HashMap::new(),
+            bytes: 0,
+            tick: 0,
+        }
+    }
+    /// One of our own pictures in the given size in physical pixels; `None` = ready in a moment.
+    pub fn picture(&mut self, pic: Pic, px: u32) -> Option<egui::TextureHandle> {
+        self.pictures.get(pic, px)
+    }
+    /// The same for the blue background of selected items.
+    pub fn picture_on_selection(&mut self, pic: Pic, px: u32) -> Option<egui::TextureHandle> {
+        self.pictures.outlined(pic, px)
+    }
+    /// 0..=1 while a thumbnail that has just arrived fades in.
+    pub fn fade_in(&self, key: &ImageKey, ctx: &egui::Context) -> f32 {
+        let time = ctx.global_style().animation_time;
+        let Some(born) = self.born.get(key).filter(|_| time > 0.0) else {
+            return 1.0;
+        };
+        let share = born.elapsed().as_secs_f32() / time;
+        if share < 1.0 {
+            ctx.request_repaint();
+        }
+        share.min(1.0)
+    }
+    /// What is drawn for a path of which only the name is known.
+    pub fn pic_of(&self, path: &Path) -> Pic {
+        if let Some(pic) = self.specials.get(&special_key(path)) {
+            return *pic;
+        }
+        match path.extension() {
+            Some(ext) => kinds::picture(&ext.to_string_lossy()),
+            None => Pic::Folder,
+        }
+    }
+    /// Our picture for a key, or `None` when the shell is to be asked.
+    fn own(&mut self, key: &ImageKey) -> Option<(Pic, u32)> {
+        Some(match key {
+            ImageKey::Ext { ext, px } => (kinds::picture(ext), *px),
+            ImageKey::Folder { px } => (Pic::Folder, *px),
+            ImageKey::ThisPc { px } => (Pic::Computer, *px),
+            ImageKey::Network { px } => (Pic::Network, *px),
+            ImageKey::RecycleBin { px, full: true } => (Pic::RecycleFull, *px),
+            ImageKey::RecycleBin { px, full: false } => (Pic::RecycleEmpty, *px),
+            ImageKey::Item { path, px } => {
+                let ext = path.extension().unwrap_or_default().to_string_lossy();
+                if ext.eq_ignore_ascii_case("lnk") {
+                    // Until the target is known, ours for a shortcut.
+                    let target = self.links.get(path).unwrap_or(Target::Other(Pic::App));
+                    return match target {
+                        Target::Program => None,
+                        Target::Other(pic) => Some((pic, *px)),
+                    };
+                }
+                if kinds::has_own_icon(&ext) {
+                    return None;
+                }
+                (self.pic_of(path), *px)
+            }
+            ImageKey::Thumb { .. } => return None,
+        })
     }
     /// Texture if ready; otherwise requests it. `Some(None)` = known to have no image; `None` = still loading.
     pub fn get(&mut self, key: &ImageKey) -> Option<Option<egui::TextureHandle>> {
+        if let ImageKey::Thumb { path, .. } = key {
+            let ext = path.extension().unwrap_or_default();
+            if !fx_shell::thumbnail::is_supported(&ext.to_string_lossy()) {
+                return Some(None);
+            }
+        }
+        if let Some((pic, px)) = self.own(key) {
+            return self.pictures.get(pic, px).map(Some);
+        }
         if let Some((tex, used)) = self.map.get_mut(key) {
             *used = self.tick;
             return Some(tex.clone());
@@ -122,7 +224,13 @@ impl ImageCache {
     }
     pub(crate) fn pump(&mut self, ctx: &egui::Context) {
         self.tick += 1;
+        self.pictures.begin_frame(ctx);
+        self.links.poll();
+        self.born.retain(|_, t| t.elapsed().as_millis() < 500);
         for (key, image) in self.loader.poll() {
+            if matches!(key, ImageKey::Thumb { .. }) {
+                self.born.insert(key.clone(), Instant::now());
+            }
             let tex = image.map(|im| {
                 self.bytes += im.rgba.len();
                 let size = [im.width as usize, im.height as usize];
@@ -183,13 +291,14 @@ impl App {
         hwnd: isize,
         args: Vec<std::ffi::OsString>,
     ) -> Self {
+        crate::native::keep_com_loaded();
         let wake = wake(ctx);
         let mut app = Self {
             ctx: ctx.clone(),
             hwnd,
-            images: ImageCache::new(wake),
+            images: ImageCache::new(ctx, wake),
             panes: panes::PanesState::new(ctx, hwnd),
-            chrome: chrome::ChromeState::new(ctx, &settings),
+            chrome: chrome::ChromeState::new(ctx, &settings, settings_file.as_deref()),
             settings,
             settings_file,
             tabs: Vec::new(),
@@ -217,7 +326,11 @@ impl App {
     /// Build a tab and start loading it.
     pub fn make_tab(&mut self, loc: Location) -> Tab {
         let pane = self.make_pane(loc);
-        Tab { id: self.new_id(), panes: vec![pane], active: 0 }
+        Tab {
+            id: self.new_id(),
+            panes: vec![pane],
+            active: 0,
+        }
     }
     pub fn make_pane(&mut self, loc: Location) -> Pane {
         let id = self.new_id();
