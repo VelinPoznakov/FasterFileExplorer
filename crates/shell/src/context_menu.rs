@@ -454,6 +454,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "uses the Windows shell"]
     fn item_menu() {
         let dir = tempfile::tempdir().unwrap();
         let files = ["a.txt", "b.txt"].map(|n| dir.path().join(n)).to_vec();
@@ -473,6 +474,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "uses the Windows shell"]
     fn background_menu() {
         let dir = tempfile::tempdir().unwrap();
         let (count, verbs, nested) = inspect(MenuTarget::Background(dir.path().into()), true);
@@ -481,6 +483,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "uses the Windows shell"]
     fn failures_are_reported() {
         let woken = Arc::new(AtomicU64::new(0));
         let wake: Wake = Arc::new({

@@ -668,6 +668,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "uses the Windows shell"]
     fn generic_icons() {
         for px in [16, 24, 48, 96, 256] {
             let folder = load(&ImageKey::Folder { px }).unwrap();
@@ -696,6 +697,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "uses the Windows shell"]
     fn places_and_items() {
         for key in [
             ImageKey::ThisPc { px: 32 },
@@ -726,6 +728,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "uses the Windows shell"]
     fn thumbnail_orientation_and_alpha() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t.bmp");
@@ -767,6 +770,7 @@ mod tests {
 
     /// Also when several threads ask at once for an icon that nobody has extracted before.
     #[test]
+    #[ignore = "uses the Windows shell"]
     fn customised_folders_always_show_their_icon() {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("custom");
@@ -803,6 +807,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "uses the Windows shell"]
     fn loader_dedupes_and_delivers() {
         let woken = Arc::new(AtomicUsize::new(0));
         let loader = ImageLoader::new({

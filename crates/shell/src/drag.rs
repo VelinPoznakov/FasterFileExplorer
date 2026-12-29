@@ -531,6 +531,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "uses the Windows shell"]
     fn target_protocol() {
         let _com = Apartment::ole();
         // SAFETY: an invisible window of a system class on this thread, destroyed below.

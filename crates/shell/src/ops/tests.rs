@@ -1,18 +1,37 @@
 use super::*;
 use crate::places::recycle_bin;
 use std::fs;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 /// Temp folder with a long, link-free path, as the shell reports paths.
-fn temp() -> (TempDir, PathBuf) {
+pub(super) fn temp() -> (TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let real = dir.path().canonicalize().unwrap();
     let path = PathBuf::from(real.to_str().unwrap().trim_start_matches(r"\\?\"));
     (dir, path)
 }
 
-fn run(req: OpRequest) -> OpOutcome {
+static WINDOWS_ALLOWED: AtomicBool = AtomicBool::new(false);
+
+/// Only for tests marked `#[ignore]`: lets this process use Windows' copy engine and the user's Recycle Bin.
+pub(super) fn allow_windows() {
+    WINDOWS_ALLOWED.store(true, Ordering::Relaxed);
+}
+/// Called by the engine before it does.
+pub(super) fn require_windows() {
+    assert!(
+        WINDOWS_ALLOWED.load(Ordering::Relaxed),
+        "this test must not use Windows' copy engine"
+    );
+}
+
+pub(super) fn quiet() -> Wake {
+    Arc::new(|| {})
+}
+
+pub(super) fn run(req: OpRequest) -> OpOutcome {
     let handle = start(req, 0, Arc::new(|| {}));
     let outcome = handle
         .outcome
@@ -24,23 +43,23 @@ fn run(req: OpRequest) -> OpOutcome {
     outcome
 }
 
-fn clean(req: OpRequest) -> Vec<OpRecord> {
+pub(super) fn clean(req: OpRequest) -> Vec<OpRecord> {
     let out = run(req);
     assert!(out.errors.is_empty() && !out.aborted, "{out:?}");
     out.records
 }
 
-fn write(path: &Path, text: &str) -> PathBuf {
+pub(super) fn write(path: &Path, text: &str) -> PathBuf {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, text).unwrap();
     path.to_owned()
 }
 
-fn read(path: impl AsRef<Path>) -> String {
+pub(super) fn read(path: impl AsRef<Path>) -> String {
     fs::read_to_string(path).unwrap()
 }
 
-fn copy(sources: &[&Path], dest: &Path, keep_both: bool) -> OpRequest {
+pub(super) fn copy(sources: &[&Path], dest: &Path, keep_both: bool) -> OpRequest {
     OpRequest::Copy {
         sources: sources.iter().map(|p| p.to_path_buf()).collect(),
         dest_dir: dest.into(),
@@ -48,7 +67,7 @@ fn copy(sources: &[&Path], dest: &Path, keep_both: bool) -> OpRequest {
     }
 }
 
-fn mv(sources: &[&Path], dest: &Path, keep_both: bool) -> OpRequest {
+pub(super) fn mv(sources: &[&Path], dest: &Path, keep_both: bool) -> OpRequest {
     OpRequest::Move {
         sources: sources.iter().map(|p| p.to_path_buf()).collect(),
         dest_dir: dest.into(),
@@ -217,7 +236,7 @@ fn rename(pairs: &[(&Path, &str)]) -> OpRequest {
     }
 }
 
-fn names(dir: &Path) -> Vec<String> {
+pub(super) fn names(dir: &Path) -> Vec<String> {
     let mut names: Vec<_> = fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -282,6 +301,7 @@ fn creates_without_overwriting() {
 }
 
 #[test]
+#[ignore = "uses the Windows shell"]
 fn shortcuts() {
     let (_t, d) = temp();
     let f = write(&d.join("ф.txt"), "f");
@@ -304,7 +324,7 @@ fn shortcuts() {
     }
 }
 
-fn bin_items_of(dir: &Path) -> Vec<PathBuf> {
+pub(super) fn bin_items_of(dir: &Path) -> Vec<PathBuf> {
     let bin = recycle_bin().unwrap();
     bin.into_iter()
         .filter_map(|e| e.recycle)
@@ -314,7 +334,9 @@ fn bin_items_of(dir: &Path) -> Vec<PathBuf> {
 }
 
 #[test]
+#[ignore = "uses the user's Recycle Bin"]
 fn recycle_restore_round_trip() {
+    allow_windows();
     let (_t, d) = temp();
     let f = write(&d.join("gone/f ü.txt"), "content");
     let dir = write(&d.join("dir/sub/x.txt"), "x")
@@ -385,21 +407,65 @@ fn permanent_delete() {
         permanent: true,
     });
     assert_eq!(records, [OpRecord::DeletedForever { path: dir.clone() }]);
-    assert!(!dir.exists() && keep.exists() && bin_items_of(&d).is_empty());
+    assert!(!dir.exists() && keep.exists());
+}
 
-    // Deleting from the bin also removes the description file.
-    let records = clean(OpRequest::Delete {
-        paths: vec![keep],
+/// A folder that looks like a Recycle Bin: (`$R` path, its `$I` file).
+fn fake_bin_item(d: &Path, number: u32, text: &str) -> (PathBuf, PathBuf) {
+    let bin = d.join(r"$Recycle.Bin\S-1-5-21-1");
+    let physical = write(&bin.join(format!("$R{number}.txt")), text);
+    (
+        physical,
+        write(&bin.join(format!("$I{number}.txt")), "description"),
+    )
+}
+
+#[test]
+fn restore_and_delete_from_the_bin() {
+    let (_t, d) = temp();
+    let (one, one_info) = fake_bin_item(&d, 1, "one");
+    let (two, two_info) = fake_bin_item(&d, 2, "two");
+    let (three, three_info) = fake_bin_item(&d, 3, "three");
+    // The folder of the first is gone, the place of the second has been taken.
+    let (gone, taken) = (d.join("gone/ü.txt"), write(&d.join("taken.txt"), "new"));
+    let items = vec![
+        (one.clone(), gone.clone()),
+        (two.clone(), taken.clone()),
+        (d.join("no"), d.join("x")),
+    ];
+    let out = run(OpRequest::Restore { items });
+    let second = d.join("taken (2).txt");
+    assert_eq!(
+        out.records,
+        [
+            OpRecord::Restored {
+                physical: one.clone(),
+                to: gone.clone()
+            },
+            OpRecord::Restored {
+                physical: two.clone(),
+                to: second.clone()
+            },
+        ]
+    );
+    assert_eq!(out.errors.len(), 1);
+    assert_eq!(
+        (read(&gone), read(&taken), read(&second)),
+        ("one".into(), "new".into(), "two".into())
+    );
+    for path in [one, one_info, two, two_info] {
+        assert!(!path.exists());
+    }
+    let recycle = run(OpRequest::Delete {
+        paths: vec![three.clone()],
         permanent: false,
     });
-    let [OpRecord::Recycled { physical, .. }] = records.as_slice() else {
-        panic!("{records:?}")
-    };
+    assert!(recycle.errors.len() == 1 && three.exists());
     clean(OpRequest::Delete {
-        paths: vec![physical.clone()],
+        paths: vec![three.clone()],
         permanent: true,
     });
-    assert!(!physical.exists() && !info_file(physical).unwrap().exists());
+    assert!(!three.exists() && !three_info.exists());
 }
 
 #[test]
@@ -464,26 +530,29 @@ fn exact_moves() {
 
 /// The path taken for other volumes and protected folders.
 #[test]
+#[ignore = "uses Windows' copy engine"]
 fn exact_move_by_shell_never_overwrites() {
+    allow_windows();
     let (_t, d) = temp();
     let a = write(&d.join("a.txt"), "a");
     write(&d.join("o/b.txt"), "b");
-    let _com = Apartment::ole();
     let shared = Shared::new(Arc::default(), Arc::default(), Arc::new(|| {}));
-    let engine = Engine {
-        shared: Arc::new(shared),
-        hwnd: 0,
-        items: RefCell::default(),
-    };
-    let to = engine.relocate_by_shell(&a, &d.join("o/b.txt")).unwrap();
+    let engine = Engine::new(Arc::new(shared), 0, false);
+    let to = engine
+        .relocate_by_shell(&a, &d.join("o/b.txt"), false)
+        .unwrap();
     assert_eq!(
         (read(d.join("o/b.txt")), read(&to)),
         ("b".into(), "a".into())
     );
-    let to = engine.relocate_by_shell(&to, &d.join("o/B2.txt")).unwrap();
+    let to = engine
+        .relocate_by_shell(&to, &d.join("o/B2.txt"), true)
+        .unwrap();
     assert_eq!(to, d.join("o/B2.txt"));
     assert_eq!(
-        engine.relocate_by_shell(&to, &d.join("c.txt")).unwrap(),
+        engine
+            .relocate_by_shell(&to, &d.join("c.txt"), false)
+            .unwrap(),
         d.join("c.txt")
     );
     let out = engine.shared.take_outcome();
@@ -519,18 +588,6 @@ fn long_paths() {
     );
     clean(rename(&[(&f, "another rather long name.txt")]));
     let renamed = deep.join("another rather long name.txt");
-    assert_eq!(read(&renamed), "deep");
-    let records = clean(OpRequest::Delete {
-        paths: vec![renamed.clone()],
-        permanent: false,
-    });
-    let [OpRecord::Recycled { original, physical }] = records.as_slice() else {
-        panic!("{records:?}")
-    };
-    assert_eq!(*original, renamed);
-    clean(OpRequest::Restore {
-        items: vec![(physical.clone(), original.clone())],
-    });
     assert_eq!(read(&renamed), "deep");
     let records = clean(OpRequest::Delete {
         paths: vec![d.join("deep")],
@@ -734,8 +791,8 @@ fn names_windows_would_rewrite() {
     ] {
         for path in [&prefixed, &plain] {
             fs::write(&prefixed, "odd").unwrap();
+            assert_eq!(clean(copy(&[path], &d.join("dest"), false)).len(), 1);
             for req in [
-                copy(&[path], &d.join("dest"), false),
                 OpRequest::Delete {
                     paths: vec![path.clone()],
                     permanent: false,
@@ -748,9 +805,13 @@ fn names_windows_would_rewrite() {
                 let out = run(req);
                 assert!(out.errors.len() == 1 && out.records.is_empty(), "{out:?}");
             }
-            assert_eq!(clean(mv(&[path], &d.join("dest"), false)).len(), 1);
             let moved = PathBuf::from(format!(r"\\?\{}", d.join("dest").display()))
                 .join(path.file_name().unwrap());
+            clean(OpRequest::Delete {
+                paths: vec![moved.clone()],
+                permanent: true,
+            });
+            assert_eq!(clean(mv(&[path], &d.join("dest"), false)).len(), 1);
             assert_eq!(read(&moved), "odd");
             clean(OpRequest::MoveExact {
                 pairs: vec![(moved, path.clone())],

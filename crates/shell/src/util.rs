@@ -182,6 +182,28 @@ pub fn verbatim(path: &Path) -> HSTRING {
     HSTRING::from_wide(&full)
 }
 
+/// Always the `\\?\` form, for walking trees of any depth; names below it can simply be appended. `None` if the path is
+/// not a complete, normalised one.
+pub fn literal(path: &Path) -> Option<PathBuf> {
+    let raw = units(path);
+    if strip(&raw, r"\\?\").is_some() {
+        return Some(path.to_owned());
+    }
+    let (prefix, rest) = strip(&raw, r"\\").map_or((r"\\?\", &raw[..]), |rest| (r"\\?\UNC\", rest));
+    let text = OsString::from_wide(rest);
+    let odd = |part: &[u8]| part.is_empty() || part == b"." || part == b"..";
+    let inner = text
+        .as_encoded_bytes()
+        .strip_suffix(b"\\")
+        .unwrap_or(text.as_encoded_bytes());
+    if !path.is_absolute() || inner.split(|b| *b == b'\\').any(odd) {
+        return None;
+    }
+    let mut full = OsString::from(prefix);
+    full.push(text);
+    Some(full.into())
+}
+
 /// The same for functions of the standard library.
 pub fn disk_path(path: &Path) -> PathBuf {
     PathBuf::from(verbatim(path).to_os_string())
@@ -605,6 +627,18 @@ mod tests {
             );
             assert!(shell_path(Path::new(name)).is_err());
             assert!(shell_path(&PathBuf::from(format!(r"\\?\{name}"))).is_err());
+        }
+        assert_eq!(literal(Path::new(r"C:\")).unwrap().as_os_str(), r"\\?\C:\");
+        assert_eq!(
+            literal(Path::new("C:/a/b.")).unwrap().as_os_str(),
+            r"\\?\C:\a\b."
+        );
+        assert_eq!(
+            literal(Path::new(r"\\s\d\a")).unwrap().as_os_str(),
+            r"\\?\UNC\s\d\a"
+        );
+        for bad in [r"C:\a\..\b", r"C:\a\.\b", r"C:\a\\b", "a", "C:a", r"\a"] {
+            assert_eq!(literal(Path::new(bad)), None, "{bad}");
         }
         assert_eq!(
             plain(&PathBuf::from(verbatim(Path::new(&unc)).to_os_string())),

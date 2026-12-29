@@ -657,6 +657,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "uses the Windows shell"]
     fn folders() {
         let known = known_folders();
         assert!(!known.is_empty() && known.iter().all(|p| p.path.is_dir() && !p.name.is_empty()));
@@ -685,6 +686,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "uses the Windows shell"]
     fn recent() {
         let files = recent_files(5);
         assert!(files.len() <= 5 && files.iter().all(|f| f.is_file()));
@@ -738,6 +740,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "reads the user's Recycle Bin"]
     fn bin_listing() {
         let (count, _) = recycle_bin_info();
         let items = recycle_bin().unwrap();

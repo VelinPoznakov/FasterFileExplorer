@@ -2,9 +2,12 @@
 use super::names::{key, leaf};
 use crate::places::attributes;
 use crate::util::{hresult_message, item_path, pump_pending};
-use fx_core::ops::{OpControl, OpError, OpOutcome, OpProgress, OpRecord, Wake};
+use fx_core::ops::{
+    Conflict, OpControl, OpError, OpOutcome, OpProgress, OpRecord, Resolution, Wake,
+};
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -176,8 +179,37 @@ impl Shared {
         self.checkpoint()
     }
 
+    pub fn control(&self) -> &OpControl {
+        &self.control
+    }
+
+    pub fn error_count(&self) -> usize {
+        self.state.lock().out.errors.len()
+    }
+
+    /// Has the user decide about collisions. `None` = cancelled.
+    pub fn ask(&self, conflicts: Vec<Conflict>) -> Option<Vec<Resolution>> {
+        let answers = self.control.ask(conflicts, &self.wake);
+        if answers.is_none() {
+            self.set_cancelled();
+        }
+        answers
+    }
+
+    /// Progress of our own engine.
+    pub fn show(&self, current: Option<&OsStr>, done: u64, total: u64, in_bytes: bool) {
+        {
+            let mut progress = self.progress.lock();
+            (progress.done, progress.total, progress.in_bytes) = (done.min(total), total, in_bytes);
+            if let Some(name) = current {
+                progress.current = name.to_string_lossy().into_owned();
+            }
+        }
+        self.notify();
+    }
+
     /// Waits while paused. False once cancelled.
-    fn checkpoint(&self) -> bool {
+    pub fn checkpoint(&self) -> bool {
         while self.control.is_paused() && !self.control.is_cancelled() {
             std::thread::sleep(Duration::from_millis(30));
             // This thread owns (hidden) windows, so it has to stay responsive.
@@ -491,6 +523,7 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
     fn UpdateProgress(&self, total: u32, done: u32) -> Result<()> {
         {
             let mut progress = self.shared.progress.lock();
+            progress.in_bytes = false;
             (progress.total, progress.done) = (u64::from(total), u64::from(done.min(total)));
         }
         self.shared.notify();
