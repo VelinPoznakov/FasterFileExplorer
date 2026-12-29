@@ -52,14 +52,6 @@ fn begin(ctx: &egui::Context, app: &mut App) {
         return;
     }
     updates.drawn = true;
-    if app.hwnd == 0 {
-        return;
-    }
-    // Also tells a waiting older version that this one works.
-    fx_update::first_frame();
-    let ctx = ctx.clone();
-    let updater = Updater::new(automatic(app), move || ctx.request_repaint());
-    app.chrome.updates.updater = Some(updater);
     if let Some(notice) = app.update_notice.take() {
         let (text, error) = notice_text(notice);
         if error {
@@ -71,6 +63,14 @@ fn begin(ctx: &egui::Context, app: &mut App) {
             app.chrome.toasts.offer(text, button, action);
         }
     }
+    if app.hwnd == 0 {
+        return;
+    }
+    // Also tells a waiting older version that this one works.
+    fx_update::first_frame();
+    let ctx = ctx.clone();
+    let updater = Updater::new(automatic(app), move || ctx.request_repaint());
+    app.chrome.updates.updater = Some(updater);
 }
 
 /// While the settings cannot be read, the user may have switched updates off.

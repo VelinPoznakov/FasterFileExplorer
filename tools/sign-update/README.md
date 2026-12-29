@@ -21,7 +21,8 @@ Delete the spare key from `%APPDATA%\FasterFileExplorer signing keys` after its 
 
 1. Raise `version` in `Cargo.toml`, write `.github/release-notes.md`, merge and push the tag `v<version>` (or `v<version>-beta`).
 2. When the release is there, download the program from it and try it out:
-   `gh release download v0.2.1 --pattern FasterFileExplorer.exe --dir <empty folder>`
+   `curl.exe -L -o <empty folder>\FasterFileExplorer.exe https://github.com/VelinPoznakov/FasterFileExplorer/releases/download/v0.2.1/FasterFileExplorer.exe`
+   Compare its SHA-256 (`Get-FileHash`) with the one in the log of the build on GitHub, not only with the release page.
 3. Sign exactly this file:
    `sign-update sign --key 2026a --version 0.2.1 --exe <folder>\FasterFileExplorer.exe --out site/update.json --note "What is new"`
    With a beta tag also `--tag v0.2.1-beta`.

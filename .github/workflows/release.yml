@@ -49,6 +49,7 @@ jobs:
         run: |
           Copy-Item target/release/FasterFileExplorer.exe .
           $hash = (Get-FileHash FasterFileExplorer.exe -Algorithm SHA256).Hash.ToLower()
+          Write-Output "SHA-256 of the program: $hash"
           "$hash  FasterFileExplorer.exe" | Out-File -Encoding ascii FasterFileExplorer.exe.sha256
           $notes = (Get-Content -Raw .github/release-notes.md) + "`nSHA-256: ``$hash```n"
           Set-Content -Path notes.md -Value $notes
