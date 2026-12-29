@@ -1,0 +1,2086 @@
+# Bulgarian translation of Faster File Explorer.
+#
+# One record per text: "en:" is the English text exactly as in the program, "tr:" the translation. Records are separated
+# by blank lines, lines with # are comments. Words in {braces} are filled in by the program and must stay as they are;
+# their order may change. "\n" is a line break.
+#   en1 / tr1   the same for the number one (Bulgarian "tr:" uses the counting form: 2 файла, 5 файла, 21 файла)
+#   ctx         where the word stands, if the same English word needs several translations
+#   msg:        instead of "en:" for texts that reach the program finished, for example error messages
+
+# Words for what the dialogs about deleting, replacing and undoing do. Wrong wording here can cost files:
+#   to the Recycle Bin   = „в кошчето“, never only „изтриване“
+#   permanently          = „завинаги“
+#   Cancel (do nothing)  = „Отказ“;  Undo = „Отмяна“;  stop a running operation = „прекратяване“
+
+# ---- Deleting ----
+
+en: Permanently delete "{name}"?
+tr: Да се изтрие ли „{name}“ завинаги?
+
+en1: Permanently delete this item?
+en: Permanently delete these {n} items?
+tr1: Да се изтрие ли този елемент завинаги?
+tr: Да се изтрият ли тези {n} елемента завинаги?
+
+en: Move "{name}" to the Recycle Bin?
+tr: Да се премести ли „{name}“ в кошчето?
+
+en1: Move this item to the Recycle Bin?
+en: Move these {n} items to the Recycle Bin?
+tr1: Да се премести ли този елемент в кошчето?
+tr: Да се преместят ли тези {n} елемента в кошчето?
+
+en: Delete permanently
+tr: Изтриване завинаги
+
+en: Move to Recycle Bin
+tr: Преместване в кошчето
+
+en: Move to the Recycle Bin
+tr: Преместване в кошчето
+
+en: From {folder}
+tr: От {folder}
+
+en: In {folder}
+tr: В {folder}
+
+en: This cannot be undone.
+tr: Това не може да се отмени.
+
+en: Empty the Recycle Bin?
+tr: Да се изпразни ли кошчето?
+
+en: All items in the Recycle Bin will be deleted permanently.
+tr: Всички елементи в кошчето ще бъдат изтрити завинаги.
+
+en1: One item ({size}) will be deleted permanently.
+en: {n} items ({size}) will be deleted permanently.
+tr1: Един елемент ({size}) ще бъде изтрит завинаги.
+tr: {n} елемента ({size}) ще бъдат изтрити завинаги.
+
+en: Empty Recycle Bin
+tr: Изпразване на кошчето
+
+en: Ask before moving items to the Recycle Bin
+tr: Питане преди преместване в кошчето
+
+# ---- Lists that are still being read ----
+
+en: The list is still growing. Items that turn up later are not included.
+tr: Списъкът още се зарежда. Елементите, които се появят по-късно, не са включени.
+
+en1: Delete the {n} item found so far?
+en: Delete the {n} items found so far?
+tr1: Да се премести ли в кошчето намереният досега {n} елемент?
+tr: Да се преместят ли в кошчето намерените досега {n} елемента?
+
+en1: Delete {n} item
+en: Delete {n} items
+tr1: Преместване на {n} елемент в кошчето
+tr: Преместване на {n} елемента в кошчето
+
+en1: Cut the {n} item found so far?
+en: Cut the {n} items found so far?
+tr1: Да се изреже ли намереният досега {n} елемент?
+tr: Да се изрежат ли намерените досега {n} елемента?
+
+en1: Cut {n} item
+en: Cut {n} items
+tr1: Изрязване на {n} елемент
+tr: Изрязване на {n} елемента
+
+en1: Move the {n} item found so far?
+en: Move the {n} items found so far?
+tr1: Да се премести ли намереният досега {n} елемент?
+tr: Да се преместят ли намерените досега {n} елемента?
+
+en1: Move {n} item
+en: Move {n} items
+tr1: Преместване на {n} елемент
+tr: Преместване на {n} елемента
+
+# ---- Undo and redo ----
+
+en: "{name}" has changed since "{action}"
+tr: Има промени в „{name}“ след „{action}“
+
+en1: {n} item has changed since "{action}"
+en: {n} items have changed since "{action}"
+tr1: {n} елемент е променен след „{action}“
+tr: {n} елемента са променени след „{action}“
+
+en: Undo would move this newer content to the Recycle Bin or to another folder.
+tr: Отмяната ще премести това по-ново съдържание в кошчето или в друга папка.
+
+en: Redo would move this newer content to the Recycle Bin or to another folder.
+tr: Повтарянето ще премести това по-ново съдържание в кошчето или в друга папка.
+
+en: Undo anyway
+tr: Отмяна въпреки това
+
+en: Redo anyway
+tr: Повтаряне въпреки това
+
+en: Undo
+tr: Отмяна
+
+en: Redo
+tr: Повтаряне
+
+en: Undo / redo
+tr: Отмяна / повтаряне
+
+msg: Undo {action}
+tr: Отмяна: {action}
+
+msg: Redo {action}
+tr: Повтаряне: {action}
+
+en: Undone: {action}
+tr: Отменено: {action}
+
+# ---- Files that exist already ----
+
+en1: {n} file already exists in {folder}
+en: {n} files already exist in {folder}
+tr1: {n} файл вече съществува в {folder}
+tr: {n} файла вече съществуват в {folder}
+
+en: What should happen to the files that are there already?
+tr: Какво да стане с файловете, които вече са там?
+
+en1: One of them meets a folder of the same name and cannot be replaced.
+en: {n} of them meet a folder of the same name and cannot be replaced.
+tr1: Един от тях съвпада по име с папка и не може да бъде заместен.
+tr: {n} от тях съвпадат по име с папки и не могат да бъдат заместени.
+
+en: Skip all
+tr: Пропусни всички
+
+en: Keep both
+tr: Запази и двата
+
+en: Only replace older ones
+tr: Замести само по-старите
+
+en: Replace all
+tr: Замести всички
+
+en: Chosen: {replace} replace, {skip} skip, {both} keep both
+tr: Избрано: заместване {replace}, пропускане {skip}, запазване и на двата {both}
+
+en: Use these choices
+tr: Приложи избора
+
+en: Skip
+tr: Пропусни
+
+en: Both
+tr: И двата
+
+en: Replace
+tr: Замести
+
+en: Skip {name}
+tr: Пропусни {name}
+
+en: Keep both of {name}
+tr: Запази и двата варианта на {name}
+
+en: Replace {name}
+tr: Замести {name}
+
+en: New
+ctx: conflict
+tr: Нов
+
+en: Existing
+ctx: conflict
+tr: Наличен
+
+en: Folder, {time}
+tr: Папка, {time}
+
+en: newer
+tr: по-ново
+
+en: larger
+tr: по-голямо
+
+# ---- Closing while something is running ----
+
+en1: {n} file operation is still running
+en: {n} file operations are still running
+tr1: Още се изпълнява {n} файлова операция
+tr: Още се изпълняват {n} файлови операции
+
+en: A command from Windows' menu is still running
+tr: Още се изпълнява команда от менюто на Windows
+
+en: Cancelling, the window closes in a moment...
+tr: Прекратяване, прозорецът ще се затвори след малко...
+
+en: Waiting, the window closes when the command has ended...
+tr: Изчакване, прозорецът ще се затвори, когато командата приключи...
+
+en: Closing the window cancels them. Files that are already processed stay as they are.
+tr: Затварянето на прозореца ги прекратява. Вече обработените файлове остават така, както са.
+
+en: A command from Windows' menu can't be cancelled here. Closing right now cuts it off and may leave files incomplete.
+tr: Команда от менюто на Windows не може да се прекрати оттук. Ако затворите веднага, тя ще прекъсне и може да остави непълни файлове.
+
+en: Keep window open
+tr: Остави прозореца отворен
+
+en: Close right now
+tr: Затвори веднага
+
+en: Close when done
+tr: Затвори след края
+
+en: Cancel and close
+tr: Прекрати и затвори
+
+# ---- Running operations ----
+
+en: File operations
+tr: Файлови операции
+
+en1: {n} operation running
+en: {n} operations running
+tr1: {n} операция в ход
+tr: {n} операции в ход
+
+en: Show progress
+tr: Показване на хода
+
+en: Preparing...
+tr: Подготовка...
+
+en: {done} of {total}
+tr: {done} от {total}
+
+en: paused
+tr: пауза
+
+en: {size}/s
+tr: {size}/сек
+
+en: {time} left
+tr: още {time}
+
+en: Cancel operation
+tr: Прекрати операцията
+
+en: Resume operation
+tr: Продължаване на операцията
+
+en: Pause operation
+tr: Пауза на операцията
+
+en: Done
+tr: Готово
+
+en: Cancelling...
+tr: Прекратяване...
+
+en: Waiting for your decision
+tr: Очаква се вашето решение
+
+en: {action} failed
+tr: {action}: неуспешно
+
+en: {action} cancelled
+tr: {action}: прекратено
+
+en: {action} finished
+tr: {action}: готово
+
+en1: {action} cancelled with {n} problem
+en: {action} cancelled with {n} problems
+tr1: {action}: прекратено с {n} проблем
+tr: {action}: прекратено с {n} проблема
+
+en1: {action} finished with {n} problem
+en: {action} finished with {n} problems
+tr1: {action}: завършено с {n} проблем
+tr: {action}: завършено с {n} проблема
+
+en: Copy list
+tr: Копиране на списъка
+
+en: Dismiss
+tr: Скриване на съобщението
+
+# ---- Commands ----
+
+en: Open
+tr: Отваряне
+
+en: Open in new tab
+tr: Отваряне в нов раздел
+
+en: Open in other pane
+tr: Отваряне в другия панел
+
+en: Open file location
+tr: Отваряне на местоположението
+
+en: Open with...
+tr: Отваряне с...
+
+en: Open terminal here
+tr: Отваряне на терминал тук
+
+en: Run as administrator
+tr: Изпълнение като администратор
+
+en: Cut
+tr: Изрязване
+
+en: Copy
+tr: Копиране
+
+en: Paste
+tr: Поставяне
+
+en: Paste shortcut
+tr: Поставяне на пряк път
+
+en: Rename
+tr: Преименуване
+
+en: Delete
+tr: Изтриване
+
+en: Restore
+tr: Възстановяване
+
+en: Restore selected
+tr: Възстановяване на избраните
+
+en: Restore selected items
+tr: Възстановяване на избраните елементи
+
+en: Restore all items
+tr: Възстановяване на всички елементи
+
+en: Copy as path
+tr: Копиране като път
+
+en: Copy path
+tr: Копиране на пътя
+
+en: Path copied
+tr: Пътят е копиран
+
+en: Duplicate
+tr: Дублиране
+
+en: Create shortcut
+tr: Създаване на пряк път
+
+en: Shortcut to selection
+tr: Пряк път до избраното
+
+en: Compress to ZIP file
+tr: Компресиране в ZIP файл
+
+en: Extract all
+tr: Извличане на всички
+
+en: Extract selected
+tr: Извличане на избраните
+
+en: Hide
+tr: Скриване
+
+en: Show
+tr: Показване
+
+en: Show again (remove hidden attribute)
+tr: Отново видим (без атрибут „скрит“)
+
+en: Toggle hidden attribute
+tr: Превключване на атрибута „скрит“
+
+en: Properties
+tr: Свойства
+
+en: Select all
+tr: Избиране на всички
+
+en: Select none
+tr: Отказ от избора
+
+en: Invert selection
+tr: Обръщане на избора
+
+en: Show more options
+tr: Още опции
+
+en: More options
+tr: Още опции
+
+en: Windows can show this menu only for items of one folder.
+tr: Windows може да покаже това меню само за елементи от една папка.
+
+en: Command from Windows' menu
+tr: Команда от менюто на Windows
+
+en: {command} (Windows' menu)
+tr: {command} (меню на Windows)
+
+en: Cut / copy / paste
+tr: Изрязване / копиране / поставяне
+
+en: New
+tr: Ново
+
+en: New folder or file
+tr: Нова папка или файл
+
+en: New folder
+tr: Нова папка
+
+en: New text document
+tr: Нов текстов документ
+
+en: Text document
+tr: Текстов документ
+
+en: Markdown document
+tr: Документ на Markdown
+
+en: CSV table
+tr: Таблица CSV
+
+en: JSON file
+tr: Файл JSON
+
+en: Empty file
+tr: Празен файл
+
+# ---- Rename ----
+
+en: Bulk rename
+tr: Групово преименуване
+
+en1: Rename {n} item
+en: Rename {n} items
+tr1: Преименуване на {n} елемент
+tr: Преименуване на {n} елемента
+
+en: Rename {name}
+tr: Преименуване на {name}
+
+en: Change attributes of {name}
+tr: Промяна на атрибутите на {name}
+
+en1: Change attributes of {n} item
+en: Change attributes of {n} items
+tr1: Промяна на атрибутите на {n} елемент
+tr: Промяна на атрибутите на {n} елемента
+
+en: Name and number
+tr: Име и номер
+
+en: Find and replace
+tr: Търсене и замяна
+
+en: Pattern
+tr: Шаблон
+
+en: Upper/lower case
+tr: Главни/малки букви
+
+en: New name
+tr: Ново име
+
+en: Holiday
+tr: Ваканция
+
+en: Numbers are added: name (1), name (2)...
+tr: Добавят се номера: име (1), име (2)...
+
+en: Find
+tr: Търсене
+
+en: Text to look for
+tr: Търсен текст
+
+en: Replace with
+tr: Замяна с
+
+en: Nothing: remove it
+tr: Празно: премахване
+
+en: Match case
+tr: Точни главни и малки букви
+
+en: Include the extension
+tr: Включително разширението
+
+en: Start at
+tr: Начало от
+
+en: Current name without extension
+tr: Сегашното име без разширението
+
+en: Number
+tr: Номер
+
+en: Number with three digits
+tr: Номер с три цифри
+
+en: Extension
+tr: Разширение
+
+en: lower case
+tr: малки букви
+
+en: UPPER CASE
+tr: ГЛАВНИ БУКВИ
+
+en: Title Case
+tr: Всяка Дума С Главна
+
+en: Checking names...
+tr: Проверка на имената...
+
+en1: {n} name has a problem
+en: {n} names have problems
+tr1: {n} име има проблем
+tr: {n} имена имат проблеми
+
+en1: {n} name will change
+en: {n} names will change
+tr1: Ще се промени {n} име
+tr: Ще се променят {n} имена
+
+en: {old} becomes {new}
+tr: {old} става {new}
+
+en: The folder could not be checked.
+tr: Папката не можа да бъде проверена.
+
+en: Cannot check {folder}: {error}
+tr: {folder} не може да се провери: {error}
+
+en: Type a name
+tr: Въведете име
+
+en: A name can't contain control characters
+tr: Името не може да съдържа контролни знаци
+
+en: A name can't contain any of these characters: \ / : * ? " < > |
+tr: Името не може да съдържа тези знаци: \ / : * ? " < > |
+
+en: This name is reserved by Windows
+tr: Това име е запазено от Windows
+
+en: A name can't end with a dot or a space
+tr: Името не може да завършва с точка или интервал
+
+en: The name is too long (at most {max} characters)
+tr: Името е твърде дълго (най-много {max} знака)
+
+en: The name contains invalid characters
+tr: Името съдържа невалидни знаци
+
+en: Another selected item would get the same name
+tr: Друг избран елемент би получил същото име
+
+en: An item with this name already exists
+tr: Вече има елемент с това име
+
+# ---- Buttons ----
+
+en: Cancel
+tr: Отказ
+
+en: Close
+tr: Затваряне
+
+en: OK
+tr: OK
+
+en: About
+tr: За програмата
+
+# ---- Navigation and address ----
+
+en: Back
+tr: Назад
+
+en: Forward
+tr: Напред
+
+en: Up
+tr: Нагоре
+
+en: Back / forward
+tr: Назад / напред
+
+en: Parent folder
+tr: Горна папка
+
+en: Refresh
+tr: Обновяване
+
+en: Address
+tr: Адрес
+
+en: Address, click to edit
+tr: Адрес, щракнете за редактиране
+
+en: Edit the address
+tr: Редактиране на адреса
+
+en: Edit address
+tr: Редактиране на адреса
+
+en: Copy address
+tr: Копиране на адреса
+
+en: Hidden folders
+tr: Скрити папки от пътя
+
+en: Folders in {folder}
+tr: Папки в {folder}
+
+en: No folders
+tr: Няма папки
+
+en: Type a path, a name or a command
+tr: Въведете път, име или команда
+
+en: The address could not be checked.
+tr: Адресът не можа да бъде проверен.
+
+en: Cannot find '{text}'. Check the spelling and try again.
+tr: „{text}“ не е намерено. Проверете изписването и опитайте отново.
+
+en: Cannot open '{text}': {error}
+tr: „{text}“ не може да се отвори: {error}
+
+en: Could not open a new window: {error}
+tr: Не може да се отвори нов прозорец: {error}
+
+en: Go to folder
+tr: Към папка
+
+en: Go to {address}
+tr: Към {address}
+
+en: Go to folder: type a name or a path
+tr: Към папка: въведете име или път
+
+en: Navigation
+tr: Придвижване
+
+# ---- Search ----
+
+en: Search
+tr: Търсене
+
+en: Search {folder}
+tr: Търсене в {folder}
+
+en: Search: {query}
+tr: Търсене: {query}
+
+en: Search all drives
+tr: Търсене във всички устройства
+
+en: Filter Recycle Bin
+tr: Филтриране на кошчето
+
+en: Clear search
+tr: Изчистване на търсенето
+
+en: Search subfolders with Enter
+tr: Търсене в подпапките с Enter
+
+en: Narrow the search:
+tr: Стесняване на търсенето:
+
+en: Pictures only; also video, audio, document, archive, code, folder
+tr: Само картини; също video, audio, document, archive, code, folder
+
+en: Documents only
+tr: Само документи
+
+en: Larger than 100 MB; also <1mb or 1mb..5mb
+tr: По-големи от 100 МБ; също <1mb или 1mb..5mb
+
+en: Modified today
+tr: Променени днес
+
+en: Modified this week; also month, year, >2026-01-31
+tr: Променени тази седмица; също month, year, >2026-01-31
+
+en: Folders only; also file, hidden
+tr: Само папки; също file, hidden
+
+en: By extension, for example ext:pdf,docx
+tr: По разширение, например ext:pdf,docx
+
+en: Files containing this text
+tr: Файлове, съдържащи този текст
+
+en: Wildcards match the whole name
+tr: Заместващите знаци важат за цялото име
+
+en: A minus excludes, for example -kind:folder
+tr: Минусът изключва, например -kind:folder
+
+en: Nothing found
+tr: Няма намерени
+
+en: Searching...
+tr: Търсене...
+
+en: Searching, {n} scanned
+tr: Търсене, проверени {n}
+
+en1: {n} item found
+en: {n} items found
+tr1: Намерен {n} елемент
+tr: Намерени {n} елемента
+
+# ---- Tabs and windows ----
+
+en: Tabs and windows
+tr: Раздели и прозорци
+
+en: Tab {title}
+tr: Раздел {title}
+
+en: New tab
+tr: Нов раздел
+
+en: Close tab
+tr: Затваряне на раздела
+
+en: Close tab {title}
+tr: Затваряне на раздела {title}
+
+en: Close tab (Ctrl+W)
+tr: Затваряне на раздела (Ctrl+W)
+
+en: Close other tabs
+tr: Затваряне на другите раздели
+
+en: Close tabs to the right
+tr: Затваряне на разделите вдясно
+
+en: Reopen closed tab
+tr: Отваряне на затворения раздел
+
+en: Duplicate tab
+tr: Дублиране на раздела
+
+en: Next / previous tab
+tr: Следващ / предишен раздел
+
+en: Go to tab
+tr: Към раздел
+
+en: New window
+tr: Нов прозорец
+
+en: Close window
+tr: Затваряне на прозореца
+
+en: Full screen
+tr: Цял екран
+
+en: Switch between the two panes
+tr: Превключване между двата панела
+
+en: Switch pane
+tr: Към другия панел
+
+# ---- Sidebar, places and drives ----
+
+en: Sidebar
+tr: Странична лента
+
+en: Favorites
+tr: Предпочитани
+
+en: Cloud
+tr: Облак
+
+en: Locations
+tr: Места
+
+en: Home
+tr: Начало
+
+en: Home (drop to pin)
+tr: Начало (пуснете за закачане)
+
+en: This PC
+tr: Този компютър
+
+en: Recycle Bin
+tr: Кошче
+
+en: Network
+tr: Мрежа
+
+en: Expand
+tr: Разгъване
+
+en: Collapse
+tr: Сгъване
+
+en: Expand {name}
+tr: Разгъване на {name}
+
+en: Collapse {name}
+tr: Сгъване на {name}
+
+en: Eject
+tr: Изваждане
+
+en: Eject {name}
+tr: Изваждане на {name}
+
+en: {drive} can be removed now
+tr: {drive} вече може да се извади
+
+en: Map network drive
+tr: Свързване на мрежово устройство
+
+en: Map network drive...
+tr: Свързване на мрежово устройство...
+
+en: Pin
+tr: Закачане
+
+en: Unpin
+tr: Откачане
+
+en: Pin folder
+tr: Закачане на папката
+
+en: Unpin folder
+tr: Откачане на папката
+
+en: Pin this folder
+tr: Закачане на тази папка
+
+en: Unpin this folder
+tr: Откачане на тази папка
+
+en: Empty
+tr: Празно
+
+en1: {n} item, {size}
+en: {n} items, {size}
+tr1: {n} елемент, {size}
+tr: {n} елемента, {size}
+
+en: {size} free
+tr: свободни {size}
+
+en: {free} free of {total}
+tr: свободни {free} от {total}
+
+en: Not ready
+tr: Не е готово
+
+en: No access to this folder
+tr: Няма достъп до тази папка
+
+en: This folder cannot be listed
+tr: Тази папка не може да се прочете
+
+en: This folder cannot be listed.
+tr: Тази папка не може да се прочете.
+
+en: Loading...
+tr: Зареждане...
+
+en: Loading
+tr: Зареждане
+
+en: Progress
+tr: Напредък
+
+# ---- Home and This PC ----
+
+en: Pinned
+tr: Закачени
+
+en: Right-click a folder and choose Pin to keep it here.
+tr: Щракнете с десния бутон върху папка и изберете „Закачане“, за да остане тук.
+
+en: Drives
+tr: Устройства
+
+en: Devices and drives
+tr: Устройства и дискове
+
+en: Recent folders
+tr: Последни папки
+
+en: Recent files
+tr: Последни файлове
+
+en: Remove from recent folders
+tr: Премахване от последните папки
+
+en: Search again
+tr: Ново търсене
+
+en: Looking for computers and shares...
+tr: Търсене на компютри и споделени папки...
+
+en: Nothing found. Network discovery may be switched off. You can type \\server\share in the address bar.
+tr: Няма намерени. Откриването в мрежата може да е изключено. Може да въведете \\server\share в полето за адрес.
+
+# ---- Status bar ----
+
+en1: {n} item
+en: {n} items
+tr1: {n} елемент
+tr: {n} елемента
+
+en1: {n} selected
+en: {n} selected
+tr1: Избран {n}
+tr: Избрани {n}
+
+en1: {n} selected, {size}
+en: {n} selected, {size}
+tr1: Избран {n}, {size}
+tr: Избрани {n}, {size}
+
+en: Not available
+tr: Не е достъпно
+
+en: Icon size
+tr: Размер на иконите
+
+# ---- Views, sorting, columns ----
+
+en: View
+tr: Изглед
+
+en: Views
+tr: Изгледи
+
+msg: View: {name}
+tr: Изглед: {name}
+
+en: Extra large icons
+tr: Много големи икони
+
+en: Large icons
+tr: Големи икони
+
+en: Medium icons
+tr: Средни икони
+
+en: Small icons
+tr: Малки икони
+
+en: Icons
+tr: Икони
+
+en: List
+tr: Списък
+
+en: Details
+tr: Подробности
+
+en: Tiles
+tr: Плочки
+
+en: Content
+tr: Съдържание
+
+en: Icons, list, details, tiles, content
+tr: Икони, списък, подробности, плочки, съдържание
+
+en: Sort
+tr: Сортиране
+
+en: Sort by
+tr: Сортиране по
+
+en: Sort by name
+tr: Сортиране по име
+
+en: Sort by date modified
+tr: Сортиране по дата на промяна
+
+en: Sort by type
+tr: Сортиране по вид
+
+en: Sort by size
+tr: Сортиране по размер
+
+en: Ascending
+tr: Възходящо
+
+en: Descending
+tr: Низходящо
+
+en: Group by
+tr: Групиране по
+
+en: (None)
+tr: (Без)
+
+en: Group by nothing
+tr: Без групиране
+
+en: Group by name
+tr: Групиране по име
+
+en: Group by date modified
+tr: Групиране по дата на промяна
+
+en: Group by type
+tr: Групиране по вид
+
+en: Group by size
+tr: Групиране по размер
+
+en: Columns
+tr: Колони
+
+en: Size all columns to fit
+tr: Побиране на всички колони
+
+en: Name
+tr: Име
+
+en: Date modified
+tr: Дата на промяна
+
+en: Date created
+tr: Дата на създаване
+
+en: Date deleted
+tr: Дата на изтриване
+
+en: Kind
+tr: Вид
+
+en: Size
+tr: Размер
+
+en: Original location
+tr: Първоначално място
+
+en: Attributes
+tr: Атрибути
+
+en: Panes
+tr: Панели
+
+en: Navigation pane
+tr: Странична лента
+
+en: Preview pane
+tr: Визуализация
+
+en: Details pane
+tr: Подробности
+
+en: Second file pane
+tr: Втори панел с файлове
+
+en: Dual pane
+tr: Два панела
+
+en: Side pane
+tr: Страничен панел
+
+en: Hidden items
+tr: Скрити елементи
+
+en: File name extensions
+tr: Разширения на файловете
+
+en: Folder sizes
+tr: Размери на папките
+
+en: Item check boxes
+tr: Полета за отметка
+
+en: Compact view
+tr: Сбит изглед
+
+en: Toggle second file pane
+tr: Втори панел с файлове: показване или скриване
+
+en: Show preview pane
+tr: Показване на визуализацията
+
+en: Show details pane
+tr: Показване на подробностите
+
+en: Hide side pane
+tr: Скриване на страничния панел
+
+en: Toggle navigation pane
+tr: Странична лента: показване или скриване
+
+en: Toggle hidden items
+tr: Скрити елементи: показване или скриване
+
+en: Toggle file name extensions
+tr: Разширения на файловете: показване или скриване
+
+en: Toggle item check boxes
+tr: Полета за отметка: показване или скриване
+
+en: Toggle folder sizes
+tr: Размери на папките: показване или скриване
+
+en: Toggle compact view
+tr: Сбит изглед: включване или изключване
+
+# ---- Groups ----
+
+en: Other
+tr: Други
+
+en: In the future
+tr: В бъдещето
+
+en: Today
+tr: Днес
+
+en: Yesterday
+tr: Вчера
+
+en: Earlier this week
+tr: По-рано тази седмица
+
+en: Last week
+tr: Миналата седмица
+
+en: Earlier this month
+tr: По-рано този месец
+
+en: Last month
+tr: Миналия месец
+
+en: Earlier this year
+tr: По-рано тази година
+
+en: A long time ago
+tr: Много отдавна
+
+en: Unspecified
+tr: Неопределено
+
+en: Folders
+tr: Папки
+
+en: Empty (0 KB)
+tr: Празни (0 КБ)
+
+en: Tiny (0 – 16 KB)
+tr: Съвсем малки (0 – 16 КБ)
+
+en: Small (16 KB – 1 MB)
+tr: Малки (16 КБ – 1 МБ)
+
+en: Medium (1 – 128 MB)
+tr: Средни (1 – 128 МБ)
+
+en: Large (128 MB – 1 GB)
+tr: Големи (128 МБ – 1 ГБ)
+
+en: Huge (1 – 4 GB)
+tr: Много големи (1 – 4 ГБ)
+
+en: Gigantic (> 4 GB)
+tr: Огромни (> 4 ГБ)
+
+# ---- Properties and side pane ----
+
+en: Preview
+tr: Визуализация
+
+en: Close pane
+tr: Затваряне на панела
+
+en: Select a file to see more about it.
+tr: Изберете файл, за да видите повече за него.
+
+en1: {n} item selected
+en: {n} items selected
+tr1: Избран {n} елемент
+tr: Избрани {n} елемента
+
+en: No preview: {error}
+tr: Няма визуализация: {error}
+
+en1: {n} line, {encoding}
+en: {n} lines, {encoding}
+tr1: {n} ред, {encoding}
+tr: {n} реда, {encoding}
+
+en1: {n} line, {encoding}, first part only
+en: {n} lines, {encoding}, first part only
+tr1: {n} ред, {encoding}, само първата част
+tr: {n} реда, {encoding}, само първата част
+
+en: and {n} more
+tr: и още {n}
+
+en: Files
+tr: Файлове
+
+en: Size of files
+tr: Размер на файловете
+
+en: Location
+tr: Място
+
+en: Used
+tr: Заето
+
+en: Free
+tr: Свободно
+
+en: Capacity
+tr: Капацитет
+
+en: Size on disk
+tr: Размер на диска
+
+en: Contains
+tr: Съдържа
+
+en: Total size
+tr: Общ размер
+
+en: Created
+tr: Създаване
+
+en: Modified
+tr: Промяна
+
+en: Deleted
+tr: Изтриване
+
+en: Path
+tr: Път
+
+en: Target
+tr: Цел
+
+en: Show target
+tr: Показване на целта
+
+en: Not found
+tr: Не е намерено
+
+en: Unknown
+tr: Неизвестно
+
+en: Calculating...
+tr: Изчисляване...
+
+en: {size}, incomplete
+tr: {size}, непълно
+
+en: {folder} (deleted)
+tr: {folder} (изтрито)
+
+en: Different kinds
+tr: Различни видове
+
+en: Different folders
+tr: Различни папки
+
+en: Windows properties...
+tr: Свойства в Windows...
+
+en1: {size} ({n} byte)
+en: {size} ({n} bytes)
+tr1: {size} ({n} байт)
+tr: {size} ({n} байта)
+
+en1: {n} file
+en: {n} files
+tr1: {n} файл
+tr: {n} файла
+
+en1: {n} folder
+en: {n} folders
+tr1: {n} папка
+tr: {n} папки
+
+en1: {size} in {n} file
+en: {size} in {n} files
+tr1: {size} в {n} файл
+tr: {size} в {n} файла
+
+en1: {size} in {n} file (incomplete)
+en: {size} in {n} files (incomplete)
+tr1: {size} в {n} файл (непълно)
+tr: {size} в {n} файла (непълно)
+
+en: Availability
+tr: Наличност
+
+en: Only in the cloud
+tr: Само в облака
+
+en: None
+tr: Няма
+
+en: Read-only
+tr: Само за четене
+
+en: Hidden
+tr: Скрит
+
+en: System
+ctx: attribute
+tr: Системен
+
+en: Compressed
+tr: Компресиран
+
+en: Encrypted
+tr: Шифрован
+
+en: Link
+tr: Връзка
+
+en1: Attributes of {n} item could not be changed: {error}
+en: Attributes of {n} items could not be changed: {error}
+tr1: Атрибутите на {n} елемент не можаха да се променят: {error}
+tr: Атрибутите на {n} елемента не можаха да се променят: {error}
+
+en: Fixed drive
+tr: Вграден диск
+
+en: Removable drive
+tr: Сменяемо устройство
+
+en: Network drive
+tr: Мрежово устройство
+
+en: Optical drive
+tr: Оптично устройство
+
+en: RAM disk
+tr: RAM диск
+
+en: Drive
+tr: Устройство
+
+# ---- Settings ----
+
+en: Settings
+tr: Настройки
+
+en: Appearance
+tr: Облик
+
+en: Theme
+tr: Тема
+
+en: System
+tr: Системна
+
+en: Light
+tr: Светла
+
+en: Dark
+tr: Тъмна
+
+en: Theme: system
+tr: Тема: системна
+
+en: Theme: light
+tr: Тема: светла
+
+en: Theme: dark
+tr: Тема: тъмна
+
+en: Use the Windows accent colour
+tr: Използване на цвета за открояване на Windows
+
+en: Language
+tr: Език
+
+en: System
+ctx: language
+tr: Както в Windows
+
+en: Start with
+tr: При стартиране
+
+en: Tabs of the last session
+tr: Разделите от последния път
+
+en: Files and folders
+tr: Файлове и папки
+
+en: Show file name extensions
+tr: Показване на разширенията на файловете
+
+en: Show hidden items
+tr: Показване на скритите елементи
+
+en: Show protected operating system files
+tr: Показване на защитените системни файлове
+
+en: List folders before files
+tr: Папките преди файловете
+
+en: Calculate folder sizes in the background
+tr: Изчисляване на размера на папките във фонов режим
+
+en: Behaviour
+tr: Поведение
+
+en: Open items with a single click
+tr: Отваряне с едно щракване
+
+en: Views remembered for single folders:
+tr: Запомнени изгледи за отделни папки:
+
+en: Forget them
+tr: Забравяне
+
+en: Use the current view for all folders
+tr: Текущият изглед за всички папки
+
+en: Could not save settings: {error}
+tr: Настройките не можаха да се запишат: {error}
+
+en: {name} could not start:\n{error}
+tr: {name} не можа да се стартира:\n{error}
+
+# ---- Help ----
+
+en: Command palette
+tr: Палитра с команди
+
+en: Type a command or a folder
+tr: Въведете команда или папка
+
+en: Keyboard shortcuts
+tr: Клавишни комбинации
+
+en: This list
+tr: Този списък
+
+en: Version {version}
+tr: Версия {version}
+
+en: A fast file manager for Windows, written in Rust.
+tr: Бърз файлов мениджър за Windows, написан на Rust.
+
+en: Open source under the MIT license.
+tr: Отворен код с лиценз MIT.
+
+# ---- Numbers ----
+
+en: 1 byte
+tr: 1 байт
+
+en: {n} bytes
+tr: {n} байта
+
+en: KB
+tr: КБ
+
+en: MB
+tr: МБ
+
+en: GB
+tr: ГБ
+
+en: TB
+tr: ТБ
+
+en: PB
+tr: ПБ
+
+en: EB
+tr: EB
+
+en1: {n} second
+en: {n} seconds
+tr1: {n} секунда
+tr: {n} секунди
+
+en1: {n} minute
+en: {n} minutes
+tr1: {n} минута
+tr: {n} минути
+
+en1: {n} hour
+en: {n} hours
+tr1: {n} час
+tr: {n} часа
+
+en1: {n} day
+en: {n} days
+tr1: {n} ден
+tr: {n} дни
+
+# ---- Kinds of files ----
+
+en: Folder
+tr: Папка
+
+en: File
+tr: Файл
+
+en: {ext} file
+tr: Файл {ext}
+
+en: Image
+tr: Изображение
+
+en: Raw photo
+tr: Необработена снимка
+
+en: Vector image
+tr: Векторно изображение
+
+en: Icon
+tr: Икона
+
+en: Photoshop image
+tr: Изображение на Photoshop
+
+en: Illustrator drawing
+tr: Рисунка на Illustrator
+
+en: Drawing
+tr: Рисунка
+
+en: Video
+tr: Видео
+
+en: Video project
+tr: Видеопроект
+
+en: Subtitles
+tr: Субтитри
+
+en: Audio
+tr: Аудио
+
+en: Music notes
+tr: Ноти
+
+en: Playlist
+tr: Списък за изпълнение
+
+en: PDF document
+tr: PDF документ
+
+en: Document
+tr: Документ
+
+en: Spreadsheet
+tr: Електронна таблица
+
+en: Table
+tr: Таблица
+
+en: Presentation
+tr: Презентация
+
+en: E-book
+tr: Електронна книга
+
+en: Printable document
+tr: Документ за печат
+
+en: Notebook
+tr: Бележник
+
+en: Publication
+tr: Публикация
+
+en: Text
+tr: Текст
+
+en: Markdown
+tr: Markdown
+
+en: Formatted text
+tr: Форматиран текст
+
+en: Log
+tr: Дневник
+
+en: E-mail
+tr: Имейл
+
+en: Mailbox
+tr: Пощенска кутия
+
+en: Calendar entry
+tr: Запис в календар
+
+en: Contact
+tr: Контакт
+
+en: Archive
+tr: Архив
+
+en: Zip archive
+tr: Zip архив
+
+en: 7-Zip archive
+tr: 7-Zip архив
+
+en: RAR archive
+tr: RAR архив
+
+en: Package
+tr: Пакет
+
+en: Disc image
+tr: Образ на диск
+
+en: Virtual disk
+tr: Виртуален диск
+
+en: Application
+tr: Приложение
+
+en: Installer
+tr: Инсталатор
+
+en: Shortcut
+tr: Пряк път
+
+en: Control panel item
+tr: Елемент от контролния панел
+
+en: System file
+tr: Системен файл
+
+en: Web link
+tr: Уеб връзка
+
+en: Web page
+tr: Уеб страница
+
+en: Torrent
+tr: Торент
+
+en: Lock file
+tr: Заключващ файл
+
+en: Database
+tr: База данни
+
+en: Data
+tr: Данни
+
+en: Map data
+tr: Картографски данни
+
+en: Certificate
+tr: Сертификат
+
+en: Key
+tr: Ключ
+
+en: Font
+tr: Шрифт
+
+en: Temporary file
+tr: Временен файл
+
+en: Checksum
+tr: Контролна сума
+
+en: 3D model
+tr: 3D модел
+
+en: Rust source
+tr: Код на Rust
+
+en: C source
+tr: Код на C
+
+en: C++ source
+tr: Код на C++
+
+en: C# source
+tr: Код на C#
+
+en: Visual Basic source
+tr: Код на Visual Basic
+
+en: F# source
+tr: Код на F#
+
+en: Java source
+tr: Код на Java
+
+en: Kotlin source
+tr: Код на Kotlin
+
+en: Scala source
+tr: Код на Scala
+
+en: Groovy source
+tr: Код на Groovy
+
+en: Go source
+tr: Код на Go
+
+en: Python source
+tr: Код на Python
+
+en: Jupyter notebook
+tr: Бележник на Jupyter
+
+en: Ruby source
+tr: Код на Ruby
+
+en: PHP source
+tr: Код на PHP
+
+en: Perl source
+tr: Код на Perl
+
+en: Lua source
+tr: Код на Lua
+
+en: R source
+tr: Код на R
+
+en: Julia source
+tr: Код на Julia
+
+en: Swift source
+tr: Код на Swift
+
+en: Objective-C source
+tr: Код на Objective-C
+
+en: Dart source
+tr: Код на Dart
+
+en: Elixir source
+tr: Код на Elixir
+
+en: Erlang source
+tr: Код на Erlang
+
+en: Haskell source
+tr: Код на Haskell
+
+en: Clojure source
+tr: Код на Clojure
+
+en: Lisp source
+tr: Код на Lisp
+
+en: OCaml source
+tr: Код на OCaml
+
+en: Nim source
+tr: Код на Nim
+
+en: Zig source
+tr: Код на Zig
+
+en: D source
+tr: Код на D
+
+en: Pascal source
+tr: Код на Pascal
+
+en: Assembler source
+tr: Код на асемблер
+
+en: JavaScript
+tr: JavaScript
+
+en: TypeScript
+tr: TypeScript
+
+en: Web component
+tr: Уеб компонент
+
+en: Style sheet
+tr: Таблица със стилове
+
+en: XML document
+tr: XML документ
+
+en: SQL script
+tr: SQL скрипт
+
+en: Interface definition
+tr: Описание на интерфейс
+
+en: PowerShell script
+tr: PowerShell скрипт
+
+en: Batch file
+tr: Пакетен файл
+
+en: Script
+tr: Скрипт
+
+en: Shader
+tr: Шейдър
+
+en: Difference
+tr: Разлики
+
+en: Project
+tr: Проект
+
+# ---- Messages of the file engine, archives and Windows calls ----
+
+msg: This item could not be found. It may have been moved, renamed or deleted.
+tr: Елементът не е намерен. Може да е преместен, преименуван или изтрит.
+
+msg: There is already an item with this name in this location.
+tr: На това място вече има елемент с това име.
+
+msg: There is already an item with this name in this location, but it cannot be examined. Nothing was done with it.
+tr: На това място вече има елемент с това име, но той не може да бъде проверен. Нищо не е направено с него.
+
+msg: The destination folder is inside the folder being copied or moved.
+tr: Целевата папка е вътре в папката, която се копира или премества.
+
+msg: Windows could not start another thread.
+tr: Windows не можа да стартира нова нишка.
+
+msg: The operation stopped because of an internal error.
+tr: Операцията спря заради вътрешна грешка.
+
+msg: Internal error: the operation was stopped
+tr: Вътрешна грешка: операцията беше спряна
+
+msg: Archives are not handled by this engine.
+tr: Архивите не се обработват по този начин.
+
+msg: Access was denied.
+tr: Достъпът е отказан.
+
+msg: Access to this item was denied.
+tr: Достъпът до този елемент е отказан.
+
+msg: The destination folder could not be found.
+tr: Целевата папка не е намерена.
+
+msg: The folder could not be found.
+tr: Папката не е намерена.
+
+msg: A whole drive cannot be copied or moved. Select its contents instead.
+tr: Цяло устройство не може да се копира или премества. Изберете съдържанието му.
+
+msg: A whole drive cannot be copied at once. Select its contents instead.
+tr: Цяло устройство не може да се копира наведнъж. Изберете съдържанието му.
+
+msg: A whole drive cannot be deleted or moved.
+tr: Цяло устройство не може да се изтрие или премести.
+
+msg: This cannot be done with a whole drive.
+tr: Това не може да се направи с цяло устройство.
+
+msg: Windows needs this folder. It cannot be deleted or moved.
+tr: Тази папка е нужна на Windows. Тя не може да се изтрие или премести.
+
+msg: The item is already in this folder.
+tr: Елементът вече е в тази папка.
+
+msg: The item is already in the Recycle Bin.
+tr: Елементът вече е в кошчето.
+
+msg: The item cannot be moved to the Recycle Bin.
+tr: Елементът не може да се премести в кошчето.
+
+msg: The file is too large for the file system of the destination (FAT32, at most 4 GB).
+tr: Файлът е твърде голям за файловата система на целта (FAT32, най-много 4 ГБ).
+
+msg: The file is too large for the destination file system.
+tr: Файлът е твърде голям за файловата система на целта.
+
+msg: There is not enough space on the destination disk: {needed} needed, {free} free. Nothing was copied.
+tr: На целевия диск няма достатъчно място: нужни са {needed}, свободни са {free}. Нищо не е копирано.
+
+msg: There is not enough space on the destination disk.
+tr: На целевия диск няма достатъчно място.
+
+msg: There is not enough space: {needed} needed, {free} free
+tr: Няма достатъчно място: нужни са {needed}, свободни са {free}
+
+msg: The destination disk is full. Not everything was copied.
+tr: Целевият диск е пълен. Не всичко е копирано.
+
+msg: The item was copied, but the original could not be deleted: {error}
+tr: Елементът е копиран, но оригиналът не можа да бъде изтрит: {error}
+
+msg: The folder's additional data could not be moved, so the folder was kept: {error}
+tr: Допълнителните данни на папката не можаха да се преместят, затова папката е запазена: {error}
+
+msg: The destination cannot store it.
+tr: Целта не може да го съхрани.
+
+msg: The copy has disappeared. The original was kept.
+tr: Копието е изчезнало. Оригиналът е запазен.
+
+msg: The source and the destination are the same file. It was kept.
+tr: Източникът и целта са един и същ файл. Той е запазен.
+
+msg: The source and the destination are the same file.
+tr: Източникът и целта са един и същ файл.
+
+msg: The source and the destination are the same folder.
+tr: Източникът и целта са една и съща папка.
+
+msg: The source and the destination are the same.
+tr: Източникът и целта съвпадат.
+
+msg: The copy is not complete. The original was kept.
+tr: Копието не е пълно. Оригиналът е запазен.
+
+msg: The destination cannot store the file's additional data. The original was kept.
+tr: Целта не може да съхрани допълнителните данни на файла. Оригиналът е запазен.
+
+msg: The file is encrypted, and could not be stored encrypted at the destination.
+tr: Файлът е шифрован и не можа да се запише шифрован в целта.
+
+msg: The item is in use by another program.
+tr: Елементът се използва от друга програма.
+
+msg: The operation was cancelled.
+tr: Операцията е прекратена.
+
+msg: The folder is not empty.
+tr: Папката не е празна.
+
+msg: This item cannot be renamed.
+tr: Този елемент не може да се преименува.
+
+msg: The original location is not valid.
+tr: Първоначалното място не е валидно.
+
+msg: This item was changed or replaced by another program in the meantime. It was left alone.
+tr: Междувременно друга програма е променила или заместила този елемент. Той е оставен непроменен.
+
+msg: This drive cannot tell its files apart reliably, so nothing was replaced.
+tr: Това устройство не различава надеждно файловете си, затова нищо не е заместено.
+
+msg: The operation could not be completed for this item.
+tr: Операцията не можа да завърши за този елемент.
+
+msg: Administrator permission is needed.
+tr: Нужни са администраторски права.
+
+msg: You do not have permission to write to the destination folder.
+tr: Нямате право да записвате в целевата папка.
+
+msg: The item is read-only.
+tr: Елементът е само за четене.
+
+msg: The destination already has a file with the name of this folder.
+tr: В целта вече има файл с името на тази папка.
+
+msg: The destination already has a folder with the name of this file.
+tr: В целта вече има папка с името на този файл.
+
+msg: The path is too long.
+tr: Пътят е твърде дълъг.
+
+msg: The name is too long.
+tr: Името е твърде дълго.
+
+msg: The name is not valid there.
+tr: Името не е валидно там.
+
+msg: The network connection was lost.
+tr: Мрежовата връзка прекъсна.
+
+msg: The online file is not available right now.
+tr: Онлайн файлът не е достъпен в момента.
+
+msg: The file is available online only
+tr: Файлът е само в облака
+
+msg: The clipboard is in use by another program ({error}).
+tr: Клипбордът се използва от друга програма ({error}).
+
+msg: The menu could not be shown.
+tr: Менюто не можа да се покаже.
+
+msg: “{text}” is not a valid location.
+tr: „{text}“ не е валидно място.
+
+msg: Windows programs cannot work with this name. Rename the item first.
+tr: Програмите на Windows не могат да работят с това име. Първо преименувайте елемента.
+
+msg: The item is password-protected
+tr: Елементът е защитен с парола
+
+msg: The compression method is not supported
+tr: Методът на компресиране не се поддържа
+
+msg: This is not a valid name for an archive
+tr: Това не е валидно име за архив
+
+msg: There is nothing to compress
+tr: Няма нищо за компресиране
+
+msg: Skipped: links are not followed
+tr: Пропуснато: връзките не се следват
+
+msg: Skipped: symbolic links are not extracted
+tr: Пропуснато: символните връзки не се извличат
+
+msg: The file keeps growing
+tr: Файлът продължава да расте
+
+msg: The archive has several items of the same name; only the last one of each is extracted
+tr: В архива има няколко елемента с едно и също име; извлича се само последният от всяко
+
+msg: The item is larger than the archive says
+tr: Елементът е по-голям от посоченото в архива
+
+msg: The item is incomplete
+tr: Елементът е непълен
+
+msg: There is no folder "{folder}" in the archive
+tr: В архива няма папка „{folder}“
+
+msg: Refused: the name is an absolute path
+tr: Отказано: името е абсолютен път
+
+msg: Refused: the item has no name
+tr: Отказано: елементът няма име
+
+msg: Refused: the path leads out of the destination folder
+tr: Отказано: пътят излиза извън целевата папка
+
+msg: Refused: too many nested folders
+tr: Отказано: твърде много вложени папки
+
+msg: Refused: "{part}" is not a valid name. {error}
+tr: Отказано: „{part}“ не е валидно име. {error}
+
+msg: The item is not in the archive
+tr: Елементът не е в архива

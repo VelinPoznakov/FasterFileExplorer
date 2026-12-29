@@ -6,6 +6,7 @@ use super::widgets::{self, IconButton};
 use crate::state::{App, RunningOp};
 use eframe::egui::{self, Align2, Area, Id, Order, Ui, vec2};
 use fx_core::format;
+use fx_core::i18n::{tr, trf};
 use fx_core::ops::OpProgress;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -97,12 +98,14 @@ fn key(op: &RunningOp) -> usize {
 fn describe(p: &OpProgress, speed: &Speed, paused: bool) -> String {
     let mut parts = Vec::new();
     if p.total == 0 {
-        parts.push("Preparing...".to_owned());
+        parts.push(tr("Preparing...").to_owned());
     } else if p.in_bytes {
-        parts.push(format!(
-            "{} of {}",
-            format::size(p.done),
-            format::size(p.total)
+        parts.push(trf(
+            "{done} of {total}",
+            &[
+                ("done", &format::size(p.done)),
+                ("total", &format::size(p.total)),
+            ],
         ));
     } else {
         parts.push(format!(
@@ -111,13 +114,16 @@ fn describe(p: &OpProgress, speed: &Speed, paused: bool) -> String {
         ));
     }
     if paused {
-        parts.push("paused".into());
+        parts.push(tr("paused").into());
     } else {
         if p.in_bytes && speed.per_sec >= 1.0 {
-            parts.push(format!("{}/s", format::size(speed.per_sec as u64)));
+            parts.push(trf(
+                "{size}/s",
+                &[("size", &format::size(speed.per_sec as u64))],
+            ));
         }
         if let Some(secs) = speed.remaining(p) {
-            parts.push(format!("{} left", format::duration(secs)));
+            parts.push(trf("{time} left", &[("time", &format::duration(secs))]));
         }
     }
     parts.join(", ")
@@ -174,9 +180,9 @@ pub fn show(ui: &Ui, app: &mut App) {
                 let screen = ui.ctx().content_rect();
                 ui.set_width((screen.width() - 60.0).clamp(160.0, 360.0));
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("File operations").font(medium(13.5)));
+                    ui.label(egui::RichText::new(tr("File operations")).font(medium(13.5)));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if IconButton::new(Icon::ChevronDown, "Hide")
+                        if IconButton::new(Icon::ChevronDown, tr("Hide"))
                             .size(22.0)
                             .show(ui, &t)
                             .clicked()
@@ -216,14 +222,14 @@ fn operation(ui: &mut Ui, t: &Theme, slot: &mut Slot, op: Option<&RunningOp>, no
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let cancel = IconButton::new(Icon::Close, "Cancel operation")
+            let cancel = IconButton::new(Icon::Close, tr("Cancel operation"))
                 .enabled(running)
                 .size(24.0)
                 .show(ui, t);
             let (icon, label) = if paused {
-                (Icon::Play, "Resume operation")
+                (Icon::Play, tr("Resume operation"))
             } else {
-                (Icon::Pause, "Pause operation")
+                (Icon::Pause, tr("Pause operation"))
             };
             let pause = IconButton::new(icon, label)
                 .enabled(running)
@@ -249,9 +255,9 @@ fn operation(ui: &mut Ui, t: &Theme, slot: &mut Slot, op: Option<&RunningOp>, no
     };
     widgets::progress(ui, t, share, running && !paused && !asking);
     let state = match control {
-        None => "Done".to_owned(),
-        Some(_) if !running => "Cancelling...".to_owned(),
-        Some(_) if asking => "Waiting for your decision".to_owned(),
+        None => tr("Done").to_owned(),
+        Some(_) if !running => tr("Cancelling...").to_owned(),
+        Some(_) if asking => tr("Waiting for your decision").to_owned(),
         Some(_) => describe(&p, &slot.speed, paused),
     };
     // Both lines are always there, so that the buttons above keep their place.

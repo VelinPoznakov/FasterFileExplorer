@@ -5,6 +5,7 @@ use super::widgets::{self, IconButton};
 use crate::Action;
 use crate::state::App;
 use eframe::egui::{self, Align2, Area, Id, Order, Ui, vec2};
+use fx_core::i18n::{tr, tr_msg, trf, trn};
 use fx_core::ops::{OpError, OpOutcome, OpRecord};
 
 const LIFETIME: f64 = 5.0;
@@ -32,6 +33,8 @@ pub struct Toasts {
 
 impl Toasts {
     pub fn add(&mut self, text: String, error: bool, undo: Option<u64>) {
+        // Errors of the shell and the engine come in English.
+        let text = tr_msg(&text).into_owned();
         // The same message again only restarts its time.
         self.list.retain(|t| t.text != text);
         self.push(text, error, undo, None);
@@ -76,29 +79,42 @@ pub fn op_finished(
 ) {
     let done = outcome.records.len();
     if !outcome.errors.is_empty() {
-        let n = super::statusbar::plural(outcome.errors.len(), "problem", "problems");
+        let n = outcome.errors.len() as u64;
+        let action: [(&str, &dyn std::fmt::Display); 1] = [("action", &label)];
         let text = match (done, outcome.aborted) {
-            (0, _) => format!("{label} failed"),
-            (_, true) => format!("{label} cancelled with {n}"),
+            (0, _) => trf("{action} failed", &action),
+            (_, true) => trn(
+                n,
+                "{action} cancelled with {n} problem",
+                "{action} cancelled with {n} problems",
+                &action,
+            ),
             // The rest succeeded, for example an archive without the links it cannot hold.
-            _ => format!("{label} finished with {n}"),
+            _ => trn(
+                n,
+                "{action} finished with {n} problem",
+                "{action} finished with {n} problems",
+                &action,
+            ),
         };
         show_errors(app, text, &outcome.errors);
     } else if outcome.aborted {
-        app.chrome
-            .toasts
-            .add(format!("{label} cancelled"), false, undo);
+        app.chrome.toasts.add(
+            trf("{action} cancelled", &[("action", &label)]),
+            false,
+            undo,
+        );
     } else if was_undo {
         app.chrome
             .toasts
-            .add(format!("Undone: {label}"), false, None);
+            .add(trf("Undone: {action}", &[("action", &label)]), false, None);
     } else if !matches!(
         outcome.records.as_slice(),
         [] | [OpRecord::Renamed { .. } | OpRecord::Created { .. }]
     ) {
         app.chrome
             .toasts
-            .add(format!("{label} finished"), false, undo);
+            .add(trf("{action} finished", &[("action", &label)]), false, undo);
     }
 }
 
@@ -107,7 +123,7 @@ fn show_errors(app: &mut App, title: String, errors: &[OpError]) {
         // Another dialog is in use: do not take it away from the user.
         let first = errors
             .first()
-            .map(|e| format!(": {}", e.message))
+            .map(|e| format!(": {}", tr_msg(&e.message)))
             .unwrap_or_default();
         app.chrome.toasts.add(format!("{title}{first}"), true, None);
     }
@@ -221,7 +237,7 @@ fn card(
                     ui.add(egui::Label::new(toast.text.as_str()).wrap());
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if IconButton::new(Icon::Close, "Dismiss")
+                    if IconButton::new(Icon::Close, tr("Dismiss"))
                         .size(22.0)
                         .show(ui, t)
                         .clicked()
@@ -237,7 +253,8 @@ fn card(
                         }
                     }
                     if let Some(id) = undo {
-                        let button = ui.add(egui::Button::new("Undo").corner_radius(widgets::PILL));
+                        let button =
+                            ui.add(egui::Button::new(tr("Undo")).corner_radius(widgets::PILL));
                         widgets::note_focus(&button);
                         if button.clicked() {
                             app.push(Action::UndoOperation(id));

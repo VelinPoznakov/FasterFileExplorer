@@ -2,6 +2,7 @@
 use super::worker::{Job, Poll};
 use eframe::egui;
 use fx_core::CancelToken;
+use fx_core::i18n::tr;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,7 +20,7 @@ pub fn sub_folders(dir: &Path, hidden: bool, system: bool, cancel: &CancelToken)
         out.extend(visible.map(|e| (e.name.to_string(), e.path(dir))));
     })
     .map_err(|e| match e.kind() {
-        std::io::ErrorKind::PermissionDenied => "No access to this folder".to_owned(),
+        std::io::ErrorKind::PermissionDenied => tr("No access to this folder").to_owned(),
         _ => e.to_string(),
     })?;
     out.sort_by(|a, b| fx_core::view::natural_cmp(&a.0, &b.0));
@@ -129,7 +130,7 @@ impl Tree {
             let listing = match job.poll() {
                 Poll::Pending => continue,
                 Poll::Ready(l) => l,
-                Poll::Lost => Err("This folder cannot be listed".into()),
+                Poll::Lost => Err(tr("This folder cannot be listed").into()),
             };
             node.job = None;
             node.children = Some(listing.map(|l| {
@@ -155,7 +156,7 @@ impl Tree {
         match &node.children {
             None => visit(Line::Note {
                 depth,
-                text: "Loading...".into(),
+                text: tr("Loading...").into(),
             }),
             Some(Err(e)) => visit(Line::Note {
                 depth,

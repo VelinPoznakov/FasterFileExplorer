@@ -7,6 +7,7 @@ use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Galley, Id, Rect, Response, Sense, Stroke,
     StrokeKind, TextStyle, Ui, WidgetInfo, accesskit::Role, pos2, vec2,
 };
+use fx_core::i18n::tr;
 use fx_shell::images::ImageKey;
 use std::sync::Arc;
 use std::time::Duration;
@@ -295,7 +296,7 @@ pub fn spinner(ui: &mut Ui, t: &Theme) -> Response {
         ui.painter().line(points, Stroke::new(2.0, t.accent_text));
         animate(ui.ctx());
     }
-    resp.widget_info(|| WidgetInfo::labeled(Role::ProgressIndicator, true, "Loading"));
+    resp.widget_info(|| WidgetInfo::labeled(Role::ProgressIndicator, true, tr("Loading")));
     resp
 }
 
@@ -329,7 +330,7 @@ pub fn progress(ui: &mut Ui, t: &Theme, share: Option<f32>, moving: bool) {
     }
     let value = f64::from(share.unwrap_or(0.0)) * 100.0;
     resp.widget_info(|| {
-        let mut info = WidgetInfo::labeled(Role::ProgressIndicator, true, "Progress");
+        let mut info = WidgetInfo::labeled(Role::ProgressIndicator, true, tr("Progress"));
         info.value = Some(value);
         info
     });

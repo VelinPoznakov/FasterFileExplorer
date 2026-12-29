@@ -7,6 +7,7 @@ use crate::Action;
 use crate::state::App;
 use crossbeam_channel::{Receiver, TryRecvError};
 use eframe::egui::{self, Id, Popup, PopupKind, Pos2, Ui};
+use fx_core::i18n::{tr, trf};
 use fx_core::{Entry, Location};
 use fx_shell::context_menu::{MenuResult, MenuTarget};
 use std::path::PathBuf;
@@ -96,11 +97,17 @@ fn icon_row(ui: &mut Ui, app: &mut App, t: &Theme, c: Can) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         for (icon, label, keys, on, action) in [
-            (Icon::Cut, "Cut", "Ctrl+X", c.cut, Action::Cut),
-            (Icon::Copy, "Copy", "Ctrl+C", c.copy, Action::Copy),
-            (Icon::Paste, "Paste", "Ctrl+V", c.paste, Action::Paste),
-            (Icon::Rename, "Rename", "F2", c.rename, Action::Rename),
-            (Icon::Delete, "Delete", "Delete", c.delete, Action::Delete),
+            (Icon::Cut, tr("Cut"), "Ctrl+X", c.cut, Action::Cut),
+            (Icon::Copy, tr("Copy"), "Ctrl+C", c.copy, Action::Copy),
+            (Icon::Paste, tr("Paste"), "Ctrl+V", c.paste, Action::Paste),
+            (Icon::Rename, tr("Rename"), "F2", c.rename, Action::Rename),
+            (
+                Icon::Delete,
+                tr("Delete"),
+                "Delete",
+                c.delete,
+                Action::Delete,
+            ),
         ] {
             if IconButton::new(icon, label)
                 .shortcut(keys)
@@ -124,11 +131,11 @@ fn items(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, pos: Pos2) {
             app,
             t,
             Icon::Restore,
-            "Restore",
+            tr("Restore"),
             "",
             Action::RestoreSelection,
         );
-        if MenuItem::new(Icon::Delete, "Delete permanently")
+        if MenuItem::new(Icon::Delete, tr("Delete permanently"))
             .shortcut("Delete")
             .danger()
             .show(ui, t)
@@ -142,7 +149,7 @@ fn items(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, pos: Pos2) {
             app,
             t,
             Icon::Info,
-            "Properties",
+            tr("Properties"),
             "Alt+Enter",
             Action::Properties,
         );
@@ -154,7 +161,7 @@ fn items(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, pos: Pos2) {
             app,
             t,
             Icon::Folder,
-            "Open",
+            tr("Open"),
             "Enter",
             Action::OpenSelection,
         );
@@ -163,17 +170,17 @@ fn items(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, pos: Pos2) {
             app,
             t,
             Icon::Zip,
-            "Extract selected",
+            tr("Extract selected"),
             "",
             Action::ExtractAll,
         );
-        entry(ui, app, t, Icon::Copy, "Copy", "Ctrl+C", Action::Copy);
+        entry(ui, app, t, Icon::Copy, tr("Copy"), "Ctrl+C", Action::Copy);
         entry(
             ui,
             app,
             t,
             Icon::Link,
-            "Copy as path",
+            tr("Copy as path"),
             "Ctrl+Shift+C",
             Action::CopyPath,
         );
@@ -202,7 +209,7 @@ fn items(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, pos: Pos2) {
         } else {
             Icon::Document
         },
-        "Open",
+        tr("Open"),
         "Enter",
         Action::OpenSelection,
     );
@@ -212,7 +219,7 @@ fn items(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, pos: Pos2) {
             app,
             t,
             Icon::Add,
-            "Open in new tab",
+            tr("Open in new tab"),
             "",
             Action::OpenSelectionNewTab,
         );
@@ -226,21 +233,29 @@ fn items(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, pos: Pos2) {
             app,
             t,
             Icon::Folder,
-            "Open file location",
+            tr("Open file location"),
             "",
             Action::Reveal(s.path.clone()),
         );
     }
     menu_separator(ui, t);
     if c.extract {
-        entry(ui, app, t, Icon::Zip, "Extract all", "", Action::ExtractAll);
+        entry(
+            ui,
+            app,
+            t,
+            Icon::Zip,
+            tr("Extract all"),
+            "",
+            Action::ExtractAll,
+        );
     }
     entry(
         ui,
         app,
         t,
         Icon::Zip,
-        "Compress to ZIP file",
+        tr("Compress to ZIP file"),
         "",
         Action::CompressToZip,
     );
@@ -249,18 +264,26 @@ fn items(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, pos: Pos2) {
         app,
         t,
         Icon::Link,
-        "Copy as path",
+        tr("Copy as path"),
         "Ctrl+Shift+C",
         Action::CopyPath,
     );
     if !search {
-        entry(ui, app, t, Icon::Copy, "Duplicate", "", Action::Duplicate);
+        entry(
+            ui,
+            app,
+            t,
+            Icon::Copy,
+            tr("Duplicate"),
+            "",
+            Action::Duplicate,
+        );
         entry(
             ui,
             app,
             t,
             Icon::Link,
-            "Create shortcut",
+            tr("Create shortcut"),
             "",
             Action::CreateShortcut,
         );
@@ -272,11 +295,11 @@ fn items(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, pos: Pos2) {
         t,
         Icon::Hidden,
         if hidden {
-            "Show again (remove hidden attribute)"
+            tr("Show again (remove hidden attribute)")
         } else if single.is_some() {
-            "Hide"
+            tr("Hide")
         } else {
-            "Toggle hidden attribute"
+            tr("Toggle hidden attribute")
         },
         "",
         Action::ToggleHiddenAttribute,
@@ -287,7 +310,7 @@ fn items(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, pos: Pos2) {
         app,
         t,
         Icon::Info,
-        "Properties",
+        tr("Properties"),
         "Alt+Enter",
         Action::Properties,
     );
@@ -298,7 +321,7 @@ fn single_entries(ui: &mut Ui, app: &mut App, t: &Theme, s: &Single) {
     if s.entry.is_dir() {
         let loc = Location::Folder(s.path.clone());
         if app.tab().panes.len() > 1
-            && MenuItem::new(Icon::DualPane, "Open in other pane")
+            && MenuItem::new(Icon::DualPane, tr("Open in other pane"))
                 .show(ui, t)
                 .clicked()
         {
@@ -308,9 +331,9 @@ fn single_entries(ui: &mut Ui, app: &mut App, t: &Theme, s: &Single) {
         }
         let pinned = super::tabs::is_pinned(app, &s.path);
         let (icon, text) = if pinned {
-            (Icon::Unpin, "Unpin folder")
+            (Icon::Unpin, tr("Unpin folder"))
         } else {
-            (Icon::Pin, "Pin folder")
+            (Icon::Pin, tr("Pin folder"))
         };
         entry(
             ui,
@@ -326,7 +349,7 @@ fn single_entries(ui: &mut Ui, app: &mut App, t: &Theme, s: &Single) {
             app,
             t,
             Icon::Terminal,
-            "Open terminal here",
+            tr("Open terminal here"),
             "",
             Action::OpenTerminal,
         );
@@ -337,7 +360,7 @@ fn single_entries(ui: &mut Ui, app: &mut App, t: &Theme, s: &Single) {
         app,
         t,
         Icon::OpenWith,
-        "Open with...",
+        tr("Open with..."),
         "",
         Action::OpenWith,
     );
@@ -347,7 +370,7 @@ fn single_entries(ui: &mut Ui, app: &mut App, t: &Theme, s: &Single) {
             app,
             t,
             Icon::Shield,
-            "Run as administrator",
+            tr("Run as administrator"),
             "",
             Action::RunAsAdmin,
         );
@@ -357,14 +380,14 @@ fn single_entries(ui: &mut Ui, app: &mut App, t: &Theme, s: &Single) {
 fn background(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, pos: Pos2) {
     if c.bin {
         let full = !app.pane().entries.is_empty();
-        if MenuItem::new(Icon::Delete, "Empty Recycle Bin")
+        if MenuItem::new(Icon::Delete, tr("Empty Recycle Bin"))
             .enabled(full)
             .show(ui, t)
             .clicked()
         {
             app.push(Action::ConfirmEmptyRecycleBin);
         }
-        if MenuItem::new(Icon::Restore, "Restore all items")
+        if MenuItem::new(Icon::Restore, tr("Restore all items"))
             .enabled(full)
             .show(ui, t)
             .clicked()
@@ -374,18 +397,34 @@ fn background(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, pos: Pos2) {
         menu_separator(ui, t);
     }
     if c.archive {
-        entry(ui, app, t, Icon::Zip, "Extract all", "", Action::ExtractAll);
+        entry(
+            ui,
+            app,
+            t,
+            Icon::Zip,
+            tr("Extract all"),
+            "",
+            Action::ExtractAll,
+        );
         menu_separator(ui, t);
     }
-    MenuItem::new(Icon::View, "View").submenu(ui, t, |ui| toolbar::view_modes(ui, app, t));
-    MenuItem::new(Icon::Sort, "Sort by").submenu(ui, t, |ui| toolbar::sort_menu(ui, app, t));
-    MenuItem::new(Icon::Group, "Group by").submenu(ui, t, |ui| toolbar::group_menu(ui, app, t));
-    entry(ui, app, t, Icon::Refresh, "Refresh", "F5", Action::Refresh);
+    MenuItem::new(Icon::View, tr("View")).submenu(ui, t, |ui| toolbar::view_modes(ui, app, t));
+    MenuItem::new(Icon::Sort, tr("Sort by")).submenu(ui, t, |ui| toolbar::sort_menu(ui, app, t));
+    MenuItem::new(Icon::Group, tr("Group by")).submenu(ui, t, |ui| toolbar::group_menu(ui, app, t));
+    entry(
+        ui,
+        app,
+        t,
+        Icon::Refresh,
+        tr("Refresh"),
+        "F5",
+        Action::Refresh,
+    );
     if !c.create {
         return;
     }
     menu_separator(ui, t);
-    if MenuItem::new(Icon::Paste, "Paste")
+    if MenuItem::new(Icon::Paste, tr("Paste"))
         .shortcut("Ctrl+V")
         .enabled(c.paste)
         .show(ui, t)
@@ -393,7 +432,7 @@ fn background(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, pos: Pos2) {
     {
         app.push(Action::Paste);
     }
-    if MenuItem::new(Icon::Link, "Paste shortcut")
+    if MenuItem::new(Icon::Link, tr("Paste shortcut"))
         .enabled(c.paste)
         .show(ui, t)
         .clicked()
@@ -401,8 +440,11 @@ fn background(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, pos: Pos2) {
         app.push(Action::PasteShortcut);
     }
     // Always there: it may become possible while the menu is open.
-    let undo = app.undo.undo_label().map(|l| format!("Undo {l}"));
-    if MenuItem::new(Icon::Undo, undo.as_deref().unwrap_or("Undo"))
+    let undo = app
+        .undo
+        .undo_label()
+        .map(|l| trf("Undo {action}", &[("action", &l)]));
+    if MenuItem::new(Icon::Undo, undo.as_deref().unwrap_or(tr("Undo")))
         .shortcut("Ctrl+Z")
         .enabled(undo.is_some())
         .show(ui, t)
@@ -411,13 +453,13 @@ fn background(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, pos: Pos2) {
         app.push(Action::Undo);
     }
     menu_separator(ui, t);
-    MenuItem::new(Icon::Add, "New").submenu(ui, t, |ui| toolbar::new_menu(ui, app, t));
+    MenuItem::new(Icon::Add, tr("New")).submenu(ui, t, |ui| toolbar::new_menu(ui, app, t));
     if let Some(dir) = app.pane().location().folder().map(PathBuf::from) {
         let pinned = super::tabs::is_pinned(app, &dir);
         let (icon, text) = if pinned {
-            (Icon::Unpin, "Unpin this folder")
+            (Icon::Unpin, tr("Unpin this folder"))
         } else {
-            (Icon::Pin, "Pin this folder")
+            (Icon::Pin, tr("Pin this folder"))
         };
         entry(ui, app, t, icon, text, "", Action::TogglePin(dir));
     }
@@ -426,7 +468,7 @@ fn background(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, pos: Pos2) {
         app,
         t,
         Icon::Terminal,
-        "Open terminal here",
+        tr("Open terminal here"),
         "",
         Action::OpenTerminal,
     );
@@ -436,7 +478,7 @@ fn background(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, pos: Pos2) {
         app,
         t,
         Icon::Info,
-        "Properties",
+        tr("Properties"),
         "Alt+Enter",
         Action::Properties,
     );
@@ -445,7 +487,7 @@ fn background(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, pos: Pos2) {
 
 fn more(ui: &mut Ui, app: &mut App, t: &Theme, background: bool, pos: Pos2) {
     menu_separator(ui, t);
-    if MenuItem::new(Icon::More, "Show more options")
+    if MenuItem::new(Icon::More, tr("Show more options"))
         .shortcut("Shift+F10")
         .show(ui, t)
         .clicked()
@@ -478,7 +520,7 @@ pub fn native(ctx: &egui::Context, app: &mut App, pos: Pos2, background: bool, e
     if let MenuTarget::Items(paths) = &target
         && paths.iter().any(|p| p.parent() != paths[0].parent())
     {
-        let text = "Windows can show this menu only for items of one folder.".into();
+        let text = tr("Windows can show this menu only for items of one folder.").into();
         app.push(Action::Toast { text, error: false });
         return;
     }
@@ -541,14 +583,14 @@ fn changes_nothing(verb: &str) -> bool {
 /// For the message that it can't be undone.
 fn command_name(verb: Option<&str>) -> String {
     let name = match verb.map(str::to_ascii_lowercase).as_deref() {
-        Some("delete") => "Delete",
-        Some("paste") => "Paste",
-        Some("pastelink") => "Paste shortcut",
-        Some("link") => "Create shortcut",
-        Some("rename") => "Rename",
-        _ => return "Command from Windows' menu".to_owned(),
+        Some("delete") => tr("Delete"),
+        Some("paste") => tr("Paste"),
+        Some("pastelink") => tr("Paste shortcut"),
+        Some("link") => tr("Create shortcut"),
+        Some("rename") => tr("Rename"),
+        _ => return tr("Command from Windows' menu").to_owned(),
     };
-    format!("{name} (Windows' menu)")
+    trf("{command} (Windows' menu)", &[("command", &name)])
 }
 
 /// The result of Windows' menu is still to come.
