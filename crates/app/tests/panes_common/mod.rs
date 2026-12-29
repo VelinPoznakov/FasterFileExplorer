@@ -150,7 +150,7 @@ impl T {
     #[track_caller]
     pub fn at(&self, name: &str) -> Pos2 {
         let r = self.rect(name);
-        egui::pos2(r.left() + 36.0, r.center().y)
+        egui::pos2(r.left() + 64.0, r.center().y)
     }
 
     pub fn button(

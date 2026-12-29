@@ -117,7 +117,7 @@ impl Conflicts {
             ui,
             t,
             Icon::Warning,
-            t.accent,
+            t.accent_text,
             &format!("{files} in {folder}"),
         );
         let note = match self.mismatches {
@@ -272,7 +272,7 @@ fn row(
         room,
     );
     ui.painter()
-        .hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, t.border));
+        .hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, t.line));
 
     let mut picked = None;
     let width = choices_w / 3.0;
@@ -312,7 +312,7 @@ fn segment(ui: &Ui, t: &Theme, rect: Rect, resp: &Response, text: &str, on: bool
     let (fill, ink) = if on {
         (t.accent, t.on_accent)
     } else if resp.hovered() && enabled {
-        (t.hover_strong(), t.text)
+        (t.hover, t.text)
     } else {
         (t.raised, t.text)
     };
@@ -322,12 +322,12 @@ fn segment(ui: &Ui, t: &Theme, rect: Rect, resp: &Response, text: &str, on: bool
         ink.gamma_multiply(0.4)
     };
     let line = if resp.has_focus() {
-        Stroke::new(1.5, t.text)
+        Stroke::new(1.5, if on { t.text } else { t.accent_text })
     } else {
-        Stroke::new(1.0, t.border)
+        Stroke::new(1.0, t.line)
     };
     ui.painter()
-        .rect(rect, t.radius(), fill, line, StrokeKind::Inside);
+        .rect(rect, widgets::PILL, fill, line, StrokeKind::Inside);
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
@@ -387,7 +387,7 @@ fn side(
             pos2(x, at.y),
             &marks.join(", "),
             font,
-            t.accent,
+            t.accent_text,
             end - x,
         );
     }

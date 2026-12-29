@@ -1,9 +1,12 @@
-//! Navigation pane: home, pinned folders, cloud folders, drives as a folder tree, network and Recycle Bin.
+//! Navigation pane with the sections Favorites (home, pinned folders), Cloud and Locations (drives as a folder tree, network,
+//! Recycle Bin). In narrow windows it is hidden and slides over the file list when asked for.
+use super::fonts::medium;
 use super::icons::{self, Icon};
 use super::places::used_share;
 use super::theme::Theme;
 use super::tree::{Line, Tree};
-use super::widgets::{self, MenuItem, menu_separator};
+use super::widgets::{self, IconButton, MenuItem, menu_separator};
+use crate::pictures::Pic;
 use crate::state::App;
 use crate::{Action, panes};
 use eframe::egui::{
@@ -11,7 +14,6 @@ use eframe::egui::{
 };
 use fx_core::Location;
 use fx_core::location::same_path;
-use fx_shell::images::ImageKey;
 use fx_shell::places::DriveKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,6 +28,9 @@ pub struct Sidebar {
     network_open: bool,
     /// Pinned item being moved.
     dragged_pin: Option<usize>,
+    /// Laid over the file list: open for the place it was opened at.
+    floating: Option<Location>,
+    docked: bool,
 }
 
 impl Default for Sidebar {
@@ -35,6 +40,8 @@ impl Default for Sidebar {
             this_pc_open: true,
             network_open: false,
             dragged_pin: None,
+            floating: None,
+            docked: true,
         }
     }
 }
@@ -58,7 +65,8 @@ enum Kind {
     Folder,
     NetPlace,
     Note,
-    Gap,
+    /// Title of a section.
+    Section,
 }
 
 #[derive(Clone, Debug)]
@@ -102,14 +110,17 @@ pub fn folder_label(path: &Path) -> String {
 fn rows(app: &App) -> Vec<Row> {
     let side = &app.chrome.sidebar;
     let places = &app.chrome.places;
-    let gap = || Row::new(Kind::Gap, 0, "", None);
+    let section = |title: &'static str| Row::new(Kind::Section, 0, title, None);
     // Dropping folders on Home pins them, as in Explorer.
     let home = if app.panes.dragging() {
         "Home (drop to pin)"
     } else {
         "Home"
     };
-    let mut v = vec![Row::new(Kind::Virtual(Location::Home), 0, home, None)];
+    let mut v = vec![
+        section("Favorites"),
+        Row::new(Kind::Virtual(Location::Home), 0, home, None),
+    ];
     for (i, p) in app.settings.pinned.iter().enumerate() {
         // Localised names for the known folders, plain names for everything else.
         let known = places.folders.known.iter().find(|k| same_path(&k.path, p));
@@ -119,7 +130,9 @@ fn rows(app: &App) -> Vec<Row> {
     if !places.settled() {
         return v;
     }
-    v.push(gap());
+    if !places.folders.cloud.is_empty() {
+        v.push(section("Cloud"));
+    }
     for c in &places.folders.cloud {
         v.push(Row::new(
             Kind::Cloud,
@@ -128,14 +141,7 @@ fn rows(app: &App) -> Vec<Row> {
             Some(c.path.as_path().into()),
         ));
     }
-    // Above the parts that grow and shrink.
-    v.push(Row::new(
-        Kind::Virtual(Location::RecycleBin),
-        0,
-        "Recycle Bin",
-        None,
-    ));
-    v.push(gap());
+    v.push(section("Locations"));
     let mut pc = Row::new(Kind::Virtual(Location::ThisPc), 0, "This PC", None);
     pc.expanded = Some(side.this_pc_open);
     v.push(pc);
@@ -188,62 +194,140 @@ fn rows(app: &App) -> Vec<Row> {
             _ => v.push(Row::new(Kind::Note, 1, "Searching...", None)),
         }
     }
+    v.push(Row::new(
+        Kind::Virtual(Location::RecycleBin),
+        0,
+        "Recycle Bin",
+        None,
+    ));
     v
 }
 
+/// Windows narrower than this have no room for a permanent sidebar.
+const DOCK_FROM: f32 = 760.0;
+const WIDTH: f32 = 226.0;
+
+/// Shows or hides the sidebar; there only while it is not docked.
+pub fn toggle_button(ui: &mut Ui, app: &mut App, t: &Theme) {
+    if app.chrome.sidebar.docked {
+        return;
+    }
+    let open = app.chrome.sidebar.floating.is_some();
+    let resp = IconButton::new(Icon::Menu, "Sidebar")
+        .selected(open)
+        .size(30.0)
+        .show(ui, t);
+    if resp.clicked() {
+        if ui.ctx().content_rect().width() >= DOCK_FROM {
+            app.push(Action::ToggleSidebar);
+        } else {
+            let here = app.pane().location().clone();
+            app.chrome.sidebar.floating = (!open).then_some(here);
+        }
+    }
+}
+
 pub fn show(ui: &mut Ui, app: &mut App) {
-    if !app.settings.sidebar_visible {
+    let t = app.chrome.theme;
+    let window = ui.available_width();
+    let docked = app.settings.sidebar_visible && window >= DOCK_FROM;
+    app.chrome.sidebar.docked = docked;
+    if !docked {
+        return;
+    }
+    app.chrome.sidebar.floating = None;
+    let frame = egui::Frame::new().fill(t.sidebar);
+    egui::Panel::left("chrome-sidebar")
+        .resizable(true)
+        .default_size(WIDTH)
+        .size_range(180.0..=(window * 0.4).clamp(190.0, 520.0))
+        .frame(frame)
+        .show(ui, |ui| content(ui, app, &t));
+}
+
+/// The sidebar of a narrow window, above everything but menus and dialogs. Closes after its work is done.
+pub fn show_floating(ui: &Ui, app: &mut App) {
+    if app.chrome.sidebar.floating.is_none() {
         return;
     }
     let t = app.chrome.theme;
-    let window = ui.available_width();
-    // Too narrow for a useful file list next to it.
-    if window < 420.0 {
-        return;
-    }
-    let frame = egui::Frame::new()
-        .fill(t.surface)
-        .inner_margin(egui::Margin {
-            left: 4,
-            right: 0,
-            top: 6,
-            bottom: 4,
-        });
-    egui::Panel::left("chrome-sidebar")
-        .resizable(true)
-        .default_size(228.0)
-        .size_range(140.0..=(window * 0.5).clamp(150.0, 520.0))
-        .frame(frame)
-        .show(ui, |ui| {
-            let rows = rows(app);
-            let here = app.pane().location().clone();
-            ui.spacing_mut().item_spacing = vec2(0.0, 1.0);
-            let height = t.row_height + 2.0;
-            let gap = 9.0;
-            egui::ScrollArea::vertical()
-                .id_salt("sidebar-scroll")
-                .auto_shrink([false, false])
-                .show_viewport(ui, |ui, view| {
-                    let origin = ui.max_rect().min;
-                    let width = ui.available_width() - 4.0;
-                    let mut y = 0.0;
-                    for row in &rows {
-                        let h = if matches!(row.kind, Kind::Gap) {
-                            gap
-                        } else {
-                            height
-                        };
-                        // Pinned rows are always built: a drag must survive scrolling.
-                        let visible = y + h >= view.top() && y <= view.bottom();
-                        if visible || matches!(row.kind, Kind::Pin(_)) {
-                            let rect =
-                                Rect::from_min_size(origin + vec2(0.0, y), vec2(width, h - 1.0));
-                            show_row(ui, app, &t, row, rect, &here);
-                        }
-                        y += h;
-                    }
-                    ui.allocate_rect(Rect::from_min_size(origin, vec2(width, y)), Sense::hover());
+    let ctx = ui.ctx().clone();
+    let window = ctx.content_rect();
+    let top = 42.0;
+    let size = vec2(
+        WIDTH.min(window.width() - 60.0),
+        window.height() - top - 8.0,
+    );
+    let shown = egui::Area::new(Id::unique("floating-sidebar"))
+        .order(egui::Order::Middle)
+        .fixed_pos(window.min + vec2(8.0, top))
+        .show(&ctx, |ui| {
+            egui::Frame::new()
+                .fill(t.sidebar)
+                .stroke(Stroke::new(1.0, t.line))
+                .corner_radius(super::theme::MENU_RADIUS)
+                .shadow(t.shadow())
+                .show(ui, |ui| {
+                    ui.set_min_size(size);
+                    ui.set_max_size(size);
+                    content(ui, app, &t);
                 });
+        });
+    let (pressed, escape) = ctx.input(|i| {
+        let at = i.pointer.any_pressed().then(|| i.pointer.interact_pos());
+        (at.flatten(), i.key_pressed(egui::Key::Escape))
+    });
+    let menu = egui::Popup::is_any_open(&ctx);
+    // The toggle button above deals with clicks on itself.
+    let outside = pressed
+        .is_some_and(|p| p.y > window.top() + top && !shown.response.rect.contains(p) && !menu);
+    let moved = app.chrome.sidebar.floating.as_ref() != Some(app.pane().location());
+    if outside || moved || (escape && !menu) {
+        app.chrome.sidebar.floating = None;
+    }
+}
+
+const PAD: f32 = 10.0;
+
+fn row_height(t: &Theme, compact: bool, row: &Row) -> f32 {
+    let item = if compact { 26.0 } else { 32.0 };
+    match row.kind {
+        Kind::Section => item + 2.0,
+        Kind::Note => t.row_height - 6.0,
+        // Always the same, whether the drive has answered yet or not.
+        Kind::Drive(_) => item + 12.0,
+        _ => item,
+    }
+}
+
+fn usage(app: &App, drive: usize) -> Option<f32> {
+    app.chrome.places.drives.get(drive).and_then(used_share)
+}
+
+fn content(ui: &mut Ui, app: &mut App, t: &Theme) {
+    let rows = rows(app);
+    let here = app.pane().location().clone();
+    let compact = app.settings.compact;
+    egui::ScrollArea::vertical()
+        .id_salt("sidebar-scroll")
+        .auto_shrink([false, false])
+        .show_viewport(ui, |ui, view| {
+            let origin = ui.max_rect().min;
+            let width = ui.available_width();
+            let mut y = 6.0;
+            for row in &rows {
+                let h = row_height(t, compact, row);
+                // Pinned rows are always built: a drag must survive scrolling.
+                let visible = y + h >= view.top() && y <= view.bottom();
+                if visible || matches!(row.kind, Kind::Pin(_)) {
+                    let rect =
+                        Rect::from_min_size(origin + vec2(PAD, y), vec2(width - 2.0 * PAD, h));
+                    show_row(ui, app, t, row, rect, &here);
+                }
+                y += h;
+            }
+            let all = Rect::from_min_size(origin, vec2(width, y + 8.0));
+            ui.allocate_rect(all, Sense::hover());
         });
 }
 
@@ -256,25 +340,24 @@ fn is_current(row: &Row, here: &Location) -> bool {
 }
 
 fn show_row(ui: &mut Ui, app: &mut App, t: &Theme, row: &Row, rect: Rect, here: &Location) {
-    let indent = 14.0 * row.depth.min(12) as f32;
+    // Drives stand right below "This PC", at the same level.
+    let indent = 14.0 * row.depth.saturating_sub(1).min(12) as f32;
     let y = rect.center().y;
     match row.kind {
-        Kind::Gap => {
-            ui.painter().hline(
-                rect.shrink2(vec2(8.0, 0.0)).x_range(),
-                y,
-                Stroke::new(1.0, t.border),
-            );
+        Kind::Section => {
+            let at = pos2(rect.left() + 14.0, rect.bottom() - 11.0);
+            let room = rect.width() - 14.0;
+            widgets::line(ui, at, &row.label, medium(11.5), t.text_faint, room);
             return;
         }
         Kind::Note => {
             widgets::line(
                 ui,
-                pos2(rect.left() + indent + 26.0, y),
+                pos2(rect.left() + indent + 42.0, y),
                 &row.label,
                 widgets::small(ui),
-                t.text_dim,
-                rect.width() - indent - 30.0,
+                t.text_faint,
+                rect.width() - indent - 46.0,
             );
             return;
         }
@@ -297,50 +380,39 @@ fn show_row(ui: &mut Ui, app: &mut App, t: &Theme, row: &Row, rect: Rect, here: 
     let resp = ui.interact(rect, id, sense);
     let current = is_current(row, here);
     if ui.is_rect_visible(rect) {
-        widgets::paint_state(ui, t, rect, &resp, false);
-        if current {
-            ui.painter().rect_filled(
-                rect,
-                t.radius(),
-                if t.dark { t.hover_strong() } else { t.hover },
-            );
-            let bar =
-                Rect::from_center_size(pos2(rect.left() + 1.5, y), vec2(3.0, rect.height() * 0.55));
-            ui.painter().rect_filled(bar, 1.5, t.accent);
-        }
-        let icon = Rect::from_center_size(
-            pos2(rect.left() + indent + 30.0, y),
-            egui::Vec2::splat(16.0),
-        );
-        row_icon(ui, app, t, row, icon);
-        let mut right = rect.right() - 6.0;
-        if eject_button(ui, app, t, row, rect) {
-            right -= 24.0;
-        }
-        let left = icon.right() + 8.0;
-        let usage = match row.kind {
-            Kind::Drive(i) => app.chrome.places.drives.get(i).and_then(used_share),
+        widgets::paint_state(ui, t, rect, &resp, current);
+        let used = match row.kind {
+            Kind::Drive(i) => usage(app, i),
             _ => None,
         };
-        let text_y = if usage.is_some() { y - 3.0 } else { y };
-        widgets::line(
-            ui,
-            pos2(left, text_y),
-            &row.label,
-            widgets::body(ui),
-            t.text,
-            right - left,
+        let icon = Rect::from_center_size(
+            pos2(rect.left() + indent + 23.0, y),
+            egui::Vec2::splat(18.0),
         );
-        if let Some(used) = usage {
+        row_icon(ui, app, row, icon, current);
+        let mut right = rect.right() - 10.0;
+        if eject_button(ui, app, t, row, rect) {
+            right -= 22.0;
+        }
+        let left = icon.right() + 10.0;
+        let text_y = if used.is_some() { y - 5.0 } else { y };
+        let (font, color) = if current {
+            (medium(widgets::body(ui).size), t.on_accent)
+        } else {
+            (widgets::body(ui), t.text)
+        };
+        let at = pos2(left, text_y);
+        widgets::line(ui, at, &row.label, font, color, right - left);
+        if let Some(used) = used {
             let bar = Rect::from_min_size(
-                pos2(left, rect.bottom() - 5.0),
-                vec2((right - left).min(110.0), 3.0),
+                pos2(left, y + 7.0),
+                vec2((right - left).clamp(4.0, 126.0), 4.0),
             );
-            widgets::usage_bar(ui, t, bar, used);
+            widgets::usage_bar(ui, t, bar, used, current);
         }
     }
     widgets::describe_selected(&resp, Role::TreeItem, current, &row.label);
-    chevron(ui, app, t, row, rect, indent);
+    chevron(ui, app, t, row, rect, indent, current);
     clicks(ui, app, row, &resp);
     drops(app, row, &resp);
     if let Kind::Pin(i) = row.kind {
@@ -350,64 +422,45 @@ fn show_row(ui: &mut Ui, app: &mut App, t: &Theme, row: &Row, rect: Rect, here: 
     tooltip(app, row, resp);
 }
 
-fn row_icon(ui: &Ui, app: &mut App, t: &Theme, row: &Row, rect: Rect) {
-    let px = widgets::px(ui, rect.height());
-    let (key, glyph) = match &row.kind {
-        Kind::Virtual(Location::RecycleBin) => (
-            Some(ImageKey::RecycleBin {
-                px,
-                full: app.chrome.places.bin.0 > 0,
-            }),
-            Icon::Delete,
-        ),
-        Kind::Virtual(l) => return super::tabs::paint_location(ui, app, l, rect),
-        Kind::Cloud => (
-            row.path.as_deref().map(|p| ImageKey::Item {
-                path: p.to_path_buf(),
-                px,
-            }),
-            Icon::Cloud,
-        ),
-        Kind::Drive(_) => (
-            row.path.as_deref().map(|p| ImageKey::Item {
-                path: p.to_path_buf(),
-                px,
-            }),
-            Icon::Drive,
-        ),
-        // Asking a server for its icon could take very long.
-        Kind::NetPlace => (None, Icon::ThisPc),
-        _ => (
-            row.path
-                .as_deref()
-                .map(|p| super::tabs::folder_image(app, p, px)),
-            Icon::Folder,
-        ),
+fn row_icon(ui: &Ui, app: &mut App, row: &Row, rect: Rect, current: bool) {
+    let pic = match (&row.kind, &row.path) {
+        (Kind::Virtual(l), _) => super::tabs::location_pic(app, l),
+        (Kind::NetPlace, _) => Some(Pic::Server),
+        (_, Some(p)) => Some(super::tabs::folder_pic(app, p)),
+        _ => None,
     };
-    // Another stick may get the same letter.
-    let removable = row
-        .path
-        .as_deref()
-        .is_some_and(|p| super::toolbar::ejectable(app, p));
-    match key {
-        Some(key) if removable => widgets::image(ui, &mut app.images, rect, &key, glyph, t.accent),
-        Some(key) => widgets::lasting_image(ui, app, rect, &key, glyph, t.accent),
-        None => icons::paint(ui.painter(), rect.center(), glyph, 15.0, t.text_dim),
+    let pic = pic.unwrap_or(Pic::Folder);
+    if current {
+        widgets::picture_on_selection(ui, &mut app.images, rect, pic);
+    } else {
+        widgets::picture(ui, &mut app.images, rect, pic);
     }
 }
 
-fn chevron(ui: &mut Ui, app: &mut App, t: &Theme, row: &Row, rect: Rect, indent: f32) {
+fn chevron(
+    ui: &mut Ui,
+    app: &mut App,
+    t: &Theme,
+    row: &Row,
+    rect: Rect,
+    indent: f32,
+    current: bool,
+) {
     let Some(open) = row.expanded else { return };
     let r = Rect::from_center_size(
-        pos2(rect.left() + indent + 12.0, rect.center().y),
-        vec2(18.0, rect.height()),
+        pos2(rect.left() + indent + 6.0, rect.center().y),
+        vec2(16.0, rect.height()),
     );
     let resp = ui.interact(
         r,
         Id::unique(("side-chevron", &row.label, row.path.as_deref())),
         Sense::click(),
     );
-    let color = if resp.hovered() { t.text } else { t.text_dim };
+    let color = match (current, resp.hovered()) {
+        (true, _) => t.on_accent,
+        (_, true) => t.text,
+        _ => t.text_faint,
+    };
     icons::paint(
         ui.painter(),
         r.center(),
@@ -416,7 +469,7 @@ fn chevron(ui: &mut Ui, app: &mut App, t: &Theme, row: &Row, rect: Rect, indent:
         } else {
             Icon::ChevronRight
         },
-        8.0,
+        7.0,
         color,
     );
     let verb = if open { "Collapse" } else { "Expand" };
@@ -569,7 +622,7 @@ fn reorder(ui: &Ui, app: &mut App, t: &Theme, i: usize, rect: Rect, resp: &Respo
         return;
     };
     let pointer = ui.input(|input| input.pointer.latest_pos());
-    let step = rect.height() + 1.0;
+    let step = rect.height();
     // The dragged row computes the target from its own position, so it works wherever the pointer is.
     if from == i
         && let Some(p) = pointer
@@ -582,7 +635,7 @@ fn reorder(ui: &Ui, app: &mut App, t: &Theme, i: usize, rect: Rect, resp: &Respo
             ui.painter().hline(
                 rect.x_range(),
                 rect.center().y + shift,
-                Stroke::new(2.0, t.accent),
+                Stroke::new(2.0, t.accent_text),
             );
         }
         if resp.drag_stopped() {
@@ -618,8 +671,8 @@ fn eject_button(ui: &Ui, app: &mut App, t: &Theme, row: &Row, rect: Rect) -> boo
         Id::unique(("side-eject", root.as_os_str())),
         Sense::click(),
     );
-    widgets::paint_state(ui, t, r, &resp, false);
-    icons::paint(ui.painter(), r.center(), Icon::Eject, 11.0, t.text_dim);
+    widgets::paint_round(ui, t, r, &resp, false);
+    icons::paint(ui.painter(), r.center(), Icon::Eject, 11.0, t.text_faint);
     widgets::describe(&resp, Role::Button, &format!("Eject {}", row.label));
     if resp.clicked() {
         app.push(Action::Eject(root));

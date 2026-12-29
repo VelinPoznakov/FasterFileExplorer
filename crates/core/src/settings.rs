@@ -60,6 +60,8 @@ impl Default for FolderView {
 #[serde(default)]
 pub struct Settings {
     pub theme: ThemeChoice,
+    /// Accent colour of Windows instead of our own blue.
+    pub use_system_accent: bool,
     pub start_with: StartWith,
     pub show_hidden: bool,
     pub show_system: bool,
@@ -92,6 +94,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: ThemeChoice::System,
+            use_system_accent: false,
             start_with: StartWith::Home,
             show_hidden: false,
             show_system: false,

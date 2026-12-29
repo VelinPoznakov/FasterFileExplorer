@@ -6,8 +6,7 @@ use super::worker::{Job, Poll, take};
 use crate::Action;
 use crate::state::App;
 use eframe::egui::{
-    self, Id, Key, Modifiers, Popup, PopupCloseBehavior, Rect, Sense, Stroke, StrokeKind, TextEdit,
-    Ui,
+    self, Id, Key, Modifiers, Popup, PopupCloseBehavior, Rect, Sense, TextEdit, Ui,
     accesskit::Role,
     pos2,
     text::{CCursor, CCursorRange},
@@ -405,14 +404,8 @@ pub fn show(ui: &mut Ui, app: &mut App, rect: Rect) {
         edit.cursor_to_end = false;
     }
 
-    ui.painter().rect(
-        rect,
-        t.radius(),
-        t.field,
-        Stroke::new(1.0, t.accent),
-        StrokeKind::Inside,
-    );
-    let inner = rect.shrink2(vec2(10.0, 2.0));
+    super::nav::paint_field(ui, &t, rect, true);
+    let inner = rect.shrink2(vec2(18.0, 2.0));
     let field = TextEdit::singleline(&mut edit.text)
         .id(id)
         .frame(egui::Frame::NONE)
@@ -482,7 +475,9 @@ fn suggestions(ui: &Ui, t: &Theme, anchor: Rect, edit: &mut Edit) -> Option<Stri
         for (n, s) in edit.suggestions.iter().enumerate() {
             let (rect, item) =
                 ui.allocate_exact_size(vec2(ui.available_width(), t.row_height), Sense::CLICK);
-            widgets::paint_state(ui, t, rect, &item, edit.picked == Some(n));
+            let on = edit.picked == Some(n);
+            widgets::paint_state(ui, t, rect, &item, on);
+            let pick = |ink| if on { t.on_accent } else { ink };
             let icon = if s.is_dir {
                 Icon::Folder
             } else {
@@ -493,14 +488,14 @@ fn suggestions(ui: &Ui, t: &Theme, anchor: Rect, edit: &mut Edit) -> Option<Stri
                 pos2(rect.left() + 14.0, rect.center().y),
                 icon,
                 14.0,
-                t.text_dim,
+                pick(t.accent_text),
             );
             widgets::line(
                 ui,
                 pos2(rect.left() + 30.0, rect.center().y),
                 &s.label,
                 widgets::body(ui),
-                t.text,
+                pick(t.text),
                 rect.width() - 36.0,
             );
             widgets::describe(&item, Role::ListBoxOption, &s.label);

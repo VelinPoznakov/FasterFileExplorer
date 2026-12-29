@@ -1,10 +1,9 @@
-//! Status bar: counts, sizes, search progress, free space and quick view switches.
-use super::icons::Icon;
-use super::toolbar::{self, VIEW_MODES};
-use super::widgets::{self, IconButton};
+//! Status bar: counts, sizes, search progress, free space and the size of icons.
+use super::toolbar;
+use super::widgets;
 use crate::Action;
 use crate::state::{App, LoadState, Pane};
-use eframe::egui::{self, Ui, vec2};
+use eframe::egui::{self, Ui};
 use fx_core::format;
 use fx_core::view::ViewMode;
 
@@ -36,7 +35,7 @@ fn selection_text(pane: &Pane) -> Option<String> {
     if n == 0 {
         return None;
     }
-    let text = plural(n, "item selected", "items selected");
+    let text = plural(n, "selected", "selected");
     Some(if pane.selected_bytes > 0 {
         format!("{text}, {}", format::size(pane.selected_bytes))
     } else {
@@ -55,100 +54,76 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     let t = app.chrome.theme;
     let frame = egui::Frame::new()
         .fill(t.bg)
-        .inner_margin(egui::Margin::symmetric(12, 0));
+        .inner_margin(egui::Margin::symmetric(18, 0));
     egui::Panel::bottom("chrome-status")
-        .exact_size(26.0)
+        .exact_size(if app.settings.compact { 26.0 } else { 32.0 })
         .resizable(false)
         .frame(frame)
         .show(ui, |ui| {
-            ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
+            // The right side first: it knows how much it needs, the left side takes what is left.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                let faint = |text: &str| egui::RichText::new(text).small().color(t.text_faint);
                 let list = toolbar::can(app).list;
-                let mut texts = Vec::new();
-                if list {
-                    let pane = app.pane();
-                    texts.push(items_text(pane));
-                    texts.extend(selection_text(pane));
-                    if pane.searching {
-                        texts.push(format!(
-                            "Searching, {} scanned",
-                            format::count(pane.scanned)
-                        ));
-                    }
-                }
-                let wide = ui.available_width() > 520.0;
-                if let Some(d) = app
+                let free = app
                     .pane()
                     .location()
                     .folder()
                     .and_then(|p| app.chrome.places.drive_of(p))
-                    .filter(|d| wide && d.total > 0)
-                {
-                    texts.push(format!("{} free", format::size(d.free)));
+                    .filter(|d| d.total > 0)
+                    .map(|d| format!("{} free", format::size(d.free)));
+                if let Some(free) = free.filter(|_| ui.available_width() > 300.0) {
+                    ui.label(faint(&free));
                 }
-                let controls = if list { 190.0 } else { 0.0 };
-                for (n, text) in texts.iter().enumerate() {
-                    let room = ui.available_width() - controls;
-                    if room < 40.0 {
-                        break;
-                    }
-                    if n > 0 {
-                        ui.label(egui::RichText::new("|").small().color(t.border));
-                    }
-                    let label =
-                        egui::Label::new(egui::RichText::new(text).small().color(t.text_dim))
-                            .truncate();
-                    let width = widgets::text_width(ui, text, widgets::small(ui)).min(room) + 2.0;
-                    ui.allocate_ui(vec2(width, 20.0), |ui| ui.add(label));
+                if list {
+                    size_slider(ui, app);
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let running = app.ops.len();
-                    if running > 0 && !app.chrome.ops_panel.is_open() {
-                        let text = plural(running, "operation running", "operations running");
-                        if widgets::chip(ui, &t, &text, "Show progress").clicked() {
-                            app.chrome.ops_panel.set_open(true);
-                        }
+                let running = app.ops.len();
+                if running > 0 && !app.chrome.ops_panel.is_open() {
+                    let text = plural(running, "operation running", "operations running");
+                    if widgets::chip(ui, &t, &text, "Show progress").clicked() {
+                        app.chrome.ops_panel.set_open(true);
                     }
-                    if list {
-                        view_switches(ui, app);
-                    }
+                }
+                if !list {
+                    return;
+                }
+                let pane = app.pane();
+                let mut text = items_text(pane);
+                if let Some(selected) = selection_text(pane) {
+                    text = format!("{text}  \u{b7}  {selected}");
+                }
+                if pane.searching {
+                    let scanned = format::count(pane.scanned);
+                    text = format!("{text}  \u{b7}  Searching, {scanned} scanned");
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(faint(&text)).truncate());
                 });
             });
         });
 }
 
-fn view_switches(ui: &mut Ui, app: &mut App) {
-    let t = app.chrome.theme;
+/// Size of the icons, while icons are shown.
+fn size_slider(ui: &mut Ui, app: &mut App) {
     let now = app.pane().folder_view.mode;
-    for (mode, icon) in [
-        (ViewMode::Large, Icon::View),
-        (ViewMode::Tiles, Icon::Tiles),
-        (ViewMode::Details, Icon::Details),
-    ] {
-        let label = VIEW_MODES
-            .iter()
-            .find(|(m, ..)| *m == mode)
-            .map_or("", |(_, l, _)| *l);
-        if IconButton::new(icon, label)
-            .selected(now == mode)
-            .size(22.0)
-            .show(ui, &t)
-            .clicked()
-        {
-            app.push(Action::SetViewMode(mode));
-        }
+    let Some(at) = ICON_SIZES.iter().position(|m| *m == now) else {
+        return;
+    };
+    if ui.available_width() < 260.0 {
+        return;
     }
-    if let Some(at) = ICON_SIZES.iter().position(|m| *m == now)
-        && ui.available_width() > 110.0
-    {
-        let mut size = at;
-        ui.spacing_mut().slider_width = 80.0;
-        let slider = egui::Slider::new(&mut size, 0..=ICON_SIZES.len() - 1).show_value(false);
-        let resp = ui.add(slider).on_hover_text("Icon size");
-        resp.widget_info(|| egui::WidgetInfo::slider(true, size as f64, "Icon size"));
-        widgets::note_focus(&resp);
-        if size != at {
-            app.push(Action::SetViewMode(ICON_SIZES[size]));
-        }
+    let mut size = at;
+    ui.spacing_mut().slider_width = 90.0;
+    ui.spacing_mut().interact_size.y = 14.0;
+    let slider = egui::Slider::new(&mut size, 0..=ICON_SIZES.len() - 1)
+        .show_value(false)
+        .trailing_fill(true)
+        .handle_shape(egui::style::HandleShape::Circle);
+    let resp = ui.add(slider).on_hover_text("Icon size");
+    resp.widget_info(|| egui::WidgetInfo::slider(true, size as f64, "Icon size"));
+    widgets::note_focus(&resp);
+    if size != at {
+        app.push(Action::SetViewMode(ICON_SIZES[size]));
     }
 }

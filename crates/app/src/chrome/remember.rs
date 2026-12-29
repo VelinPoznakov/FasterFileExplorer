@@ -1,8 +1,7 @@
-//! What the sidebar needs for the first frame, remembered from the last run: special folders, drives, the state of the
-//! Recycle Bin and the icons that hardly ever change. Everything is verified and refreshed shortly after the start, so
-//! nothing here has to be right, and a damaged file only means a slower start.
+//! What the sidebar needs for the first frame, remembered from the last run: special folders, drives and the state of the
+//! Recycle Bin. Everything is verified and refreshed shortly after the start, so nothing here has to be right, and a damaged file
+//! only means a slower start.
 use super::places::Folders;
-use fx_shell::images::{Image, ImageKey};
 use fx_shell::places::{Drive, DriveKind, Place, drive_mask};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -29,7 +28,7 @@ const KINDS: [(DriveKind, &str); 6] = [
     (DriveKind::Unknown, "unknown"),
 ];
 
-/// Both files live next to the settings.
+/// The file lives next to the settings.
 fn beside(settings_file: &Path, name: &str) -> PathBuf {
     settings_file.with_file_name(name)
 }
@@ -184,106 +183,6 @@ fn letter_bit(path: &Path) -> Option<u32> {
     (letter.is_ascii_uppercase() && bytes.get(1) == Some(&b':')).then(|| 1 << (letter - b'A'))
 }
 
-// ---- icons ----
-
-/// Changes of system icons are rare; after this many seconds they are loaded anew.
-const ICON_LIFE: u64 = 24 * 3600;
-const MAGIC: &[u8; 8] = b"FXICONS1";
-const MAX_SIDE: u32 = 256;
-
-/// An icon and when the shell delivered it (seconds since 1970).
-pub type Icon = (ImageKey, Image, u64);
-
-fn encode(icons: &[Icon]) -> Vec<u8> {
-    let mut out = MAGIC.to_vec();
-    for (key, image, time) in icons {
-        let (kind, px, path) = match key {
-            ImageKey::Folder { px } => (0u8, *px, ""),
-            ImageKey::ThisPc { px } => (1, *px, ""),
-            ImageKey::Network { px } => (2, *px, ""),
-            ImageKey::RecycleBin { px, full: false } => (3, *px, ""),
-            ImageKey::RecycleBin { px, full: true } => (4, *px, ""),
-            ImageKey::Item { path, px } => match path.to_str() {
-                Some(path) => (5, *px, path),
-                None => continue,
-            },
-            ImageKey::Ext { .. } | ImageKey::Thumb { .. } => continue,
-        };
-        out.push(kind);
-        for n in [px, image.width, image.height, path.len() as u32] {
-            out.extend(n.to_le_bytes());
-        }
-        out.extend(time.to_le_bytes());
-        out.extend(path.as_bytes());
-        out.extend(&image.rgba);
-    }
-    out
-}
-
-/// `None` at the end and at the first thing that makes no sense.
-fn decode_one(rest: &mut &[u8]) -> Option<Icon> {
-    fn cut<'a>(rest: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
-        let (head, tail) = rest.split_at_checked(n)?;
-        *rest = tail;
-        Some(head)
-    }
-    let kind = *cut(rest, 1)?.first()?;
-    let mut number = || Some(u32::from_le_bytes(cut(rest, 4)?.try_into().ok()?));
-    let (px, width, height, len) = (number()?, number()?, number()?, number()?);
-    let time = u64::from_le_bytes(cut(rest, 8)?.try_into().ok()?);
-    if !(1..=MAX_SIDE).contains(&width) || !(1..=MAX_SIDE).contains(&height) || len > 1 << 16 {
-        return None;
-    }
-    let path = std::str::from_utf8(cut(rest, len as usize)?).ok()?;
-    let rgba = cut(rest, (width * height * 4) as usize)?.to_vec();
-    let key = match kind {
-        0 => ImageKey::Folder { px },
-        1 => ImageKey::ThisPc { px },
-        2 => ImageKey::Network { px },
-        3 | 4 => ImageKey::RecycleBin {
-            px,
-            full: kind == 4,
-        },
-        5 => ImageKey::Item {
-            path: path.into(),
-            px,
-        },
-        _ => return None,
-    };
-    Some((
-        key,
-        Image {
-            width,
-            height,
-            rgba,
-        },
-        time,
-    ))
-}
-
-fn decode(bytes: &[u8], now: u64) -> Vec<Icon> {
-    let Some(mut rest) = bytes.strip_prefix(MAGIC) else {
-        return Vec::new();
-    };
-    std::iter::from_fn(|| decode_one(&mut rest))
-        .filter(|(.., time)| *time <= now && now - time < ICON_LIFE)
-        .collect()
-}
-
-pub fn unix_now() -> u64 {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    now.map_or(0, |d| d.as_secs())
-}
-
-pub fn load_icons(settings_file: &Path) -> Vec<Icon> {
-    let bytes = read(&beside(settings_file, "icons.bin"));
-    bytes.map_or_else(Vec::new, |b| decode(&b, unix_now()))
-}
-
-pub fn save_icons(settings_file: &Path, icons: &[Icon]) -> std::io::Result<()> {
-    write(&beside(settings_file, "icons.bin"), &encode(icons))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -390,41 +289,5 @@ mod tests {
         b = a.clone();
         b.known.clear();
         assert!(a.differs_notably(&b));
-    }
-
-    #[test]
-    fn icons_survive_and_expire() {
-        let image = |side: u32| Image {
-            width: side,
-            height: side,
-            rgba: vec![7; (side * side * 4) as usize],
-        };
-        let icons = vec![
-            (ImageKey::Folder { px: 16 }, image(16), 1000),
-            (ImageKey::RecycleBin { px: 16, full: true }, image(16), 1000),
-            (
-                ImageKey::Item {
-                    path: "C:\\Музика".into(),
-                    px: 20,
-                },
-                image(20),
-                2000,
-            ),
-        ];
-        let bytes = encode(&icons);
-        let keys = |list: Vec<Icon>| list.into_iter().map(|i| i.0).collect::<Vec<_>>();
-        let all: Vec<_> = icons.iter().map(|i| i.0.clone()).collect();
-        assert_eq!(keys(decode(&bytes, 3000)), all);
-        assert_eq!(keys(decode(&bytes, 1000 + ICON_LIFE)), all[2..]);
-        assert!(
-            decode(&bytes, 10).is_empty(),
-            "from the future: the clock was wrong"
-        );
-        for cut in 0..bytes.len() {
-            assert!(decode(&bytes[..cut], 3000).len() < 3);
-        }
-        let mut wrong = bytes.clone();
-        wrong[13..17].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert!(decode(&wrong, 3000).is_empty());
     }
 }

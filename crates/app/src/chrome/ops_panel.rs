@@ -167,12 +167,12 @@ pub fn show(ui: &Ui, app: &mut App) {
     let mut hide = false;
     let shown = Area::new(Id::unique("chrome-ops"))
         .order(Order::Foreground)
-        .anchor(Align2::RIGHT_BOTTOM, vec2(-14.0, -34.0))
+        .anchor(Align2::RIGHT_BOTTOM, vec2(-14.0, -44.0))
         .show(ui.ctx(), |ui| {
-            let frame = egui::Frame::popup(ui.style()).inner_margin(12);
+            let frame = egui::Frame::popup(ui.style()).inner_margin(16);
             frame.show(ui, |ui| {
                 let screen = ui.ctx().content_rect();
-                ui.set_width((screen.width() - 52.0).clamp(160.0, 360.0));
+                ui.set_width((screen.width() - 60.0).clamp(160.0, 360.0));
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("File operations").font(medium(13.5)));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

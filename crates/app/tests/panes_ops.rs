@@ -246,7 +246,7 @@ fn files_vanishing_at_any_moment() {
             t.act(Action::Rename);
             t.key(Key::Escape, NONE);
         }
-        let at = pos2(300.0, 100.0 + (round * 37 % 500) as f32);
+        let at = pos2(300.0, 160.0 + (round * 37 % 440) as f32);
         t.click_at(at, PointerButton::Primary, NONE);
         if round % 10 == 0 {
             t.act(Action::Refresh);

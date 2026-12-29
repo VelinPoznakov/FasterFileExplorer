@@ -148,7 +148,7 @@ fn share_name(path: &Path) -> OsString {
 }
 
 pub fn build(entries: &[Entry], spec: &ViewSpec) -> ViewModel {
-    let type_name = |e: &Entry| system::type_name(e.ext(), e.is_dir());
+    let type_name = |e: &Entry| crate::kinds::name(e.ext(), e.is_dir());
     build_view(
         entries,
         spec,

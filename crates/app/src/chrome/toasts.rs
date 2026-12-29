@@ -108,8 +108,8 @@ pub fn show(ui: &Ui, app: &mut App) {
     let mut hovered = false;
     let mut next: Option<f64> = None;
     // In the middle, clear of the operations panel unless the window is too narrow for both.
-    let narrow = ui.ctx().content_rect().width() < 1130.0;
-    let bottom = -36.0
+    let narrow = ui.ctx().content_rect().width() < 1210.0;
+    let bottom = -44.0
         - if narrow {
             app.chrome.ops_panel.height()
         } else {
@@ -173,11 +173,11 @@ fn card(
         .fill(t.raised)
         .stroke(egui::Stroke::new(
             1.0,
-            if toast.error { t.danger } else { t.border },
+            if toast.error { t.danger } else { t.line },
         ))
-        .corner_radius(8)
+        .corner_radius(super::theme::MENU_RADIUS)
         .shadow(ui.visuals().popup_shadow)
-        .inner_margin(egui::Margin::symmetric(12, 9));
+        .inner_margin(egui::Margin::symmetric(14, 10));
     frame.show(ui, |ui| {
         ui.set_width(width);
         ui.push_id(toast.id, |ui| {
@@ -187,7 +187,7 @@ fn card(
                 let (icon, color) = if toast.error {
                     (Icon::Error, t.danger)
                 } else {
-                    (Icon::Check, t.accent)
+                    (Icon::Check, t.accent_text)
                 };
                 icons::paint(ui.painter(), rect.center(), icon, 14.0, color);
                 let undo = toast.undo.filter(|id| newest == Some(*id));
@@ -205,7 +205,7 @@ fn card(
                         remove = true;
                     }
                     if let Some(id) = undo {
-                        let button = ui.button("Undo");
+                        let button = ui.add(egui::Button::new("Undo").corner_radius(widgets::PILL));
                         widgets::note_focus(&button);
                         if button.clicked() {
                             app.push(Action::UndoOperation(id));

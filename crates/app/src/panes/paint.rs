@@ -1,10 +1,14 @@
-//! Small drawing helpers: text with elision, stand-in icons, overlays.
+//! Small drawing helpers: text with elision, pictures, badges.
 use crate::chrome::Theme;
+use crate::pictures::Pic;
+use crate::state::ImageCache;
 use eframe::egui::text::{LayoutJob, LayoutSection, TextFormat, TextWrapping};
 use eframe::egui::{
-    Align, Color32, CornerRadius, FontId, Galley, Painter, Pos2, Rect, Shape, Stroke, StrokeKind,
+    Align, Color32, FontId, Galley, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, TextureHandle,
     pos2, vec2,
 };
+use eframe::epaint::RectShape;
+use fx_core::Entry;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -76,132 +80,83 @@ pub fn text_in(p: &Painter, rect: Rect, g: Arc<Galley>, color: Color32) -> Rect 
     area
 }
 
-/// Shown until the real icon has been loaded.
-pub fn stand_in(p: &Painter, rect: Rect, folder: bool, opacity: f32) {
-    let s = rect.width().min(rect.height());
-    let r = Rect::from_center_size(rect.center(), vec2(s, s));
-    let at = |x: f32, y: f32| pos2(r.left() + x * s, r.top() + y * s);
-    let radius = CornerRadius::same((s * 0.07).clamp(1.0, 12.0) as u8);
-    if folder {
-        let back = Color32::from_rgb(222, 165, 45).gamma_multiply(opacity);
-        let front = Color32::from_rgb(255, 208, 90).gamma_multiply(opacity);
-        p.rect_filled(
-            Rect::from_min_max(at(0.06, 0.16), at(0.46, 0.5)),
-            radius,
-            back,
-        );
-        p.rect_filled(
-            Rect::from_min_max(at(0.06, 0.24), at(0.94, 0.84)),
-            radius,
-            back,
-        );
-        p.rect_filled(
-            Rect::from_min_max(at(0.06, 0.34), at(0.94, 0.86)),
-            radius,
-            front,
-        );
-    } else {
-        let page = Rect::from_min_max(at(0.18, 0.06), at(0.82, 0.94));
-        let fill = Color32::from_rgb(242, 244, 247).gamma_multiply(opacity);
-        let line = Color32::from_rgb(150, 158, 168).gamma_multiply(opacity);
-        p.rect(
-            page,
-            radius,
-            fill,
-            Stroke::new((s / 32.0).clamp(1.0, 3.0), line),
-            StrokeKind::Inside,
-        );
-        for i in 0..3 {
-            let y = 0.34 + 0.16 * i as f32;
-            p.line_segment(
-                [at(0.3, y), at(0.7, y)],
-                Stroke::new((s / 32.0).clamp(1.0, 4.0), line),
-            );
+/// Paint a picture into `rect`, pixel by pixel when it has the right size.
+pub fn picture(p: &Painter, tex: &TextureHandle, rect: Rect, opacity: f32) {
+    let uv = Rect::from_min_size(pos2(0.0, 0.0), vec2(1.0, 1.0));
+    let r = place(p, tex, rect);
+    p.image(tex.id(), r, uv, Color32::WHITE.gamma_multiply(opacity));
+}
+
+/// Thumbnail with rounded corners and a hairline around it.
+pub fn thumbnail(p: &Painter, tex: &TextureHandle, rect: Rect, opacity: f32, theme: &Theme) {
+    let r = place(p, tex, rect);
+    let radius = (r.width().min(r.height()) / 6.0).min(6.0) as u8;
+    let white = Color32::WHITE.gamma_multiply(opacity);
+    let uv = Rect::from_min_size(pos2(0.0, 0.0), vec2(1.0, 1.0));
+    p.add(RectShape::filled(r, radius, white).with_texture(tex.id(), uv));
+    let edge = Stroke::new(1.0, theme.line.gamma_multiply(opacity));
+    p.rect_stroke(r, radius, edge, StrokeKind::Outside);
+}
+
+/// Centred in `rect` on whole pixels, with the original proportions and never blown up.
+fn place(p: &Painter, tex: &TextureHandle, rect: Rect) -> Rect {
+    let size = tex.resolution_vec2();
+    let ppp = p.pixels_per_point();
+    let scale = (rect.width() / size.x.max(1.0))
+        .min(rect.height() / size.y.max(1.0))
+        .min(1.0 / ppp);
+    let min = rect.center() - size * scale / 2.0;
+    let snap = |v: f32| (v * ppp).round() / ppp;
+    Rect::from_min_size(pos2(snap(min.x), snap(min.y)), size * scale)
+}
+
+/// Small pictures in the lower corners of an icon: links, and items whose content is not on this PC.
+pub fn badges(p: &Painter, images: &mut ImageCache, icon: Rect, e: &Entry, theme: &Theme) {
+    let mut badge = |pic: Pic, right: bool| {
+        let s = (icon.width() * 0.42).clamp(10.0, 32.0);
+        let x = if right {
+            icon.right() - s * 0.9
+        } else {
+            icon.left() - s * 0.1
+        };
+        let r = Rect::from_min_size(pos2(x, icon.bottom() - s * 0.95), vec2(s, s));
+        let px = (s * p.pixels_per_point()).round() as u32;
+        if let Some(tex) = images.picture(pic, px) {
+            // The cloud is as blue as the folders behind it.
+            if pic == Pic::Cloud {
+                p.circle_filled(r.center(), s * 0.56, theme.raised);
+            }
+            picture(p, &tex, r, 1.0);
         }
+    };
+    if e.is_link() || e.ext().eq_ignore_ascii_case("lnk") {
+        badge(Pic::Link, false);
+    }
+    if e.is_cloud_only() {
+        badge(Pic::Cloud, true);
     }
 }
 
-/// Small arrow in the lower left corner of an icon.
-pub fn link_overlay(p: &Painter, icon: Rect) {
-    let s = (icon.width() * 0.34).clamp(7.0, 22.0);
-    let r = Rect::from_min_size(pos2(icon.left(), icon.bottom() - s), vec2(s, s));
-    p.rect(
-        r,
-        1,
-        Color32::WHITE,
-        Stroke::new(0.5, Color32::GRAY),
-        StrokeKind::Inside,
-    );
-    let stroke = Stroke::new((s / 8.0).max(1.0), Color32::from_rgb(20, 100, 200));
-    let (a, b) = (
-        r.min + vec2(s * 0.25, s * 0.75),
-        r.min + vec2(s * 0.75, s * 0.25),
-    );
-    p.line_segment([a, b], stroke);
-    p.line_segment([b, b - vec2(s * 0.4, 0.0)], stroke);
-    p.line_segment([b, b + vec2(0.0, s * 0.4)], stroke);
-}
-
-/// Small cloud: the content is not on this PC.
-pub fn cloud_overlay(p: &Painter, icon: Rect) {
-    let s = (icon.width() * 0.42).clamp(8.0, 26.0);
-    let r = Rect::from_min_size(
-        pos2(icon.right() - s, icon.bottom() - s * 0.7),
-        vec2(s, s * 0.7),
-    );
-    for (grow, color) in [
-        (s * 0.07, Color32::WHITE),
-        (0.0, Color32::from_rgb(40, 130, 220)),
-    ] {
-        let base = r.bottom() - s * 0.2;
-        p.circle_filled(pos2(r.left() + s * 0.24, base), s * 0.18 + grow, color);
-        p.circle_filled(
-            pos2(r.left() + s * 0.5, base - s * 0.14),
-            s * 0.24 + grow,
-            color,
-        );
-        p.circle_filled(
-            pos2(r.left() + s * 0.77, base - s * 0.02),
-            s * 0.2 + grow,
-            color,
-        );
-        let bar = Rect::from_min_max(
-            pos2(r.left() + s * 0.24, base),
-            pos2(r.left() + s * 0.77, base + s * 0.18),
-        );
-        p.rect_filled(bar.expand(grow), 0, color);
+/// `on_selection`: painted on the selection colour.
+pub fn check_box(p: &Painter, rect: Rect, on: bool, on_selection: bool, theme: &Theme) {
+    let r = Rect::from_center_size(rect.center(), vec2(16.0, 16.0));
+    if !on {
+        let edge = Stroke::new(1.0, theme.text_faint);
+        p.rect(r, 5, theme.field, edge, StrokeKind::Inside);
+        return;
     }
-}
-
-pub fn check_box(p: &Painter, rect: Rect, on: bool, theme: &Theme) {
-    let r = Rect::from_center_size(rect.center(), vec2(15.0, 15.0));
-    if on {
-        p.rect_filled(r, 3, theme.accent);
-        let points = vec![
-            r.min + vec2(3.5, 7.5),
-            r.min + vec2(6.5, 10.5),
-            r.min + vec2(11.5, 4.5),
-        ];
-        p.add(Shape::line(
-            points,
-            Stroke::new(
-                1.8,
-                if theme.dark {
-                    Color32::BLACK
-                } else {
-                    Color32::WHITE
-                },
-            ),
-        ));
+    let (fill, ink) = if on_selection {
+        (theme.on_accent, theme.selected)
     } else {
-        p.rect(
-            r,
-            3,
-            theme.surface,
-            Stroke::new(1.0, theme.text_dim),
-            StrokeKind::Inside,
-        );
-    }
+        (theme.accent, theme.on_accent)
+    };
+    p.rect_filled(r, 5, fill);
+    let points = vec![
+        r.min + vec2(4.0, 8.2),
+        r.min + vec2(7.0, 11.2),
+        r.min + vec2(12.0, 5.2),
+    ];
+    p.add(Shape::line(points, Stroke::new(1.8, ink)));
 }
 
 /// `open`: pointing down, else to the right.

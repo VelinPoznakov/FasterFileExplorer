@@ -1,5 +1,7 @@
 use crate::Action;
-use crate::{chrome, panes};
+use crate::links::{Links, Target};
+use crate::pictures::{Pic, Pictures};
+use crate::{chrome, kinds, panes};
 use eframe::egui;
 use fx_core::history::History;
 use fx_core::ops::{OpHandle, Wake};
@@ -8,10 +10,11 @@ use fx_core::settings::{FolderView, Settings};
 use fx_core::undo::UndoStack;
 use fx_core::view::ViewModel;
 use fx_core::{Entry, Location};
-use fx_shell::images::{Image, ImageKey, ImageLoader};
+use fx_shell::images::{ImageKey, ImageLoader};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum LoadState {
@@ -97,39 +100,118 @@ impl Tab {
 pub struct RunningOp {
     pub label: String,
     pub handle: OpHandle,
-    pub started: std::time::Instant,
+    pub started: Instant,
     /// Undo/redo/normal bookkeeping, private to `panes`.
     pub inner: panes::OpInner,
 }
 
-/// Texture cache in front of the shell image loader. `get` never blocks.
+/// Folders with a picture of their own (Desktop, Downloads, drives, cloud folders...), by lower-cased path.
+pub type Specials = HashMap<String, Pic>;
+
+/// All images: our own pictures for kinds of files, folders and places; the shell only for thumbnails and for files that bring
+/// their own icon. `get` never blocks.
 pub struct ImageCache {
     loader: ImageLoader,
+    pictures: Pictures,
+    links: Links,
+    /// Set by `chrome` whenever drives or special folders change.
+    pub specials: Arc<Specials>,
     /// `None` = the shell has no image for this key.
     map: HashMap<ImageKey, (Option<egui::TextureHandle>, u64)>,
+    /// Thumbnails that arrived a moment ago.
+    born: HashMap<ImageKey, Instant>,
     bytes: usize,
     tick: u64,
-    /// Icons worth keeping for the next start, with the time the shell delivered them.
-    lasting: HashMap<ImageKey, (Option<Image>, u64)>,
-    lasting_changed: bool,
+}
+
+/// Key of a path in `Specials`.
+pub fn special_key(path: &Path) -> String {
+    path.to_string_lossy().trim_end_matches('\\').to_lowercase()
 }
 
 impl ImageCache {
     const BUDGET: usize = 256 << 20;
-    const MAX_LASTING: usize = 150;
 
-    pub fn new(wake: Wake) -> Self {
+    pub fn new(ctx: &egui::Context, wake: Wake) -> Self {
         Self {
-            loader: ImageLoader::new(wake),
+            loader: ImageLoader::new(wake.clone()),
+            pictures: Pictures::new(ctx, wake.clone()),
+            links: Links::new(wake),
+            specials: Arc::default(),
             map: HashMap::new(),
+            born: HashMap::new(),
             bytes: 0,
             tick: 0,
-            lasting: HashMap::new(),
-            lasting_changed: false,
         }
+    }
+    /// One of our own pictures in the given size in physical pixels; `None` = ready in a moment.
+    pub fn picture(&mut self, pic: Pic, px: u32) -> Option<egui::TextureHandle> {
+        self.pictures.get(pic, px)
+    }
+    /// The same for the blue background of selected items.
+    pub fn picture_on_selection(&mut self, pic: Pic, px: u32) -> Option<egui::TextureHandle> {
+        self.pictures.outlined(pic, px)
+    }
+    /// 0..=1 while a thumbnail that has just arrived fades in.
+    pub fn fade_in(&self, key: &ImageKey, ctx: &egui::Context) -> f32 {
+        let time = ctx.global_style().animation_time;
+        let Some(born) = self.born.get(key).filter(|_| time > 0.0) else {
+            return 1.0;
+        };
+        let share = born.elapsed().as_secs_f32() / time;
+        if share < 1.0 {
+            ctx.request_repaint();
+        }
+        share.min(1.0)
+    }
+    /// What is drawn for a path of which only the name is known.
+    pub fn pic_of(&self, path: &Path) -> Pic {
+        if let Some(pic) = self.specials.get(&special_key(path)) {
+            return *pic;
+        }
+        match path.extension() {
+            Some(ext) => kinds::picture(&ext.to_string_lossy()),
+            None => Pic::Folder,
+        }
+    }
+    /// Our picture for a key, or `None` when the shell is to be asked.
+    fn own(&mut self, key: &ImageKey) -> Option<(Pic, u32)> {
+        Some(match key {
+            ImageKey::Ext { ext, px } => (kinds::picture(ext), *px),
+            ImageKey::Folder { px } => (Pic::Folder, *px),
+            ImageKey::ThisPc { px } => (Pic::Computer, *px),
+            ImageKey::Network { px } => (Pic::Network, *px),
+            ImageKey::RecycleBin { px, full: true } => (Pic::RecycleFull, *px),
+            ImageKey::RecycleBin { px, full: false } => (Pic::RecycleEmpty, *px),
+            ImageKey::Item { path, px } => {
+                let ext = path.extension().unwrap_or_default().to_string_lossy();
+                if ext.eq_ignore_ascii_case("lnk") {
+                    // Until the target is known, ours for a shortcut.
+                    let target = self.links.get(path).unwrap_or(Target::Other(Pic::App));
+                    return match target {
+                        Target::Program => None,
+                        Target::Other(pic) => Some((pic, *px)),
+                    };
+                }
+                if kinds::has_own_icon(&ext) {
+                    return None;
+                }
+                (self.pic_of(path), *px)
+            }
+            ImageKey::Thumb { .. } => return None,
+        })
     }
     /// Texture if ready; otherwise requests it. `Some(None)` = known to have no image; `None` = still loading.
     pub fn get(&mut self, key: &ImageKey) -> Option<Option<egui::TextureHandle>> {
+        if let ImageKey::Thumb { path, .. } = key {
+            let ext = path.extension().unwrap_or_default();
+            if !fx_shell::thumbnail::is_supported(&ext.to_string_lossy()) {
+                return Some(None);
+            }
+        }
+        if let Some((pic, px)) = self.own(key) {
+            return self.pictures.get(pic, px).map(Some);
+        }
         if let Some((tex, used)) = self.map.get_mut(key) {
             *used = self.tick;
             return Some(tex.clone());
@@ -142,51 +224,26 @@ impl ImageCache {
     }
     pub(crate) fn pump(&mut self, ctx: &egui::Context) {
         self.tick += 1;
+        self.pictures.begin_frame(ctx);
+        self.links.poll();
+        self.born.retain(|_, t| t.elapsed().as_millis() < 500);
         for (key, image) in self.loader.poll() {
-            if let (Some(slot), Some(image)) = (self.lasting.get_mut(&key), &image) {
-                *slot = (Some(image.clone()), chrome::unix_now());
-                self.lasting_changed = true;
+            if matches!(key, ImageKey::Thumb { .. }) {
+                self.born.insert(key.clone(), Instant::now());
             }
-            self.insert(ctx, key, image);
+            let tex = image.map(|im| {
+                self.bytes += im.rgba.len();
+                let size = [im.width as usize, im.height as usize];
+                let color = egui::ColorImage::from_rgba_premultiplied(size, &im.rgba);
+                ctx.load_texture("shell", color, egui::TextureOptions::LINEAR)
+            });
+            if let Some((Some(old), _)) = self.map.insert(key, (tex, self.tick)) {
+                self.bytes = self.bytes.saturating_sub(old.byte_size());
+            }
         }
         if self.bytes > Self::BUDGET {
             self.evict();
         }
-    }
-    fn insert(&mut self, ctx: &egui::Context, key: ImageKey, image: Option<Image>) {
-        let tex = image.map(|im| {
-            self.bytes += im.rgba.len();
-            let size = [im.width as usize, im.height as usize];
-            let color = egui::ColorImage::from_rgba_premultiplied(size, &im.rgba);
-            ctx.load_texture("shell", color, egui::TextureOptions::LINEAR)
-        });
-        if let Some((Some(old), _)) = self.map.insert(key, (tex, self.tick)) {
-            self.bytes = self.bytes.saturating_sub(old.byte_size());
-        }
-    }
-    /// Remember this icon for the next start once it is there.
-    pub(crate) fn mark_lasting(&mut self, key: &ImageKey) {
-        if !self.map.contains_key(key)
-            && !self.lasting.contains_key(key)
-            && self.lasting.len() < Self::MAX_LASTING
-        {
-            self.lasting.insert(key.clone(), (None, 0));
-        }
-    }
-    /// Icons of the last run.
-    fn seed(&mut self, ctx: &egui::Context, icons: Vec<(ImageKey, Image, u64)>) {
-        for (key, image, time) in icons.into_iter().take(Self::MAX_LASTING) {
-            self.lasting
-                .insert(key.clone(), (Some(image.clone()), time));
-            self.insert(ctx, key, Some(image));
-        }
-    }
-    /// Everything to be remembered, if that has changed.
-    pub(crate) fn new_lasting(&self) -> Option<Vec<(ImageKey, Image, u64)>> {
-        let all = self.lasting.iter();
-        let icons =
-            all.filter_map(|(key, (image, time))| Some((key.clone(), image.clone()?, *time)));
-        self.lasting_changed.then(|| icons.collect())
     }
     fn evict(&mut self) {
         let mut by_age: Vec<(u64, ImageKey, usize)> = self
@@ -234,11 +291,12 @@ impl App {
         hwnd: isize,
         args: Vec<std::ffi::OsString>,
     ) -> Self {
+        crate::native::keep_com_loaded();
         let wake = wake(ctx);
         let mut app = Self {
             ctx: ctx.clone(),
             hwnd,
-            images: ImageCache::new(wake),
+            images: ImageCache::new(ctx, wake),
             panes: panes::PanesState::new(ctx, hwnd),
             chrome: chrome::ChromeState::new(ctx, &settings, settings_file.as_deref()),
             settings,
@@ -250,9 +308,6 @@ impl App {
             undo: UndoStack::default(),
             next_id: 1,
         };
-        if let Some(file) = &app.settings_file {
-            app.images.seed(ctx, chrome::remembered_icons(file));
-        }
         for loc in chrome::initial_locations(&app.settings, &args) {
             let tab = app.make_tab(loc);
             app.tabs.push(tab);
