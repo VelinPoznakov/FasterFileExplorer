@@ -43,6 +43,9 @@ pub struct First {
 }
 
 impl First {
+    pub fn is_for(&self, loc: &Location) -> bool {
+        self.loc == *loc
+    }
     /// `None`: not worth it, or not possible without a window.
     pub fn begin(settings: &Settings, loc: &Location) -> Option<Self> {
         loc.folder().filter(|dir| !loader::is_server(dir))?;

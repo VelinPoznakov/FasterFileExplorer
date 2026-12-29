@@ -1674,3 +1674,31 @@ fn the_address_bar_has_the_names_of_the_drives() {
     let field = ui.get_by_role(Role::TextInput).value().unwrap_or_default();
     assert!(field.starts_with(&format!("{letter}\\")), "{field}");
 }
+
+#[test]
+fn a_session_with_two_panes_comes_back_with_both() {
+    let dir = temp();
+    let file = dir.path().join("profile").join("settings.json");
+    let size = vec2(1000.0, 700.0);
+    let last = Settings {
+        start_with: StartWith::LastSession,
+        ..settings()
+    };
+    let mut ui = start(last, &[dir.path()], size, Some(file.clone()));
+    loaded(&mut ui, 1);
+    push(&mut ui, Action::ToggleDualPane);
+    push(&mut ui, Action::SwitchPane);
+    push(&mut ui, Action::Navigate(folder(&dir.path().join("alpha"))));
+    push(&mut ui, Action::NavigateNewTab(Location::ThisPc, false));
+    let both = [folder(dir.path()), folder(&dir.path().join("alpha"))];
+    ui.state_mut().as_mut().unwrap().shutdown();
+    drop(ui);
+
+    let mut ui = start(Settings::load(&file), &[], size, Some(file.clone()));
+    loaded(&mut ui, 1);
+    assert_eq!(app(&ui).tabs.len(), 2);
+    let tab = &app(&ui).tabs[0];
+    let shown: Vec<_> = tab.panes.iter().map(|p| p.location().clone()).collect();
+    assert_eq!((shown.as_slice(), tab.active), (&both[..], 1));
+    assert_eq!(app(&ui).tabs[1].panes.len(), 1);
+}

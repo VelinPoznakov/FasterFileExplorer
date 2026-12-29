@@ -265,6 +265,13 @@ impl PanesState {
     /// Files being dragged inside the window (so tabs, sidebar and breadcrumbs can act as drop targets).
     pub fn dragging(&self) -> bool {
         self.dnd.dragging()
+    /// Share of the left one of two panes.
+    pub fn split(&self) -> f32 {
+        self.split
+    }
+    pub fn set_split(&mut self, share: f32) {
+        self.split = share;
+    }
     }
 }
 
@@ -339,9 +346,11 @@ pub fn initial_view(settings: &Settings, loc: &Location) -> FolderView {
     }
 }
 
-/// For a new pane. The first one takes over the listing that was begun before there was a window.
+/// For a new pane. The first one with that location takes over the listing that was begun before there was a window.
 pub fn start_load(ctx: &egui::Context, settings: &Settings, st: &mut PanesState, pane: &mut Pane) {
-    sync::start_or_adopt(ctx, settings, pane, st.first.take());
+    let ours = |f: &mut First| f.is_for(pane.location());
+    let first = st.first.take_if(ours);
+    sync::start_or_adopt(ctx, settings, pane, first);
 }
 
 /// Settings that influence every list changed (hidden files, extensions, folders first...): rebuild all views.

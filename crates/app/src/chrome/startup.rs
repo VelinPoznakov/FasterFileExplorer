@@ -1,9 +1,9 @@
 //! What to open at start, and what to remember at exit.
 use super::address::env;
-use crate::state::App;
+use crate::state::{App, Tab};
 use eframe::egui;
 use fx_core::Location;
-use fx_core::settings::{Settings, StartWith};
+use fx_core::settings::{SecondPane, Settings, StartWith};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -27,13 +27,30 @@ pub fn initial_locations(settings: &Settings, args: &[OsString]) -> Vec<Location
 
 /// Index of the tab in front, for `n` tabs opened at the start.
 pub fn initial_tab(settings: &Settings, args: &[OsString], n: usize) -> usize {
-    let cwd = std::env::current_dir().ok();
-    let given = |a: &OsString| from_arg(&a.to_string_lossy(), cwd.as_deref()).is_some();
-    let session = settings.start_with == StartWith::LastSession && !args.iter().any(given);
-    match session {
+    match resumes(settings, args) {
         true => settings.last_tab.min(n.saturating_sub(1)),
         false => 0,
     }
+}
+
+/// The last session is opened again.
+fn resumes(settings: &Settings, args: &[OsString]) -> bool {
+    let cwd = std::env::current_dir().ok();
+    let given = |a: &OsString| from_arg(&a.to_string_lossy(), cwd.as_deref()).is_some();
+    settings.start_with == StartWith::LastSession && !args.iter().any(given)
+}
+
+/// Second panes of the tabs with these locations.
+pub fn initial_second_panes(
+    settings: &Settings,
+    args: &[OsString],
+    tabs: &[Location],
+) -> Vec<SecondPane> {
+    if !resumes(settings, args) {
+        return Vec::new();
+    }
+    let fits = |p: &&SecondPane| tabs.get(p.tab) == Some(&p.beside);
+    settings.second_panes.iter().filter(fits).cloned().collect()
 }
 
 /// The file named on the command line; its folder is opened by `initial_locations`.
@@ -146,6 +163,19 @@ pub fn before_exit(app: &mut App) {
         .map(|t| t.pane().location().clone())
         .collect();
     app.settings.last_tab = app.active_tab;
+    let second = |(tab, t): (usize, &Tab)| {
+        let other = t.panes.get(usize::from(t.active == 0))?;
+        Some(SecondPane {
+            tab,
+            beside: t.pane().location().clone(),
+            location: other.location().clone(),
+            left: t.active != 0,
+        })
+    };
+    let two = app.tabs.iter().enumerate();
+    let two = two.filter(|(_, t)| t.panes.len() > 1);
+    app.settings.second_panes = two.filter_map(second).collect();
+    app.settings.pane_split = app.panes.split();
     // `App::shutdown` writes the file next; an older version still being written must not overtake it.
     app.chrome.finish_saving();
     super::updates::before_exit(app);

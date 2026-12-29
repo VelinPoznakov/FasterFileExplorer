@@ -40,7 +40,9 @@ mod worker;
 
 pub use language::apply as set_language;
 pub(crate) use sidebar::drop_name;
-pub use startup::{before_exit, initial_locations, initial_selection, initial_tab};
+pub use startup::{
+    before_exit, initial_locations, initial_second_panes, initial_selection, initial_tab,
+};
 pub use theme::Theme;
 // Also used by the file panes.
 pub(crate) use fonts::medium;
