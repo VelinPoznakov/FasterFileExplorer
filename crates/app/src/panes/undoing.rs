@@ -50,6 +50,14 @@ pub struct Undoing {
 }
 
 pub fn request(app: &mut App, redo: bool, only: Option<u64>) {
+    if chrome::native_command_running(app) {
+        // Its result is not known yet, so undo would reach for something older.
+        app.push(Action::Toast {
+            text: "Wait until the command from Windows' menu has finished.".into(),
+            error: false,
+        });
+        return;
+    }
     let asked_at = app.undo.changes();
     let waiting = &mut app.panes.undoing.waiting;
     if waiting.len() < MAX_WAITING {

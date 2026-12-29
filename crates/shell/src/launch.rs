@@ -302,6 +302,32 @@ pub fn resolve_shortcut(lnk: &Path) -> Option<PathBuf> {
     Some(target)
 }
 
+/// The stored target of a .lnk if the target or the icon lies on a server. Only reads the .lnk: nothing is contacted.
+pub fn shortcut_on_server(lnk: &Path) -> Option<PathBuf> {
+    let _com = Apartment::enter();
+    let link = load_shortcut(lnk)?;
+    let mut buf = vec![0u16; 1024];
+    let mut index = 0;
+    // SAFETY: the buffer is passed with its length, `index` is writable.
+    let icon = unsafe { link.GetIconLocation(&mut buf, &mut index) }.is_ok() && is_server(&buf);
+    let target = stored_target(&link).unwrap_or_default();
+    let units: Vec<u16> =
+        std::os::windows::ffi::OsStrExt::encode_wide(target.as_os_str()).collect();
+    (icon || is_server(&units)).then_some(target)
+}
+
+/// `\\server\...` or `\\?\UNC\...`, with either slash; not `\\?\C:\...`.
+fn is_server(path: &[u16]) -> bool {
+    let end = path.iter().position(|&c| c == 0).unwrap_or(path.len());
+    let path = String::from_utf16_lossy(&path[..end])
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    let Some(rest) = path.strip_prefix(r"\\") else {
+        return false;
+    };
+    rest.starts_with(r"?\unc\") || !(rest.starts_with(r"?\") || rest.starts_with(r".\"))
+}
+
 /// Set or clear hidden / read-only.
 pub fn set_attributes(path: &Path, set: u32, clear: u32) -> Result<(), String> {
     use fx_core::entry::{ATTR_ARCHIVE, ATTR_HIDDEN, ATTR_READONLY, ATTR_SYSTEM};
@@ -324,6 +350,24 @@ pub fn set_attributes(path: &Path, set: u32, clear: u32) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_paths() {
+        let server = |p: &str| is_server(&p.encode_utf16().chain([0, 65]).collect::<Vec<_>>());
+        for p in [r"\\nas\x", r"\\?\UNC\nas\x", "//nas/x", r"\\nas@SSL\x"] {
+            assert!(server(p), "{p}");
+        }
+        for p in [
+            r"C:\x",
+            r"\\?\C:\x",
+            r"\x",
+            "",
+            r"%SystemRoot%\x.dll",
+            r"\\.\pipe\x",
+        ] {
+            assert!(!server(p), "{p}");
+        }
+    }
     use crate::places::attributes;
 
     fn make_link(lnk: &Path, target: &Path) {
@@ -352,6 +396,7 @@ mod tests {
         assert_eq!(resolve_shortcut(&lnk).as_deref(), Some(&*target));
         std::fs::remove_file(&target).unwrap();
         assert!(resolve_shortcut(&lnk).is_some());
+        assert_eq!(shortcut_on_server(&lnk), None);
         assert_eq!(resolve_shortcut(&dir.join("missing.lnk")), None);
         std::fs::write(dir.join("broken.lnk"), "not a link").unwrap();
         assert_eq!(resolve_shortcut(&dir.join("broken.lnk")), None);

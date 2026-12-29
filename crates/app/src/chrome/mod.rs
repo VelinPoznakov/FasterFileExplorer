@@ -491,6 +491,11 @@ pub fn start_page(ui: &mut egui::Ui, app: &mut App) {
     start::show(ui, app, &loc);
 }
 
+/// A menu of Windows is open or its command has not returned yet.
+pub fn native_command_running(app: &App) -> bool {
+    menu::waiting(app)
+}
+
 /// Any dialog is on screen.
 pub fn dialog_open(app: &App) -> bool {
     app.chrome.dialogs.is_open()
