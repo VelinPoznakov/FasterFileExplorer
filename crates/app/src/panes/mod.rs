@@ -129,6 +129,8 @@ pub struct PaneInner {
     /// Counts what the user does to selection, focus, scroll position and location. A finishing operation selects its
     /// items only if nothing of that has happened since it was started.
     moves: u64,
+    /// The focus has come from a deleted item: it is shown, although nothing is selected.
+    handed_on: bool,
     /// "Select all" was chosen while the listing is still coming in: applies to what is yet to come as well.
     all: bool,
     places: Vec<(Location, Place)>,
@@ -169,6 +171,7 @@ impl PaneInner {
         self.user_moved();
         self.orphans.clear();
         self.all = false;
+        self.handed_on = false;
         self.rename_wait = None;
     }
     /// The user is working with what is selected and visible now: leave it alone.
@@ -262,9 +265,6 @@ impl PanesState {
             deleted_width: 150.0,
         }
     }
-    /// Files being dragged inside the window (so tabs, sidebar and breadcrumbs can act as drop targets).
-    pub fn dragging(&self) -> bool {
-        self.dnd.dragging()
     /// Share of the left one of two panes.
     pub fn split(&self) -> f32 {
         self.split
@@ -272,6 +272,9 @@ impl PanesState {
     pub fn set_split(&mut self, share: f32) {
         self.split = share;
     }
+    /// Files being dragged inside the window (so tabs, sidebar and breadcrumbs can act as drop targets).
+    pub fn dragging(&self) -> bool {
+        self.dnd.dragging()
     }
 }
 

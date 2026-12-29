@@ -493,7 +493,8 @@ fn items(v: &mut View, ui: &mut Ui, f: &Frame) {
             // A single selected item needs no ring to be found.
             focused: v.live
                 && v.pane.selection.focus == Some(idx)
-                && (count_selected > 1 || !selected && count_selected > 0),
+                && (count_selected > 1
+                    || !selected && (count_selected > 0 || v.pane.inner.handed_on)),
             hovered: hover == Some(pos),
             dim: cut || e.is_hidden(),
             renaming: v.pane.inner.rename.as_ref().is_some_and(|r| r.idx == idx),

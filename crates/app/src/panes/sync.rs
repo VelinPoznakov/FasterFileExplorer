@@ -587,7 +587,10 @@ fn apply(
         return;
     };
     let new = |old: u32| map.get(old as usize).copied().filter(|&i| i != merge::GONE);
-    let focus_pos = pane.selection.focus.and_then(|f| pos_of(&pane.view, f));
+    let focus = pane
+        .selection
+        .focus
+        .and_then(|f| Some((pos_of(&pane.view, f)?, pane.selection.contains(f))));
     super::rename::orphan(pane, &map);
     pane.selection.remap(&new);
     let inner = &mut pane.inner;
@@ -609,13 +612,30 @@ fn apply(
     inner.renaming.clear();
     inner.rows.clear();
     drop_entries(std::mem::replace(&mut pane.entries, entries));
-    pane.view = view;
-    // The focused item is gone: its neighbour takes over, so the arrow keys go on from there.
-    if let (None, Some(pos)) = (pane.selection.focus, focus_pos) {
-        let last = pane.view.order.len().saturating_sub(1);
-        pane.selection.focus = pane.view.order.get((pos as usize).min(last)).copied();
+    let before = std::mem::replace(&mut pane.view, view);
+    // The focused item is gone: the next one that is left takes over, so the arrow keys go on from there. It is not selected,
+    // as in Explorer: whoever presses Delete twice must not lose two items.
+    if let (None, Some((pos, selected))) = (pane.selection.focus, focus) {
+        pane.selection.focus = next_left(&before.order, pos as usize, &pane.view.order, new);
+        pane.inner.handed_on = selected;
     }
     super::rename::adopt(pane);
+}
+
+/// Of the items from `pos` on in the old order the first one that is still on display, or else the closest one before it.
+fn next_left(
+    old: &[u32],
+    pos: usize,
+    order: &[u32],
+    new: impl Fn(u32) -> Option<u32>,
+) -> Option<u32> {
+    let mut listed = vec![false; order.iter().max().map_or(0, |&i| i as usize + 1)];
+    for &i in order {
+        listed[i as usize] = true;
+    }
+    let (before, after) = old.split_at(pos.min(old.len()));
+    let mut near = after.iter().chain(before.iter().rev());
+    near.find_map(|&i| new(i).filter(|&i| listed.get(i as usize) == Some(&true)))
 }
 
 /// Let go of a drive so that it can be ejected. If it is still there some seconds later, watching goes on.
