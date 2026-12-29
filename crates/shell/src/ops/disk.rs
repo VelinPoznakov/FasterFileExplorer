@@ -245,7 +245,7 @@ pub fn inherit_identity(new: &Path, old: &Path) -> Step {
 }
 
 /// Access control list of an item.
-struct Rights {
+pub struct Rights {
     acl: *mut ACL,
     descriptor: PSECURITY_DESCRIPTOR,
     /// Takes nothing over from the folder it is in.
@@ -253,7 +253,7 @@ struct Rights {
 }
 
 impl Rights {
-    fn of(path: &Path) -> std::result::Result<Self, Trouble> {
+    pub fn of(path: &Path) -> std::result::Result<Self, Trouble> {
         let mut this = Self {
             acl: null_mut(),
             descriptor: PSECURITY_DESCRIPTOR::default(),
@@ -345,13 +345,14 @@ pub fn passed_on(folder: &Path) -> Option<Vec<Vec<u8>>> {
     Some(aces.collect())
 }
 
-/// Lets a moved item inherit from its new folder instead of the old one.
-pub fn adopt_rights(path: &Path) -> Step {
-    let rights = Rights::of(path)?;
-    if rights.protected {
+/// Lets a moved item inherit from its new folder instead of the old one. `before`: its rights at the old place. Asking
+/// after the move is too late: where a folder's rights are of the older kind (no "auto-inherited" flag, as in the root of
+/// many drives), Windows recognises inherited entries only by comparing them with the folder the item is in.
+pub fn adopt_rights(path: &Path, before: &Rights) -> Step {
+    if before.protected {
         Ok(())
     } else {
-        rights.put_on(path)
+        before.put_on(path)
     }
 }
 
