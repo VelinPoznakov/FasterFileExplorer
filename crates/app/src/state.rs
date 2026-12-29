@@ -277,6 +277,8 @@ pub struct App {
     pub images: ImageCache,
     pub ops: Vec<RunningOp>,
     pub undo: UndoStack,
+    /// Result of an update that took place at this start, until it has been shown.
+    pub update_notice: Option<fx_update::Notice>,
     /// Private state of each side.
     pub panes: panes::PanesState,
     pub chrome: chrome::ChromeState,
@@ -306,6 +308,7 @@ impl App {
             actions: Vec::new(),
             ops: Vec::new(),
             undo: UndoStack::default(),
+            update_notice: None,
             next_id: 1,
         };
         for loc in chrome::initial_locations(&app.settings, &args) {

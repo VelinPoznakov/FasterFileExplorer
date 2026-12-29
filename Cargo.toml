@@ -1,9 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/fs", "crates/shell", "crates/app"]
+members = ["crates/core", "crates/fs", "crates/shell", "crates/update", "crates/app"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -12,6 +12,7 @@ license = "MIT"
 fx_core = { path = "crates/core" }
 fx_fs = { path = "crates/fs" }
 fx_shell = { path = "crates/shell" }
+fx_update = { path = "crates/update" }
 crossbeam-channel = "0.5"
 parking_lot = "0.13"
 rayon = "1.12"

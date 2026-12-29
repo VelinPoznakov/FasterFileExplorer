@@ -33,6 +33,14 @@ pub fn settings_file() -> Option<PathBuf> {
 }
 
 pub fn run(args: Vec<std::ffi::OsString>) {
+    if let Some(code) = fx_shell::helper::run_if_requested(&args) {
+        std::process::exit(code);
+    }
+    // Before settings, COM or a window: another version may take over.
+    let notice = match fx_update::at_start(&args) {
+        fx_update::Start::Continue(notice) => notice,
+        fx_update::Start::Exit => return,
+    };
     if let Err(e) = fx_shell::init_ui_thread() {
         eprintln!("OLE initialisation failed: {e}");
     }
@@ -72,7 +80,9 @@ pub fn run(args: Vec<std::ffi::OsString>) {
                 Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
                 _ => 0,
             };
-            Ok(Box::new(App::new(&cc.egui_ctx, settings, file, hwnd, args)))
+            let mut app = App::new(&cc.egui_ctx, settings, file, hwnd, args);
+            app.update_notice = notice;
+            Ok(Box::new(app))
         }),
     );
     if let Err(e) = result {

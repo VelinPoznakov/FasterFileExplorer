@@ -16,6 +16,7 @@ path = "src/main.rs"
 fx_core.workspace = true
 fx_fs.workspace = true
 fx_shell.workspace = true
+fx_update.workspace = true
 crossbeam-channel.workspace = true
 parking_lot.workspace = true
 rayon.workspace = true

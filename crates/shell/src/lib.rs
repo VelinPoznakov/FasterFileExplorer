@@ -4,6 +4,7 @@
 pub mod clipboard;
 pub mod context_menu;
 pub mod drag;
+pub mod helper;
 mod host;
 pub mod images;
 pub mod launch;
