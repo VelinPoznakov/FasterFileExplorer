@@ -1,11 +1,12 @@
 //! The few Windows calls this crate needs, behind safe functions.
 use sha2::{Digest, Sha256};
+use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER,
@@ -18,7 +19,7 @@ use windows::Win32::Storage::FileSystem::{
     DELETE, FILE_ADD_FILE, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, FileAttributeTagInfo, FileRenameInfo, FileRenameInfoEx, GetDriveTypeW,
-    GetFileInformationByHandleEx, GetVolumePathNameW, SetFileInformationByHandle,
+    GetFileInformationByHandleEx, GetLongPathNameW, GetVolumePathNameW, SetFileInformationByHandle,
 };
 use windows::Win32::System::Threading::{
     CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, GetCurrentProcess, OpenEventW,
@@ -219,6 +220,17 @@ pub fn drive_of(path: &Path) -> Drive {
 }
 
 const SHARE_ALL: u32 = FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0;
+
+/// The same path without short names such as "RUNNER~1", so that a program always has the same one, however it was started.
+pub fn long_path(path: &Path) -> PathBuf {
+    let mut buffer = vec![0u16; 32 * 1024];
+    // SAFETY: the buffer is passed with its length.
+    let len = unsafe { GetLongPathNameW(&HSTRING::from(path), Some(&mut buffer)) } as usize;
+    match buffer.get(..len) {
+        Some(long) if len > 0 => OsString::from_wide(long).into(),
+        _ => path.to_owned(),
+    }
+}
 
 /// The name itself is a symbolic link: replacing it would not change the program it points to.
 pub fn is_link(path: &Path) -> io::Result<bool> {
