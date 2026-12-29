@@ -1,40 +1,52 @@
 use crate::entry::*;
+use crate::i18n::{decimal_separator, msg, thousands_separator, tr, trf, trn};
 
 /// "0 bytes", "1 byte", "1.23 KB", "12.3 MB", "123 GB": 3 significant digits, 1024-based, like Explorer.
 /// Digits that do not fit are cut off, never rounded up, and 1000 units already switch to the next one ("0.97 MB").
 pub fn size(bytes: u64) -> String {
     match bytes {
-        1 => return "1 byte".into(),
-        0..1024 => return format!("{bytes} bytes"),
+        1 => return tr("1 byte").into(),
+        0..1024 => return trf("{n} bytes", &[("n", &bytes)]),
         _ => {}
     }
-    const UNITS: [&str; 6] = ["KB", "MB", "GB", "TB", "PB", "EB"];
     let mut unit = 0;
     while unit + 1 < UNITS.len() && bytes >> (10 * (unit + 1)) >= 1000 {
         unit += 1;
     }
     let hundredths = (u128::from(bytes) * 100) >> (10 * (unit + 1));
     let (whole, frac) = (hundredths / 100, hundredths % 100);
-    let name = UNITS[unit];
+    let (name, point) = (tr(UNITS[unit]), decimal_separator());
     match whole {
-        0..10 => format!("{whole}.{frac:02} {name}"),
-        10..100 => format!("{whole}.{} {name}", frac / 10),
+        0..10 => format!("{whole}{point}{frac:02} {name}"),
+        10..100 => format!("{whole}{point}{} {name}", frac / 10),
         _ => format!("{whole} {name}"),
     }
 }
 
+const UNITS: [&str; 6] = [
+    msg("KB"),
+    msg("MB"),
+    msg("GB"),
+    msg("TB"),
+    msg("PB"),
+    msg("EB"),
+];
+
 /// Details-view style: whole KB rounded up with thousands separators ("1,234 KB"); 0 -> "0 KB".
 pub fn size_kb(bytes: u64) -> String {
-    format!("{} KB", count(bytes.div_ceil(1024)))
+    format!("{} {}", count(bytes.div_ceil(1024)), tr(UNITS[0]))
 }
 
 /// "1,234,567"
 pub fn count(n: u64) -> String {
     let digits = n.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    let Some(separator) = thousands_separator() else {
+        return digits;
+    };
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 * separator.len_utf8());
     for (i, c) in digits.chars().enumerate() {
         if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
+            out.push(separator);
         }
         out.push(c);
     }
@@ -43,27 +55,24 @@ pub fn count(n: u64) -> String {
 
 /// Remaining time: "5 seconds", "2 minutes", "1 hour 5 minutes".
 pub fn duration(secs: u64) -> String {
-    fn unit(n: u64, name: &str) -> String {
-        format!("{n} {name}{}", if n == 1 { "" } else { "s" })
-    }
-    fn pair(big: u64, big_name: &str, small: u64, small_name: &str) -> String {
-        if small == 0 {
-            unit(big, big_name)
-        } else {
-            format!("{} {}", unit(big, big_name), unit(small, small_name))
-        }
-    }
+    let minutes_text = |n| trn(n, "{n} minute", "{n} minutes", &[]);
+    let hours_text = |n| trn(n, "{n} hour", "{n} hours", &[]);
+    let pair = |big: String, small: u64, small_text: &dyn Fn(u64) -> String| match small {
+        0 => big,
+        _ => format!("{big} {}", small_text(small)),
+    };
     if secs < 60 {
-        return unit(secs, "second");
+        return trn(secs, "{n} second", "{n} seconds", &[]);
     }
     let minutes = secs / 60 + u64::from(secs % 60 >= 30);
     if minutes < 60 {
-        return unit(minutes, "minute");
+        return minutes_text(minutes);
     }
     if minutes < 24 * 60 {
-        return pair(minutes / 60, "hour", minutes % 60, "minute");
+        return pair(hours_text(minutes / 60), minutes % 60, &minutes_text);
     }
-    pair(minutes / 1440, "day", minutes % 1440 / 60, "hour")
+    let days = trn(minutes / 1440, "{n} day", "{n} days", &[]);
+    pair(days, minutes % 1440 / 60, &hours_text)
 }
 
 /// Attribute letters as shown in the Attributes column ("RHSA").

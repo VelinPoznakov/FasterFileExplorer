@@ -14,6 +14,7 @@ use fx_core::entry::{
     ATTR_ARCHIVE, ATTR_COMPRESSED, ATTR_ENCRYPTED, ATTR_HIDDEN, ATTR_READONLY, ATTR_REPARSE_POINT,
     ATTR_SYSTEM,
 };
+use fx_core::i18n::{tr, tr_msg, trc, trf, trn};
 use fx_core::settings::SidePane;
 use fx_core::{Entry, FileKind, Location, format};
 use fx_fs::size::DirSize;
@@ -212,15 +213,15 @@ pub fn show(ui: &mut Ui, app: &mut App) {
             ui.set_min_height(ui.available_height());
             ui.horizontal(|ui| {
                 for (label, pane) in [
-                    ("Preview", SidePane::Preview),
-                    ("Details", SidePane::Details),
+                    (tr("Preview"), SidePane::Preview),
+                    (tr("Details"), SidePane::Details),
                 ] {
                     if ui.selectable_label(which == pane, label).clicked() {
                         app.push(Action::SetSidePane(pane));
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if IconButton::new(Icon::Close, "Close pane")
+                    if IconButton::new(Icon::Close, tr("Close pane"))
                         .shortcut("Alt+P")
                         .size(22.0)
                         .show(ui, &t)
@@ -278,9 +279,9 @@ fn nothing(ui: &mut Ui, app: &App, t: &Theme) {
     ui.vertical_centered(|ui| {
         ui.label(egui::RichText::new(app.pane().location().title()).font(medium(15.0)));
         let n = app.pane().view.order.len();
-        widgets::dim(ui, t, super::statusbar::plural(n, "item", "items"));
+        widgets::dim(ui, t, trn(n as u64, "{n} item", "{n} items", &[]));
         ui.add_space(8.0);
-        widgets::dim(ui, t, "Select a file to see more about it.");
+        widgets::dim(ui, t, tr("Select a file to see more about it."));
     });
 }
 
@@ -296,21 +297,21 @@ fn several(ui: &mut Ui, app: &App, t: &Theme) {
     }
     ui.add_space(12.0);
     ui.label(
-        egui::RichText::new(super::statusbar::plural(
-            folders + files,
-            "item selected",
-            "items selected",
+        egui::RichText::new(trn(
+            (folders + files) as u64,
+            "{n} item selected",
+            "{n} items selected",
+            &[],
         ))
         .font(medium(15.0)),
     );
     ui.add_space(6.0);
     let size = format::size(pane.selected_bytes);
-    let mut rows = vec![
-        ("Files", format::count(files as u64)),
-        ("Folders", format::count(folders as u64)),
-        ("Size of files", size),
-    ];
-    rows.retain(|(k, _)| *k != "Folders" || folders > 0);
+    let mut rows = vec![(tr("Files"), format::count(files as u64))];
+    if folders > 0 {
+        rows.push((tr("Folders"), format::count(folders as u64)));
+    }
+    rows.push((tr("Size of files"), size));
     table(ui, t, &rows);
 }
 
@@ -371,7 +372,7 @@ fn preview(ui: &mut Ui, app: &mut App, t: &Theme, entry: &Entry, path: &Path) {
         Some(Loaded::Zip { items, more }) => zip(ui, app, t, entry, items, *more),
         Some(Loaded::Failed(e)) => {
             header(ui, app, t, entry, Some(path));
-            widgets::dim(ui, t, format!("No preview: {e}"));
+            widgets::dim(ui, t, trf("No preview: {error}", &[("error", &tr_msg(e))]));
         }
         Some(Loaded::Plain) => summary(ui, app, t, entry, path, &state),
         None if state.content_job.is_some() => {
@@ -428,13 +429,23 @@ fn picture(ui: &mut Ui, app: &mut App, t: &Theme, entry: &Entry, path: &Path) ->
 
 fn text(ui: &mut Ui, t: &Theme, entry: &Entry, lines: &[String], truncated: bool, encoding: &str) {
     ui.add(egui::Label::new(egui::RichText::new(&*entry.name).font(medium(13.0))).truncate());
-    let mut info = format!(
-        "{}, {encoding}",
-        super::statusbar::plural(lines.len(), "line", "lines")
-    );
-    if truncated {
-        info.push_str(", first part only");
-    }
+    let count = lines.len() as u64;
+    let args: [(&str, &dyn std::fmt::Display); 1] = [("encoding", &encoding)];
+    let info = if truncated {
+        trn(
+            count,
+            "{n} line, {encoding}, first part only",
+            "{n} lines, {encoding}, first part only",
+            &args,
+        )
+    } else {
+        trn(
+            count,
+            "{n} line, {encoding}",
+            "{n} lines, {encoding}",
+            &args,
+        )
+    };
     widgets::dim(ui, t, info);
     let font = egui::TextStyle::Monospace.resolve(ui.style());
     let row = ui.text_style_height(&egui::TextStyle::Monospace) + 2.0;
@@ -488,7 +499,7 @@ fn zip(
         t,
         format!(
             "{}, {}",
-            super::statusbar::plural(total, "item", "items"),
+            trn(total as u64, "{n} item", "{n} items", &[]),
             format::size(entry.size)
         ),
     );
@@ -505,7 +516,7 @@ fn zip(
                     widgets::line(
                         ui,
                         rect.left_center(),
-                        &format!("and {} more", format::count(more as u64)),
+                        &trf("and {n} more", &[("n", &format::count(more as u64))]),
                         widgets::small(ui),
                         t.text_dim,
                         rect.width(),
@@ -546,23 +557,22 @@ fn zip(
 fn basic_rows(entry: &Entry) -> Vec<(&'static str, String)> {
     let mut rows = Vec::new();
     if !entry.is_dir() {
-        rows.push((
-            "Size",
-            format!(
-                "{} ({} bytes)",
-                format::size(entry.size),
-                format::count(entry.size)
-            ),
-        ));
+        rows.push((tr("Size"), super::properties::bytes(entry.size)));
     }
-    for (label, time) in [("Modified", entry.modified), ("Created", entry.created)] {
+    for (label, time) in [
+        (tr("Modified"), entry.modified),
+        (tr("Created"), entry.created),
+    ] {
         if time != 0 {
             rows.push((label, format_time(time)));
         }
     }
     if let Some(r) = &entry.recycle {
-        rows.push(("Deleted", format_time(r.deleted)));
-        rows.push(("Original location", r.original_dir.display().to_string()));
+        rows.push((tr("Deleted"), format_time(r.deleted)));
+        rows.push((
+            tr("Original location"),
+            r.original_dir.display().to_string(),
+        ));
     }
     rows
 }
@@ -574,35 +584,34 @@ fn folder_rows(entry: &Entry, state: &SideState) -> Vec<(&'static str, String)> 
     }
     let unknown = |running: bool| {
         if running || !state.started {
-            "Calculating..."
+            tr("Calculating...")
         } else {
-            "Unknown"
+            tr("Unknown")
         }
         .to_owned()
     };
     let contains = match &state.folder {
-        Some(Ok(info)) => format!(
-            "{} files, {} folders",
-            format::count(info.files),
-            format::count(info.folders)
-        ),
-        Some(Err(e)) => e.clone(),
+        Some(Ok(info)) => super::properties::files_and_folders(info.files, info.folders),
+        Some(Err(e)) => tr_msg(e).into_owned(),
         None => unknown(state.folder_job.is_some()),
     };
     let size = match &state.size {
-        Some(s) => format!(
-            "{} in {}{}",
-            format::size(s.bytes),
-            super::statusbar::plural(s.files as usize, "file", "files"),
+        Some(s) => {
+            let args: [(&str, &dyn std::fmt::Display); 1] = [("size", &format::size(s.bytes))];
             if s.inaccessible > 0 {
-                " (incomplete)"
+                trn(
+                    s.files,
+                    "{size} in {n} file (incomplete)",
+                    "{size} in {n} files (incomplete)",
+                    &args,
+                )
             } else {
-                ""
+                trn(s.files, "{size} in {n} file", "{size} in {n} files", &args)
             }
-        ),
+        }
         None => unknown(state.size_job.is_some()),
     };
-    vec![("Contains", contains), ("Total size", size)]
+    vec![(tr("Contains"), contains), (tr("Total size"), size)]
 }
 
 fn summary(ui: &mut Ui, app: &mut App, t: &Theme, entry: &Entry, path: &Path, state: &SideState) {
@@ -610,20 +619,20 @@ fn summary(ui: &mut Ui, app: &mut App, t: &Theme, entry: &Entry, path: &Path, st
     let mut rows = folder_rows(entry, state);
     rows.extend(basic_rows(entry));
     if entry.is_cloud_only() {
-        rows.push(("Availability", "Only in the cloud".into()));
+        rows.push((tr("Availability"), tr("Only in the cloud").into()));
     }
     table(ui, t, &rows);
 }
 
 fn attributes(entry: &Entry) -> String {
     let names = [
-        (ATTR_READONLY, "Read-only"),
-        (ATTR_HIDDEN, "Hidden"),
-        (ATTR_SYSTEM, "System"),
-        (ATTR_ARCHIVE, "Archive"),
-        (ATTR_COMPRESSED, "Compressed"),
-        (ATTR_ENCRYPTED, "Encrypted"),
-        (ATTR_REPARSE_POINT, "Link"),
+        (ATTR_READONLY, tr("Read-only")),
+        (ATTR_HIDDEN, tr("Hidden")),
+        (ATTR_SYSTEM, trc("System", "attribute")),
+        (ATTR_ARCHIVE, tr("Archive")),
+        (ATTR_COMPRESSED, tr("Compressed")),
+        (ATTR_ENCRYPTED, tr("Encrypted")),
+        (ATTR_REPARSE_POINT, tr("Link")),
     ];
     let set: Vec<&str> = names
         .iter()
@@ -631,7 +640,7 @@ fn attributes(entry: &Entry) -> String {
         .map(|(_, n)| *n)
         .collect();
     if set.is_empty() {
-        "None".into()
+        tr("None").into()
     } else {
         set.join(", ")
     }
@@ -645,15 +654,15 @@ fn details(ui: &mut Ui, app: &mut App, t: &Theme, entry: &Entry, path: &Path) {
             header(ui, app, t, entry, Some(path));
             // Buttons come before everything that is still being calculated: they never move.
             ui.horizontal(|ui| {
-                widgets::dim(ui, t, "Path");
-                if IconButton::new(Icon::Copy, "Copy path")
+                widgets::dim(ui, t, tr("Path"));
+                if IconButton::new(Icon::Copy, tr("Copy path"))
                     .size(22.0)
                     .show(ui, t)
                     .clicked()
                 {
                     ui.ctx().copy_text(path.display().to_string());
                     app.push(Action::Toast {
-                        text: "Path copied".into(),
+                        text: tr("Path copied").into(),
                         error: false,
                     });
                 }
@@ -664,15 +673,15 @@ fn details(ui: &mut Ui, app: &mut App, t: &Theme, entry: &Entry, path: &Path) {
                     .selectable(true),
             );
             ui.add_space(6.0);
-            if widgets::plain_button(ui, "Properties", true).clicked() {
+            if widgets::plain_button(ui, tr("Properties"), true).clicked() {
                 app.push(Action::Properties);
             }
             ui.add_space(8.0);
-            let mut rows = vec![("Kind", kind_text(entry))];
+            let mut rows = vec![(tr("Kind"), kind_text(entry))];
             rows.extend(basic_rows(entry));
-            rows.push(("Attributes", attributes(entry)));
+            rows.push((tr("Attributes"), attributes(entry)));
             if entry.is_cloud_only() {
-                rows.push(("Availability", "Only in the cloud".into()));
+                rows.push((tr("Availability"), tr("Only in the cloud").into()));
             }
             rows.extend(folder_rows(entry, &app.chrome.side));
             table(ui, t, &rows);

@@ -17,6 +17,7 @@ pub use action::Action;
 pub use state::App;
 
 use eframe::egui;
+use fx_core::i18n::trf;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::path::PathBuf;
 
@@ -49,6 +50,7 @@ pub fn run(args: Vec<std::ffi::OsString>) {
         .as_deref()
         .map(fx_core::settings::Settings::load)
         .unwrap_or_default();
+    chrome::set_language(&settings);
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(NAME)
         .with_min_inner_size([560.0, 360.0])
@@ -86,7 +88,10 @@ pub fn run(args: Vec<std::ffi::OsString>) {
         }),
     );
     if let Err(e) = result {
-        fx_shell::system::fatal_message(&format!("{NAME} could not start:\n{e}"));
+        fx_shell::system::fatal_message(&trf(
+            "{name} could not start:\n{error}",
+            &[("name", &NAME), ("error", &e)],
+        ));
     }
 }
 

@@ -1,4 +1,5 @@
 use crate::date;
+use crate::i18n::{msg, tr, trf};
 use crate::location::{identity, os_key};
 use crate::text::{fold_name, fold_search, name_key};
 use std::collections::{HashMap, HashSet};
@@ -21,16 +22,19 @@ pub enum NameError {
 impl std::fmt::Display for NameError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Empty => f.write_str("Type a name"),
+            Self::Empty => f.write_str(tr("Type a name")),
             Self::IllegalChar(c) if c.is_control() => {
-                f.write_str("A name can't contain control characters")
+                f.write_str(tr("A name can't contain control characters"))
             }
-            Self::IllegalChar(_) => {
-                f.write_str("A name can't contain any of these characters: \\ / : * ? \" < > |")
-            }
-            Self::Reserved => f.write_str("This name is reserved by Windows"),
-            Self::TrailingDotOrSpace => f.write_str("A name can't end with a dot or a space"),
-            Self::TooLong => write!(f, "The name is too long (at most {MAX_NAME} characters)"),
+            Self::IllegalChar(_) => f.write_str(tr(
+                "A name can't contain any of these characters: \\ / : * ? \" < > |",
+            )),
+            Self::Reserved => f.write_str(tr("This name is reserved by Windows")),
+            Self::TrailingDotOrSpace => f.write_str(tr("A name can't end with a dot or a space")),
+            Self::TooLong => f.write_str(&trf(
+                "The name is too long (at most {max} characters)",
+                &[("max", &MAX_NAME)],
+            )),
         }
     }
 }
@@ -186,7 +190,7 @@ pub fn plan_bulk(
                 Some(old) => (apply_rule(rule, old, item, index, utc_offset_secs), None),
                 None => (
                     old.to_string_lossy().into_owned(),
-                    Some("The name contains invalid characters".to_owned()),
+                    Some(tr("The name contains invalid characters").to_owned()),
                 ),
             };
             BulkPreview {
@@ -211,20 +215,20 @@ pub fn plan_bulk(
         preview.problem = if let Err(e) = validate_name(&preview.new_name) {
             Some(e.to_string())
         } else if wanted[&slot.target()] > 1 {
-            Some("Another selected item would get the same name".to_owned())
+            Some(tr("Another selected item would get the same name").to_owned())
         } else if !current.contains(&slot.target()) && existing(dir, &preview.new_name) {
-            Some(EXISTS.to_owned())
+            Some(tr(EXISTS).to_owned())
         } else {
             None
         };
     }
     for index in blocked(&previews, &slots) {
-        previews[index].problem = Some(EXISTS.to_owned());
+        previews[index].problem = Some(tr(EXISTS).to_owned());
     }
     previews
 }
 
-const EXISTS: &str = "An item with this name already exists";
+const EXISTS: &str = msg("An item with this name already exists");
 
 fn leaf(path: &Path) -> &std::ffi::OsStr {
     path.file_name().unwrap_or_default()

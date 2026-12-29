@@ -13,6 +13,7 @@ use eframe::egui::{
     vec2,
 };
 use fx_core::Location;
+use fx_core::i18n::{tr, trf};
 use fx_core::location::ParseError;
 use std::path::{Path, PathBuf};
 
@@ -128,7 +129,7 @@ pub fn pump(ctx: &egui::Context, app: &mut App) {
     let target = match job.poll() {
         Poll::Pending => return,
         Poll::Ready(target) => target,
-        Poll::Lost => Target::Error("The address could not be checked.".into()),
+        Poll::Lost => Target::Error(tr("The address could not be checked.").into()),
     };
     app.chrome.address.resolving = None;
     match target {
@@ -175,7 +176,10 @@ pub fn interpret(input: &str, cwd: Option<&Path>, env: &dyn Fn(&str) -> Option<S
 }
 
 fn not_found(text: &str) -> String {
-    format!("Cannot find '{text}'. Check the spelling and try again.")
+    trf(
+        "Cannot find '{text}'. Check the spelling and try again.",
+        &[("text", &text)],
+    )
 }
 
 /// `\\server` without a share is not a folder.
@@ -204,7 +208,10 @@ fn verify(target: Target, typed: &str) -> Target {
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
             Target::Go(Location::Folder(path))
         }
-        Err(e) => Target::Error(format!("Cannot open '{typed}': {e}")),
+        Err(e) => Target::Error(trf(
+            "Cannot open '{text}': {error}",
+            &[("text", &typed), ("error", &e)],
+        )),
     }
 }
 
@@ -413,10 +420,10 @@ pub fn show(ui: &mut Ui, app: &mut App, rect: Rect) {
         .margin(egui::Margin::ZERO)
         .align(egui::Align2::LEFT_CENTER)
         .desired_width(inner.width())
-        .hint_text("Type a path, a name or a command")
+        .hint_text(tr("Type a path, a name or a command"))
         .lock_focus(true);
     let resp = ui.place(inner, field);
-    resp.widget_info(|| egui::WidgetInfo::labeled(Role::TextInput, true, "Address"));
+    resp.widget_info(|| egui::WidgetInfo::labeled(Role::TextInput, true, tr("Address")));
     if edit.fresh {
         resp.request_focus();
         put_cursor(&ctx, id, &edit.text, true);

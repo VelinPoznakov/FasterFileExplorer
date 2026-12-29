@@ -12,11 +12,12 @@ use crate::pictures::Pic;
 use crate::state::App;
 use eframe::egui::{self, Key, Modifiers, Rect, Sense, TextEdit, Ui, accesskit::Role, vec2};
 use fx_core::entry::{ATTR_HIDDEN, ATTR_READONLY};
+use fx_core::i18n::{tr, tr_msg, trf, trn};
 use fx_core::ops::OpRequest;
 use fx_core::rename::validate_name;
 use fx_core::{CancelToken, Entry, Location, format};
 use fx_fs::size::DirSize;
-use fx_shell::places::Drive;
+use fx_shell::places::{Drive, DriveKind};
 use fx_shell::system::format_time;
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
@@ -214,7 +215,7 @@ impl Properties {
             (Some(d), _) => d.name.clone(),
             (_, Some(e)) => e.name.to_string(),
             _ if single => super::sidebar::folder_label(&first),
-            _ => super::statusbar::plural(paths.len(), "item", "items"),
+            _ => trn(paths.len() as u64, "{n} item", "{n} items", &[]),
         };
         let in_bin = recycled.is_some() || *app.pane().location() == Location::RecycleBin;
         let exact_name = first.file_name().is_some_and(|n| n.to_str().is_some());
@@ -234,14 +235,16 @@ impl Properties {
             allocated: None,
             allocated_job: measure
                 .then(|| Job::spawn(ctx, "properties-disk", move |c| total_allocated(&p3, c))),
-            attributes: [("Read-only", ATTR_READONLY), ("Hidden", ATTR_HIDDEN)].map(
-                |(label, bit)| Attribute {
-                    label,
-                    bit,
-                    was: Attr::Off,
-                    now: Attr::Off,
-                },
-            ),
+            attributes: [
+                (tr("Read-only"), ATTR_READONLY),
+                (tr("Hidden"), ATTR_HIDDEN),
+            ]
+            .map(|(label, bit)| Attribute {
+                label,
+                bit,
+                was: Attr::Off,
+                now: Attr::Off,
+            }),
             drive,
             paths,
             elsewhere: false,
@@ -274,7 +277,7 @@ impl Properties {
 
     fn type_text(&self) -> String {
         if let Some(d) = &self.drive {
-            return format!("{:?} drive, {}", d.kind, d.file_system);
+            return format!("{}, {}", drive_name(d.kind), d.file_system);
         }
         let entries = match (&self.recycled, &self.facts) {
             (Some(e), _) => std::slice::from_ref(e),
@@ -283,54 +286,66 @@ impl Properties {
         };
         let mut types = entries.iter().map(|e| (e.ext().to_lowercase(), e.is_dir()));
         let Some(first) = types.next() else {
-            return "Unknown".into();
+            return tr("Unknown").into();
         };
         if types.all(|t| t == first) {
             kinds::name(&first.0, first.1)
         } else {
-            "Different kinds".into()
+            tr("Different kinds").into()
         }
     }
 
     fn location_text(&self) -> String {
         if let Some(r) = self.recycled.as_ref().and_then(|e| e.recycle.as_ref()) {
-            return format!("{} (deleted)", r.original_dir.display());
+            return trf(
+                "{folder} (deleted)",
+                &[("folder", &r.original_dir.display())],
+            );
         }
         match self.paths.first().and_then(|p| p.parent()) {
             Some(dir) if self.paths.iter().all(|p| p.parent() == Some(dir)) => {
                 dir.display().to_string()
             }
-            Some(_) => "Different folders".into(),
-            None => "This PC".into(),
+            Some(_) => tr("Different folders").into(),
+            None => tr("This PC").into(),
         }
     }
 
     /// Always the same rows for the same selection, so that nothing moves while the values arrive.
     fn rows(&self) -> Vec<(&'static str, String)> {
         let mut rows = vec![
-            ("Kind", self.type_text()),
-            ("Location", self.location_text()),
+            (tr("Kind"), self.type_text()),
+            (tr("Location"), self.location_text()),
         ];
         if let Some(d) = &self.drive {
-            rows.push(("Used", bytes(d.total.saturating_sub(d.free))));
-            rows.push(("Free", bytes(d.free)));
-            rows.push(("Capacity", bytes(d.total)));
+            rows.push((tr("Used"), bytes(d.total.saturating_sub(d.free))));
+            rows.push((tr("Free"), bytes(d.free)));
+            rows.push((tr("Capacity"), bytes(d.total)));
             return rows;
         }
-        let wait = |running: bool| if running { "Calculating..." } else { "Unknown" }.to_owned();
+        let wait = |running: bool| {
+            if running {
+                tr("Calculating...")
+            } else {
+                tr("Unknown")
+            }
+            .to_owned()
+        };
         let measuring = self.size_job.is_some();
         let size = self.size.flatten();
         rows.push((
-            "Size",
+            tr("Size"),
             match size {
-                Some(s) if s.inaccessible > 0 => format!("{}, incomplete", bytes(s.bytes)),
+                Some(s) if s.inaccessible > 0 => {
+                    trf("{size}, incomplete", &[("size", &bytes(s.bytes))])
+                }
                 Some(s) => bytes(s.bytes),
                 None => wait(measuring),
             },
         ));
         let allocated = self.allocated.flatten();
         rows.push((
-            "Size on disk",
+            tr("Size on disk"),
             allocated.map_or_else(|| wait(self.allocated_job.is_some()), bytes),
         ));
         let contains = match (size, self.entry()) {
@@ -340,18 +355,17 @@ impl Properties {
                 // Selected folders themselves are not part of the total of their contents.
                 let entries = self.facts.iter().flat_map(|f| &f.entries);
                 let own = entries.filter(|e| one.is_none() && e.is_dir()).count() as u64;
-                let folders = format::count(s.dirs + own);
-                format!("{} files, {folders} folders", format::count(s.files))
+                files_and_folders(s.files, s.dirs + own)
             }
         };
-        rows.push(("Contains", contains));
+        rows.push((tr("Contains"), contains));
         if self.paths.len() == 1 {
             let time = |of: fn(&Entry) -> u64| {
                 self.entry()
                     .map_or_else(|| "...".into(), |e| format_time(of(e)))
             };
-            rows.push(("Created", time(|e| e.created)));
-            rows.push(("Modified", time(|e| e.modified)));
+            rows.push((tr("Created"), time(|e| e.created)));
+            rows.push((tr("Modified"), time(|e| e.modified)));
         }
         rows
     }
@@ -364,7 +378,8 @@ impl Properties {
         if self.renamed() {
             return validate_name(&self.name).err().map(|e| e.to_string());
         }
-        self.facts.as_ref()?.error.clone()
+        let error = self.facts.as_ref()?.error.as_ref()?;
+        Some(tr_msg(error).into_owned())
     }
 
     /// Returns true when the dialog is done.
@@ -372,7 +387,7 @@ impl Properties {
         self.pump();
         // Before the name field sees it: that would drop the focus, also when the name is refused.
         let enter = !self.elsewhere && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
-        title(ui, t, Icon::Info, t.accent_text, "Properties");
+        title(ui, t, Icon::Info, t.accent_text, tr("Properties"));
         self.name_field(ui, app);
         // A line for problems that is always there.
         let problem = self.problem();
@@ -404,10 +419,10 @@ impl Properties {
         let changed = self.renamed() || self.attributes.iter().any(|a| a.now != a.was);
         let ok = problem.is_none() || !changed;
         let (apply, cancel, windows) = buttons(ui, |ui| {
-            let cancel = plain_button(ui, "Cancel", true);
-            let apply = primary_button(ui, t, "OK", ok);
+            let cancel = plain_button(ui, tr("Cancel"), true);
+            let apply = primary_button(ui, t, tr("OK"), ok);
             // Security, sharing, previous versions... stay the business of the system.
-            let native = plain_button(ui, "Windows properties...", self.recycled.is_none());
+            let native = plain_button(ui, tr("Windows properties..."), self.recycled.is_none());
             (apply, cancel, native)
         });
         if fresh {
@@ -446,7 +461,7 @@ impl Properties {
                 .desired_width(f32::INFINITY);
             let resp = ui.add_enabled(self.can_rename, field);
             let enabled = self.can_rename;
-            resp.widget_info(|| egui::WidgetInfo::labeled(Role::TextInput, enabled, "Name"));
+            resp.widget_info(|| egui::WidgetInfo::labeled(Role::TextInput, enabled, tr("Name")));
         });
     }
 
@@ -467,14 +482,14 @@ impl Properties {
         ui.horizontal(|ui| {
             let text = match (&target, &self.facts) {
                 (Some(p), _) => p.display().to_string(),
-                (None, Some(_)) => "Not found".into(),
+                (None, Some(_)) => tr("Not found").into(),
                 (None, None) => "...".into(),
             };
-            let go = IconButton::new(Icon::Go, "Show target")
+            let go = IconButton::new(Icon::Go, tr("Show target"))
                 .enabled(target.is_some())
                 .size(22.0)
                 .show(ui, t);
-            fact(ui, t, "Target", &text);
+            fact(ui, t, tr("Target"), &text);
             let followed = target.filter(|_| go.clicked());
             app.actions.extend(followed.clone().map(Action::Reveal));
             followed.is_some()
@@ -502,7 +517,7 @@ impl Properties {
     /// Attributes first (they need the old name), then the name.
     fn apply(&mut self, ctx: &egui::Context, app: &mut App) {
         let rename = self.renamed().then(|| Action::RunOp {
-            label: format!("Rename {}", self.old_name),
+            label: trf("Rename {name}", &[("name", &self.old_name)]),
             request: OpRequest::Rename {
                 renames: vec![(self.paths[0].clone(), self.name.clone())],
             },
@@ -517,20 +532,26 @@ impl Properties {
             return;
         }
         let paths = std::mem::take(&mut self.paths);
-        let what = match paths.as_slice() {
-            [_] => self.old_name.clone(),
-            many => super::statusbar::plural(many.len(), "item", "items"),
-        };
-        app.undo.barrier(format!("Change attributes of {what}"));
+        app.undo.barrier(match paths.as_slice() {
+            [_] => trf("Change attributes of {name}", &[("name", &self.old_name)]),
+            many => trn(
+                many.len() as u64,
+                "Change attributes of {n} item",
+                "Change attributes of {n} items",
+                &[],
+            ),
+        });
         let job = Job::spawn(ctx, "attributes", move |_| {
             let change = |p: &PathBuf| fx_shell::launch::set_attributes(p, set, clear).err();
             let errors: Vec<String> = paths.iter().filter_map(change).collect();
             match errors.as_slice() {
                 [] => Ok(()),
                 [one] => Err(one.clone()),
-                [first, ..] => Err(format!(
-                    "Attributes of {} items could not be changed: {first}",
-                    errors.len()
+                [first, ..] => Err(trn(
+                    errors.len() as u64,
+                    "Attributes of {n} item could not be changed: {error}",
+                    "Attributes of {n} items could not be changed: {error}",
+                    &[("error", &tr_msg(first))],
                 )),
             }
         });
@@ -542,14 +563,38 @@ impl Properties {
     }
 }
 
-fn bytes(n: u64) -> String {
-    format!("{} ({} bytes)", format::size(n), format::count(n))
+/// "1.23 MB (1,289,748 bytes)"
+pub fn bytes(n: u64) -> String {
+    trn(
+        n,
+        "{size} ({n} byte)",
+        "{size} ({n} bytes)",
+        &[("size", &format::size(n))],
+    )
+}
+
+/// "12 files, 1 folder"
+pub fn files_and_folders(files: u64, folders: u64) -> String {
+    let files = trn(files, "{n} file", "{n} files", &[]);
+    let folders = trn(folders, "{n} folder", "{n} folders", &[]);
+    format!("{files}, {folders}")
+}
+
+fn drive_name(kind: DriveKind) -> &'static str {
+    match kind {
+        DriveKind::Fixed => tr("Fixed drive"),
+        DriveKind::Removable => tr("Removable drive"),
+        DriveKind::Network => tr("Network drive"),
+        DriveKind::Optical => tr("Optical drive"),
+        DriveKind::RamDisk => tr("RAM disk"),
+        DriveKind::Unknown => tr("Drive"),
+    }
 }
 
 /// One line, whatever the length of the value; the tooltip has all of it.
 fn fact(ui: &mut Ui, t: &Theme, label: &str, value: &str) {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
-    let split = 96.0;
+    let split = 116.0;
     let font = widgets::body(ui);
     widgets::line(
         ui,
