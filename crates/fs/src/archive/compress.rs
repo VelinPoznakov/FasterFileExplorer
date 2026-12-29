@@ -1,7 +1,7 @@
 use super::job::Job;
-use super::{Unfinished, create_unique, message, time};
+use super::temporary::{self, Temporary};
+use super::{create_unique, message, time};
 use crate::list::{self, DirBuffer, verbatim};
-use crate::win;
 use fx_core::Entry;
 use fx_core::entry::{ATTR_ARCHIVE, ATTR_DIRECTORY, ATTR_HIDDEN, ATTR_READONLY, ATTR_SYSTEM};
 use fx_core::text::name_key;
@@ -11,11 +11,8 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use windows::Win32::Storage::FileSystem::{
-    FILE_FLAG_SEQUENTIAL_SCAN, MOVE_FILE_FLAGS, MoveFileExW,
-};
-use windows::core::PCWSTR;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use windows::Win32::Storage::FileSystem::FILE_FLAG_SEQUENTIAL_SCAN;
 use zip::result::{ZipError, ZipResult};
 use zip::write::{FullFileOptions, SimpleFileOptions, ZipFileBuilder};
 use zip::{CompressionMethod, PreparedZipFile, System, ZipWriter};
@@ -104,22 +101,14 @@ pub(super) fn run(job: &Job, sources: &[PathBuf], zip: &Path) {
         return job.error(zip, "This is not a valid name for an archive");
     };
     let wanted = wanted.to_string_lossy();
-    // Unique, so that it is recognised by its name alone, even if a source reaches it by another path.
-    static COUNTER: AtomicU32 = AtomicU32::new(0);
-    let unique = (
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed),
-        fx_core::format::now_filetime(),
-    );
-    let temp_name = format!("~{:x}-{:x}-{:x}.zip.tmp", unique.0, unique.1, unique.2);
-    let temp = list::child(&verbatim(folder), OsStr::new(&temp_name));
-    let file = match OpenOptions::new().write(true).create_new(true).open(&temp) {
-        Ok(file) => file,
+    temporary::clean_up(folder);
+    let created = Temporary::create(folder).and_then(|t| Ok((t.file().try_clone()?, t)));
+    let (file, mut temporary) = match created {
+        Ok(created) => created,
         Err(e) => return job.error(zip, e.to_string()),
     };
-    let mut unfinished = Unfinished::new(&temp);
 
-    let found = scan(job, sources, &temp_name);
+    let found = scan(job, sources, temporary.path().file_name());
     job.set_total(found.iter().fold(0, |sum, s| s.size.saturating_add(sum)));
     let mut writer = Writer {
         job,
@@ -128,7 +117,7 @@ pub(super) fn run(job: &Job, sources: &[PathBuf], zip: &Path) {
     };
     let result = writer.add_all(found);
     let added = writer.added;
-    // Also when cancelled: the writer would finish the archive on its own when dropped, later than the file is removed.
+    // Also when cancelled, instead of leaving it to the writer, which prints errors when it is dropped.
     let finished = writer
         .zip
         .finish()
@@ -143,9 +132,8 @@ pub(super) fn run(job: &Job, sources: &[PathBuf], zip: &Path) {
     if added == 0 {
         return job.error(zip, "There is nothing to compress");
     }
-    match create_unique(folder, &wanted, false, |target| rename_new(&temp, target)) {
+    match create_unique(folder, &wanted, false, |target| temporary.place(target)) {
         Ok((name, ())) => {
-            unfinished.keep = true;
             job.completed();
             job.created(list::child(folder, OsStr::new(&name)));
         }
@@ -160,22 +148,9 @@ fn close(writer: BufWriter<File>) -> io::Result<()> {
     file.set_len(end)
 }
 
-/// Rename that fails if the target exists, unlike `std::fs::rename`.
-fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
-    let (from, to) = (win::wide(from)?, win::wide(to)?);
-    // SAFETY: both strings are NUL-terminated and outlive the call.
-    unsafe {
-        MoveFileExW(
-            PCWSTR(from.as_ptr()),
-            PCWSTR(to.as_ptr()),
-            MOVE_FILE_FLAGS(0),
-        )
-    }?;
-    Ok(())
-}
-
 /// Everything to be added, folders before their content.
-fn scan(job: &Job, sources: &[PathBuf], temp_name: &str) -> Vec<Source> {
+/// `temporary`: name of the unfinished archive. It is unique, so it is recognised even if a source reaches it by another path.
+fn scan(job: &Job, sources: &[PathBuf], temporary: Option<&OsStr>) -> Vec<Source> {
     const LINK: &str = "Skipped: links are not followed";
     let mut out = Vec::new();
     let mut folders = Vec::new();
@@ -227,7 +202,7 @@ fn scan(job: &Job, sources: &[PathBuf], temp_name: &str) -> Vec<Source> {
         let result = list::enumerate(&path, &mut buffer, &|| !job.go_on(), &mut |chunk| {
             for raw in chunk {
                 let entry = raw.to_entry();
-                if &*entry.name == temp_name {
+                if Some(entry.os_name()) == temporary {
                     continue;
                 }
                 let child = list::child(&path, entry.os_name());
