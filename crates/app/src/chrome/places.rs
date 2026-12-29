@@ -1,4 +1,5 @@
 //! Cached lists of drives, special folders, recent files...: loaded by workers, read by the sidebar, start pages and palette.
+use super::remember::Remembered;
 use super::theme::SystemLook;
 use super::worker::{Job, take};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded, unbounded};
@@ -7,7 +8,7 @@ use fx_shell::places::{self, Drive, Place};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-/// Folders that rarely change.
+/// Special folders and everything else that rarely changes.
 #[derive(Clone, Debug, Default)]
 pub struct Folders {
     pub known: Vec<Place>,
@@ -15,7 +16,10 @@ pub struct Folders {
     pub explorer_pins: Vec<Place>,
 }
 
+/// How long a start without remembered lists waits for them.
 const SETTLE: Duration = Duration::from_secs(3);
+/// The start itself comes first: remembered lists are checked this long after the first frame.
+const CHECK_AFTER: Duration = Duration::from_millis(1500);
 
 #[derive(Default)]
 pub struct Places {
@@ -39,34 +43,108 @@ pub struct Places {
     /// The lists were not there in time: show what there is.
     waited: bool,
     started: Option<Instant>,
+    /// The lists come from the last run and are to be checked at this time.
+    check_at: Option<Instant>,
+    /// Look for the folders pinned in Explorer as well; slow, and needed at the very first start only.
+    want_pins: bool,
+    /// Recent files are shown on the Home page only.
+    want_recent: bool,
+    /// Something arrived since `take_changed`.
+    changed: bool,
 }
 
 impl Places {
-    pub fn load_all(&mut self, ctx: &egui::Context) {
-        self.started = Some(Instant::now());
-        // A dead network drive can take very long.
-        ctx.request_repaint_after(SETTLE);
-        self.folders_job = Some(Job::spawn(ctx, "folders", |_| Folders {
+    /// `known`: what the last run left behind. It is shown at once and checked later.
+    pub fn new(known: Option<Remembered>, want_pins: bool) -> Self {
+        let mut p = Self {
+            want_pins,
+            ..Self::default()
+        };
+        if let Some(r) = known {
+            p.folders.known = r.known;
+            p.folders.cloud = r.cloud;
+            p.drives = r.drives;
+            p.bin = r.bin;
+            (p.folders_loaded, p.drives_loaded) = (true, true);
+        }
+        p
+    }
+
+    /// First frame: look everything up now, or plan it when there are remembered lists.
+    fn start(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        self.started = Some(now);
+        if self.folders_loaded {
+            self.check_at = Some(now + CHECK_AFTER);
+        } else {
+            // A dead network drive can take very long.
+            ctx.request_repaint_after(SETTLE);
+            self.look_up(ctx);
+        }
+    }
+
+    fn look_up(&mut self, ctx: &egui::Context) {
+        self.check_at = None;
+        let pins = std::mem::take(&mut self.want_pins);
+        self.folders_job = Some(Job::spawn(ctx, "folders", move |_| Folders {
             known: places::known_folders(),
             cloud: places::cloud_folders(),
-            explorer_pins: places::explorer_pins(),
+            explorer_pins: if pins {
+                places::explorer_pins()
+            } else {
+                Vec::new()
+            },
         }));
         self.refresh(ctx);
     }
 
-    /// Drives (free space), Recycle Bin and recent files.
+    /// Drives (free space), Recycle Bin and, once they have been asked for, recent files.
     pub fn refresh(&mut self, ctx: &egui::Context) {
         self.last_refresh = Some(Instant::now());
         self.refresh_drives(ctx);
         self.refresh_bin(ctx);
+        if self.want_recent {
+            self.load_recent(ctx);
+        }
+    }
+
+    fn load_recent(&mut self, ctx: &egui::Context) {
         if self.recent_job.is_none() {
             self.recent_job = Some(Job::spawn(ctx, "recent", |_| places::recent_files(24)));
         }
     }
 
+    /// The Home page is on screen.
+    pub fn show_recent(&mut self, ctx: &egui::Context) {
+        if !std::mem::replace(&mut self.want_recent, true) {
+            self.load_recent(ctx);
+        }
+    }
+
+    /// True once after all running look-ups have finished with a new result.
+    pub fn take_changed(&mut self) -> bool {
+        let busy =
+            self.folders_job.is_some() || self.drives_job.is_some() || self.bin_job.is_some();
+        !busy && std::mem::take(&mut self.changed)
+    }
+
+    /// Has an icon of its own that is worth asking the shell for.
+    pub fn is_special(&self, path: &std::path::Path) -> bool {
+        let same = |p: &std::path::Path| fx_core::location::same_path(p, path);
+        let folders = self.folders.known.iter().chain(&self.folders.cloud);
+        self.drives.iter().any(|d| same(&d.root)) || folders.into_iter().any(|p| same(&p.path))
+    }
+
+    pub fn remembered(&self) -> Option<Remembered> {
+        let known = self.folders_loaded && self.drives_loaded;
+        known.then(|| Remembered::new(&self.folders, &self.drives, self.bin))
+    }
+
     /// Refresh unless that has just happened (window activated, navigation...).
     pub fn refresh_if_old(&mut self, ctx: &egui::Context, age: Duration) {
-        if self.last_refresh.is_none_or(|t| t.elapsed() > age) {
+        // Shortly after the start everything is checked anyway.
+        let planned = self.check_at.is_some();
+        if !planned && self.last_refresh.is_none_or(|t| t.elapsed() > age) {
             self.refresh(ctx);
         }
     }
@@ -99,9 +177,21 @@ impl Places {
 
     /// Returns true when the special folders have just arrived.
     pub fn pump(&mut self, ctx: &egui::Context) -> bool {
-        self.waited |= self.started.is_some_and(|t| t.elapsed() >= SETTLE);
+        match self.started {
+            None => self.start(ctx),
+            Some(t) => self.waited |= t.elapsed() >= SETTLE,
+        }
+        if let Some(at) = self.check_at {
+            let left = at.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                self.look_up(ctx);
+            } else {
+                ctx.request_repaint_after(left);
+            }
+        }
         if let Some(d) = take(&mut self.drives_job) {
-            self.drives = d;
+            self.drives = keep_known(&self.drives, d);
+            self.changed = true;
             self.drives_loaded = true;
             if std::mem::take(&mut self.drives_again) {
                 self.refresh_drives(ctx);
@@ -109,6 +199,7 @@ impl Places {
         }
         if let Some(b) = take(&mut self.bin_job) {
             self.bin = b;
+            self.changed = true;
             if std::mem::take(&mut self.bin_again) {
                 self.refresh_bin(ctx);
             }
@@ -121,6 +212,7 @@ impl Places {
         }
         if let Some(f) = take(&mut self.folders_job) {
             self.folders = f;
+            self.changed = true;
             self.folders_loaded = true;
             return true;
         }
@@ -139,6 +231,19 @@ impl Places {
             .iter()
             .find(|d| fx_core::location::is_same_or_inside(path, &d.root))
     }
+}
+
+/// A local disk that did not answer in time (it may be spinning up) keeps its name and sizes.
+fn keep_known(old: &[Drive], mut new: Vec<Drive>) -> Vec<Drive> {
+    for d in new
+        .iter_mut()
+        .filter(|d| d.kind == places::DriveKind::Fixed && d.total == 0)
+    {
+        if let Some(known) = old.iter().find(|o| o.root == d.root && o.kind == d.kind) {
+            *d = known.clone();
+        }
+    }
+    new
 }
 
 /// Share of a drive in use, 0..=1; `None` without a medium.
@@ -194,5 +299,32 @@ impl Monitor {
             ctx: handle,
             _stop: stop,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fx_shell::places::DriveKind;
+
+    #[test]
+    fn silent_local_disks_keep_their_facts() {
+        let drive = |root: &str, kind, total| Drive {
+            root: root.into(),
+            name: format!("{root}{total}"),
+            kind,
+            file_system: String::new(),
+            total,
+            free: 0,
+        };
+        let (fixed, usb) = (DriveKind::Fixed, DriveKind::Removable);
+        let old = [drive("C:\\", fixed, 9), drive("E:\\", usb, 9)];
+        let new = vec![
+            drive("C:\\", fixed, 0),
+            drive("E:\\", usb, 0),
+            drive("F:\\", fixed, 0),
+        ];
+        let kept = keep_known(&old, new);
+        assert_eq!(kept.iter().map(|d| d.total).collect::<Vec<_>>(), [9, 0, 0]);
     }
 }

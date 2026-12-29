@@ -150,11 +150,8 @@ fn folder_cards(ui: &mut Ui, app: &mut App, t: &Theme, salt: &str, folders: &[(S
             pos2(rect.left() + 28.0, rect.center().y),
             egui::Vec2::splat(32.0),
         );
-        let key = ImageKey::Item {
-            path: path.clone(),
-            px: widgets::px(ui, 32.0),
-        };
-        widgets::image(ui, &mut app.images, icon, &key, Icon::Folder, t.accent);
+        let key = super::tabs::folder_image(app, path, widgets::px(ui, 32.0));
+        widgets::lasting_image(ui, app, icon, &key, Icon::Folder, t.accent);
         let left = icon.right() + 10.0;
         let room = rect.right() - left - 8.0;
         widgets::line(
@@ -199,13 +196,17 @@ fn drive_cards(ui: &mut Ui, app: &mut App, t: &Theme) {
         let resp = card(ui, t, rect, ("drive", i), &d.name);
         let icon = Rect::from_center_size(
             pos2(rect.left() + 34.0, rect.center().y),
-            egui::Vec2::splat(40.0),
+            egui::Vec2::splat(32.0),
         );
         let key = ImageKey::Item {
             path: d.root.clone(),
-            px: widgets::px(ui, 40.0),
+            px: widgets::px(ui, 32.0),
         };
-        widgets::image(ui, &mut app.images, icon, &key, Icon::Drive, t.text_dim);
+        if super::toolbar::ejectable(app, &d.root) {
+            widgets::image(ui, &mut app.images, icon, &key, Icon::Drive, t.text_dim);
+        } else {
+            widgets::lasting_image(ui, app, icon, &key, Icon::Drive, t.text_dim);
+        }
         let left = icon.right() + 12.0;
         let room = rect.right() - left - 12.0;
         widgets::line(
@@ -303,6 +304,7 @@ fn home(ui: &mut Ui, app: &mut App, t: &Theme) {
 }
 
 fn recent_files(ui: &mut Ui, app: &mut App, t: &Theme) {
+    app.chrome.places.show_recent(ui.ctx());
     let files = app.chrome.places.recent_files.clone();
     if files.is_empty() {
         return;

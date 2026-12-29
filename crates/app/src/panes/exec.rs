@@ -257,7 +257,7 @@ fn open_path(app: &mut App, pane: u64, path: PathBuf) {
 fn open_from_archive(app: &mut App, zip: PathBuf, item: String) {
     background(app, move || {
         let unique = format!("{}-{}", std::process::id(), fx_core::format::now_filetime());
-        let dir = std::env::temp_dir().join("NewFileExplorer").join(unique);
+        let dir = std::env::temp_dir().join("FasterFileExplorer").join(unique);
         if let Err(e) = std::fs::create_dir_all(&dir) {
             return Some(Box::new(move |_, app| {
                 app.push(toast(format!("Could not create a temporary folder: {e}")))

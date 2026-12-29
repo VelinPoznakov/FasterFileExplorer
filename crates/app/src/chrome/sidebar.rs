@@ -378,15 +378,20 @@ fn row_icon(ui: &Ui, app: &mut App, t: &Theme, row: &Row, rect: Rect) {
         // Asking a server for its icon could take very long.
         Kind::NetPlace => (None, Icon::ThisPc),
         _ => (
-            row.path.as_deref().map(|p| ImageKey::Item {
-                path: p.to_path_buf(),
-                px,
-            }),
+            row.path
+                .as_deref()
+                .map(|p| super::tabs::folder_image(app, p, px)),
             Icon::Folder,
         ),
     };
+    // Another stick may get the same letter.
+    let removable = row
+        .path
+        .as_deref()
+        .is_some_and(|p| super::toolbar::ejectable(app, p));
     match key {
-        Some(key) => widgets::image(ui, &mut app.images, rect, &key, glyph, t.accent),
+        Some(key) if removable => widgets::image(ui, &mut app.images, rect, &key, glyph, t.accent),
+        Some(key) => widgets::lasting_image(ui, app, rect, &key, glyph, t.accent),
         None => icons::paint(ui.painter(), rect.center(), glyph, 15.0, t.text_dim),
     }
 }
