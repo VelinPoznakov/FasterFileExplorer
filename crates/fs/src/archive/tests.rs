@@ -747,3 +747,189 @@ fn many_small_files_and_name_races() {
         .count();
     assert_eq!(files, 800);
 }
+
+/// Runs `action` once, in the middle of the first file: after its first chunk has been written.
+fn in_the_middle(action: impl Fn() + Send + Sync + 'static) -> Wake {
+    let calls = AtomicUsize::new(0);
+    Arc::new(move || match calls.fetch_add(1, Ordering::Relaxed) {
+        // The total is known now. Makes the next progress report due at once.
+        0 => std::thread::sleep(Duration::from_millis(50)),
+        1 => action(),
+        _ => {}
+    })
+}
+
+const CHILD_JOB: &str = "FX_FS_TEST_JOB";
+const CHILD_DIR: &str = "FX_FS_TEST_DIR";
+
+/// Does nothing on its own; `killed` runs it in another process, where it gets stuck in the middle of its work.
+#[test]
+fn child_process() {
+    let (Some(job), Some(dir)) = (std::env::var_os(CHILD_JOB), std::env::var_os(CHILD_DIR)) else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let marker = dir.join("in the middle");
+    let wake = in_the_middle(move || {
+        fs::write(&marker, "").unwrap();
+        std::thread::sleep(Duration::from_secs(60));
+    });
+    let target = dir.join("target");
+    let handle = if job == "extract" {
+        start_extract(dir.join("big.zip"), target, None, wake)
+    } else {
+        start_compress(vec![dir.join("big")], target.join("new.zip"), wake)
+    };
+    let _ = handle.outcome.recv();
+}
+
+/// Let another process work in `dir`, and kill it in the middle.
+fn killed(job: &str, dir: &Path) {
+    let marker = dir.join("in the middle");
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "archive::tests::child_process"])
+        .env(CHILD_JOB, job)
+        .env(CHILD_DIR, dir)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let start = std::time::Instant::now();
+    while !marker.exists() && start.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let reached = marker.exists();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(reached, "the child did not get to its work");
+    fs::remove_file(marker).unwrap();
+}
+
+#[test]
+fn a_killed_process_leaves_nothing_that_looks_finished() {
+    let t = tempfile::tempdir().unwrap();
+    let d = t.path();
+    let target = d.join("target");
+    let data = noise(6 << 20);
+    fs::create_dir(&target).unwrap();
+    fs::write(d.join("big"), &data).unwrap();
+    fs::write(d.join("small"), b"small").unwrap();
+    assert!(
+        compress(&[d.join("big")], &d.join("big.zip"))
+            .errors
+            .is_empty()
+    );
+
+    let leftovers = || {
+        let names = keys(&target).into_iter();
+        names
+            .filter(|n| n.starts_with("~copy-"))
+            .collect::<Vec<_>>()
+    };
+    // Whichever operation comes next in that folder removes what is left.
+    for job in ["extract", "compress"] {
+        killed(job, d);
+        assert_eq!(leftovers().len(), 1, "{job}: {:?}", keys(&target));
+        assert!(!target.join("big").exists() && !target.join("new.zip").exists());
+        let out = compress(&[d.join("small")], &target.join("small.zip"));
+        assert!(out.errors.is_empty(), "{out:?}");
+        assert_eq!(leftovers(), [""; 0], "{job}");
+
+        killed(job, d);
+        assert_eq!(leftovers().len(), 1, "{job}");
+        let out = extract(&d.join("big.zip"), &target, None);
+        assert!(out.errors.is_empty(), "{out:?}");
+        assert_eq!(leftovers(), [""; 0], "{job}");
+        assert_eq!(fs::read(&created(&out)[0]).unwrap(), data);
+        fs::remove_dir_all(&target).unwrap();
+        fs::create_dir(&target).unwrap();
+    }
+}
+
+#[test]
+fn unfinished_files_are_removed_and_running_ones_left_alone() {
+    let t = tempfile::tempdir().unwrap();
+    let d = t.path().to_path_buf();
+    let dest = d.join("dest");
+    fs::create_dir(&dest).unwrap();
+    fs::write(d.join("big"), noise(6 << 20)).unwrap();
+    fs::write(d.join("small"), b"small").unwrap();
+    let zip = d.join("big.zip");
+    assert!(compress(&[d.join("big")], &zip).errors.is_empty());
+
+    for extracting in [true, false] {
+        let start = |wake| {
+            if extracting {
+                start_extract(zip.clone(), dest.clone(), None, wake)
+            } else {
+                start_compress(vec![d.join("big")], dest.join("new.zip"), wake)
+            }
+        };
+        // A panic in the middle.
+        let out = finish(&start(in_the_middle(|| panic!("expected by the test"))));
+        assert_eq!((out.records.len(), out.errors.len()), (0, 1), "{out:?}");
+        assert_eq!(keys(&dest), [""; 0]);
+
+        // Another operation in the same folder, while this one is in the middle; then it is cancelled.
+        let (reached_tx, reached) = crossbeam_channel::bounded(1);
+        let (go_tx, go) = crossbeam_channel::bounded::<()>(1);
+        let handle = start(in_the_middle(move || {
+            reached_tx.send(()).unwrap();
+            go.recv().unwrap();
+        }));
+        reached.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert_eq!(keys(&dest).len(), 1);
+        assert!(keys(&dest)[0].starts_with("~copy-"));
+        let out = compress(&[d.join("small")], &dest.join("small.zip"));
+        assert!(out.errors.is_empty(), "{out:?}");
+        assert_eq!(keys(&dest).len(), 2, "{:?}", keys(&dest));
+        handle.control.cancel();
+        go_tx.send(()).unwrap();
+        let out = finish(&handle);
+        assert!(out.aborted && out.records.is_empty(), "{out:?}");
+        assert_eq!(keys(&dest), ["small.zip"]);
+        fs::remove_file(dest.join("small.zip")).unwrap();
+    }
+}
+
+#[test]
+fn names_taken_while_a_large_file_is_written() {
+    let t = tempfile::tempdir().unwrap();
+    let dest = t.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let data = noise(2 << 20);
+    let zip = zip_in(&t, &[("Big.bin", &data)]);
+    let taken = dest.join("big.bin");
+    let out = finish(&start_extract(
+        zip.clone(),
+        dest.clone(),
+        None,
+        in_the_middle(move || fs::write(&taken, "somebody else").unwrap()),
+    ));
+    assert!(out.errors.is_empty(), "{out:?}");
+    assert_eq!(created(&out), [dest.join("Big (2).bin")]);
+    assert_eq!(fs::read(dest.join("big.bin")).unwrap(), b"somebody else");
+    assert_eq!(fs::read(dest.join("Big (2).bin")).unwrap(), data);
+    assert_eq!(keys(&dest).len(), 2);
+}
+
+#[test]
+fn destination_that_accepts_folders_only() {
+    let t = tempfile::tempdir().unwrap();
+    let dest = t.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let icacls = |args: &[&str]| {
+        let mut command = std::process::Command::new("icacls");
+        let out = command.arg(&dest).args(args).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    // Nobody may create files, in this folder only; as in the root of the system drive.
+    icacls(&["/deny", "*S-1-1-0:(WD)"]);
+    let data = noise(2 << 20);
+    let zip = zip_in(&t, &[("folder/big", &data), ("top", &data)]);
+    let out = extract(&zip, &dest, None);
+    icacls(&["/remove:d", "*S-1-1-0"]);
+    assert_eq!(out.errors.len(), 1, "{out:?}");
+    assert_eq!(created(&out), [dest.join("folder")]);
+    assert_eq!(keys(&dest), ["folder", "folder/big"]);
+    assert_eq!(fs::read(dest.join("folder/big")).unwrap(), data);
+}

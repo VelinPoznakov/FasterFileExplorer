@@ -508,11 +508,26 @@ fn enumerate_find(
     stop: &dyn Fn() -> bool,
     on_chunk: &mut dyn FnMut(Chunk<'_>),
 ) -> io::Result<()> {
-    let mut pattern: Vec<u16> = verbatim(path).as_os_str().encode_wide().collect();
-    if pattern.last() != Some(&BACKSLASH) {
-        pattern.push(BACKSLASH);
-    }
-    pattern.push(b'*' as u16);
+    enumerate_matching(path, "*", stop, on_chunk)
+}
+
+/// Names of the items that match a pattern with wildcards. Windows also compares it with the short (8.3) names.
+pub(crate) fn find(folder: &Path, pattern: &str) -> io::Result<Vec<OsString>> {
+    let mut names = Vec::new();
+    enumerate_matching(folder, pattern, &|| false, &mut |chunk| {
+        names.extend(chunk.map(|raw| raw.os_name()));
+    })?;
+    Ok(names)
+}
+
+fn enumerate_matching(
+    folder: &Path,
+    pattern: &str,
+    stop: &dyn Fn() -> bool,
+    on_chunk: &mut dyn FnMut(Chunk<'_>),
+) -> io::Result<()> {
+    let pattern = child(&verbatim(folder), OsStr::new(pattern));
+    let pattern: Vec<u16> = pattern.as_os_str().encode_wide().collect();
     let (find, mut data) = match FindHandle::first(pattern, FIND_FIRST_EX_LARGE_FETCH) {
         Ok(found) => found,
         Err(e) if is_win32(&e, &[ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES]) => return Ok(()),
