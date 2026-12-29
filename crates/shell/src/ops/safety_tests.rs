@@ -10,6 +10,7 @@ use fx_core::ops::Resolution;
 use std::cell::Cell;
 use std::fs;
 use std::os::windows::fs::OpenOptionsExt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// (moving, to another volume)
@@ -142,6 +143,94 @@ fn a_target_saved_during_the_question_is_asked_about_again() {
             assert_eq!(names(&d.join("t")), ["f.txt"], "{what}");
         }
     }
+}
+
+/// Like a drive that keeps the time of the last change only in whole steps of so many seconds.
+fn save_with_coarse_time(path: &Path, text: &str, step: u64) {
+    fs::write(path, text).unwrap();
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    let time = std::time::UNIX_EPOCH + Duration::from_secs(now / step * step);
+    let file = fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(time).unwrap();
+}
+
+/// So that two quick changes get the same time, and one that is not a multiple of two seconds.
+fn wait_for_an_odd_second() {
+    while std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() % 2000 / 100 != 10 {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// FAT and exFAT have steps of two seconds, some servers and older file systems of one.
+#[test]
+fn a_second_change_is_noticed_in_spite_of_coarse_times() {
+    for step in [1, 2] {
+        for (moving, far) in WAYS {
+            let (_t, d) = temp();
+            let source = write(&d.join("s/f.txt"), "new");
+            let target = write(&d.join("t/f.txt"), "");
+            wait_for_an_odd_second();
+            save_with_coarse_time(&target, "old", step);
+            let asked = Cell::new(0);
+            let (out, _) = answered(transfer(moving, &[&source], &d.join("t")), far, |_| {
+                asked.set(asked.get() + 1);
+                if asked.get() > 1 {
+                    return Resolution::Skip;
+                }
+                save_with_coarse_time(&target, "OLD", step);
+                Resolution::Replace
+            });
+            let what = format!("step {step} moving {moving} far {far}: {out:?}");
+            assert_eq!(asked.get(), 2, "{what}");
+            assert_eq!((read(&target), read(&source)), ("OLD".into(), "new".into()));
+        }
+    }
+}
+
+/// Some programs save by deleting the file first.
+#[test]
+fn a_target_that_vanishes_during_the_wait_is_no_error() {
+    for (moving, far) in WAYS {
+        let (_t, d) = temp();
+        let source = write(&d.join("s/f.txt"), "new");
+        let target = write(&d.join("t/f.txt"), "");
+        save_with_coarse_time(&target, "old", 2);
+        let gone = {
+            let target = target.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                fs::remove_file(target).unwrap();
+            })
+        };
+        let (out, _) = answered(transfer(moving, &[&source], &d.join("t")), far, |_| {
+            Resolution::Replace
+        });
+        gone.join().unwrap();
+        let what = format!("moving {moving} far {far}: {out:?}");
+        assert!(out.errors.is_empty() && read(&target) == "new", "{what}");
+    }
+}
+
+/// The facts an original is deleted by must not fit a later version of it.
+#[test]
+fn facts_to_compare_with_do_not_fit_a_later_change() {
+    let (_t, d) = temp();
+    let file = write(&d.join("f"), "");
+    wait_for_an_odd_second();
+    save_with_coarse_time(&file, "one", 1);
+    let before = held::settled(&file, held::facts(&file, false).unwrap()).unwrap();
+    save_with_coarse_time(&file, "two", 1);
+    assert!(held::delete_unchanged(&file, &before).is_err() && read(&file) == "two");
+    // Older files and those with exact times cost no time.
+    let start = Instant::now();
+    for time in [1_600_000_000_000, 1_600_000_000_123] {
+        let handle = fs::File::options().write(true).open(&file).unwrap();
+        let time = std::time::UNIX_EPOCH + Duration::from_millis(time);
+        handle.set_modified(time).unwrap();
+        drop(handle);
+        held::settled(&file, held::facts(&file, false).unwrap()).unwrap();
+    }
+    assert!(start.elapsed() < Duration::from_secs(1));
 }
 
 #[test]
@@ -1010,7 +1099,12 @@ fn a_folder_that_takes_the_place_of_a_file_is_left_alone() {
             fs::create_dir(d.join("t")).unwrap();
             let out = interrupted(transfer(moving, &[&file], &d.join("t")), far, || {
                 if fs::rename(&file, d.join("aside")).is_ok() {
-                    fs::rename(d.join("other/f"), &file).unwrap();
+                    // A virus scanner may still have the new folder open.
+                    let start = Instant::now();
+                    while let Err(e) = fs::rename(d.join("other/f"), &file) {
+                        assert!(start.elapsed() < Duration::from_secs(10), "{e}");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
                     hits += 1;
                 }
             });
@@ -1087,6 +1181,12 @@ fn names_missing_in_the_listing_are_noticed() {
             let (_t, d) = temp();
             let files = many_files(&d.join("s"));
             fs::create_dir(d.join("t")).unwrap();
+            // The listing does not show the size of a file written to under another name either.
+            let linked = !missing(HARD_LINKS);
+            if linked {
+                fs::hard_link(&files[99], d.join("other")).unwrap();
+                fs::write(d.join("other"), vec![b'x'; 5000]).unwrap();
+            }
             let handle = start_engine(transfer_all(moving, &files, &d.join("t")), 0, quiet(), far);
             handle.control.set_paused(true);
             if has_stopped(&handle) && names(&d.join("t")).is_empty() {
@@ -1102,6 +1202,7 @@ fn names_missing_in_the_listing_are_noticed() {
                 }
                 if let Some(question) = handle.control.question() {
                     asked += question.len();
+                    assert!(!linked || question[0].source.size == 5000);
                     handle
                         .control
                         .answer(vec![Resolution::KeepBoth; question.len()]);
@@ -1122,27 +1223,27 @@ fn names_missing_in_the_listing_are_noticed() {
     }
 }
 
+/// If it has one.
+fn short_name(long: &Path) -> Option<std::ffi::OsString> {
+    use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+    let mut buf = [0u16; 1024];
+    // SAFETY: valid string; the buffer is passed with its length.
+    unsafe { GetShortPathNameW(&windows::core::HSTRING::from(long), Some(&mut buf)) };
+    let short = PathBuf::from(crate::util::from_buf(&buf));
+    let short = short.file_name()?.to_owned();
+    (Some(short.as_os_str()) != long.file_name()).then_some(short)
+}
+
 /// The short name (8.3) of one file is the name of another one.
 #[test]
 fn short_names_are_taken_too() {
-    use windows::Win32::Storage::FileSystem::GetShortPathNameW;
     for (moving, far) in WAYS {
         let (_t, d) = temp();
         let long = write(&d.join("t/a rather long name.txt"), "old");
-        let mut buf = [0u16; 1024];
-        // SAFETY: valid string; the buffer is passed with its length.
-        unsafe {
-            GetShortPathNameW(
-                &windows::core::HSTRING::from(long.as_path()),
-                Some(&mut buf),
-            )
-        };
-        let short = PathBuf::from(crate::util::from_buf(&buf));
-        let short = short.file_name().unwrap_or_default();
-        if short.is_empty() || short == "a rather long name.txt" {
+        let Some(short) = short_name(&long) else {
             println!("this drive has no short names: not tested");
             return;
-        }
+        };
         let mut files = many_files(&d.join("s"));
         files.push(write(&d.join("s").join(short), "new"));
         let (out, _) = answered(transfer_all(moving, &files, &d.join("t")), far, |_| {
@@ -1162,6 +1263,10 @@ fn listings_are_only_used_where_they_pay() {
     let (_t, d) = temp();
     many_files(&d);
     let of = |items| held::Listing::of(&d, items).is_some();
+    if elsewhere() && !of(LISTED) {
+        println!("this drive does not list identities: not tested");
+        return;
+    }
     assert!(!of(63) && of(64) && of(LISTED));
     for i in 0..1300 {
         fs::File::create(d.join(format!("more {i}"))).unwrap();
@@ -1184,9 +1289,137 @@ fn listings_are_only_used_where_they_pay() {
     );
 }
 
+/// `CASE_STAYS` is there only once.
+static CASE_TESTS: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+/// A virus scanner opens every new name for a moment, also the one that such a file has in between.
+#[test]
+fn nothing_keeps_its_name_from_in_between() {
+    let _alone = CASE_TESTS.lock();
+    let (_t, d) = temp();
+    let dir = d.join("CaseDir");
+    fs::create_dir(&dir).unwrap();
+    *disk::CASE_STAYS.lock() = Some(dir.clone());
+    let stop = AtomicBool::new(false);
+    let mut problems = Vec::new();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let mut seen = std::collections::HashSet::new();
+            while !stop.load(Ordering::Relaxed) {
+                for entry in fs::read_dir(&dir).unwrap().flatten() {
+                    let name = entry.file_name();
+                    if name.to_string_lossy().starts_with("~rename") && seen.insert(name) {
+                        let mut look = fs::OpenOptions::new();
+                        let file = look.read(true).share_mode(3).open(entry.path());
+                        std::thread::sleep(Duration::from_millis(20));
+                        drop(file);
+                    }
+                }
+            }
+        });
+        for i in 0..30 {
+            let file = write(&dir.join(format!("a{i}.txt")), "a");
+            let renames = vec![(file, format!("A{i}.txt"))];
+            let out = run(OpRequest::Rename { renames });
+            let left = names(&dir);
+            if left.len() != i + 1 || left.iter().any(|n| n.starts_with('~')) {
+                problems.push(format!("{left:?} {out:?}"));
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
+    *disk::CASE_STAYS.lock() = None;
+    assert!(problems.is_empty(), "{problems:?}");
+}
+
+/// Selected search results from many folders: what is in the destination is read once, not once for each of the folders.
+#[test]
+fn a_destination_is_listed_once_for_all_origins() {
+    for (moving, far) in WAYS {
+        let (_t, d) = temp();
+        let files: Vec<_> = (0..LISTED)
+            .map(|i| write(&d.join(format!("s{i}/file {i}.txt")), "x"))
+            .collect();
+        let dest = d.join("t");
+        many_files(&dest);
+        let (out, asked) = answered(transfer_all(moving, &files, &dest), far, |_| {
+            Resolution::Skip
+        });
+        assert!(out.errors.is_empty() && asked.is_empty(), "{out:?}");
+        assert_eq!(names(&dest).len(), 2 * LISTED);
+        let listings = held::LISTINGS.lock();
+        let of_dest = listings
+            .iter()
+            .filter(|f| f.ends_with("t") && is_below(f, &d));
+        assert_eq!(of_dest.count(), 1, "moving {moving} far {far}");
+    }
+}
+
+/// The engine has its own way of writing the same path.
+fn is_below(path: &Path, folder: &Path) -> bool {
+    let name = folder.file_name().unwrap();
+    path.parent().is_some_and(|p| p.file_name() == Some(name))
+}
+
+/// A folder whose name is the short one of another folder must not end up in that.
+#[test]
+fn keeping_both_never_merges_folders() {
+    for (moving, far) in WAYS {
+        let (_t, d) = temp();
+        let long = d.join("t/a rather long folder name");
+        write(&long.join("mine.txt"), "mine");
+        let Some(short) = short_name(&long) else {
+            println!("this drive has no short names: not tested");
+            return;
+        };
+        write(&d.join("s").join(&short).join("theirs.txt"), "theirs");
+        let mut sources = many_files(&d.join("s"));
+        sources.push(d.join("s").join(&short));
+        let sources: Vec<_> = sources.iter().map(PathBuf::as_path).collect();
+        let request = if moving {
+            mv(&sources, &d.join("t"), true)
+        } else {
+            copy(&sources, &d.join("t"), true)
+        };
+        let (out, _) = answered(request, far, |_| Resolution::KeepBoth);
+        assert!(out.errors.is_empty(), "{out:?}");
+        assert_eq!(names(&long), ["mine.txt"], "moving {moving} far {far}");
+        assert_eq!(names(&d.join("t")).len(), LISTED + 2, "{out:?}");
+    }
+}
+
+/// Two items of the same name: the question about the second one comes later and shows what it is like by then.
+#[test]
+fn later_questions_show_the_present_state() {
+    const LATER: &str = "new b, much longer than before";
+    for (moving, far) in WAYS {
+        let (_t, d) = temp();
+        let a = write(&d.join("a/f.txt"), "a");
+        let b = write(&d.join("b/f.txt"), "old b");
+        write(&d.join("t/f.txt"), "there");
+        let asked = Cell::new(0);
+        let request = transfer(moving, &[&a, &b], &d.join("t"));
+        let (out, conflicts) = answered(request, far, |_| {
+            asked.set(asked.get() + 1);
+            if asked.get() > 1 {
+                return Resolution::Replace;
+            }
+            // Saved the way editors do it.
+            let other = write(&d.join("b/other"), LATER);
+            fs::rename(other, &b).unwrap();
+            Resolution::Skip
+        });
+        let what = format!("moving {moving} far {far}: {out:?}");
+        assert!(out.errors.is_empty() && conflicts.len() == 2, "{what}");
+        assert_eq!(conflicts[1].source.size, LATER.len() as u64, "{what}");
+        assert_eq!(read(d.join("t/f.txt")), LATER, "{what}");
+    }
+}
+
 /// exFAT reports success for a change of nothing but the case of a name, and does nothing (simulated).
 #[test]
 fn case_changes_arrive_on_every_drive() {
+    let _alone = CASE_TESTS.lock();
     let (_t, d) = temp();
     write(&d.join("a.txt"), "a");
     write(&d.join("dir/x"), "x");

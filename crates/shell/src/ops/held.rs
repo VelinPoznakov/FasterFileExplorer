@@ -243,10 +243,44 @@ pub const UNREADABLE: &str = "There is already an item with this name in this lo
 /// What has taken a name. `None`: nothing (any more).
 pub fn occupant(path: &Path) -> Result<Option<Facts>, Trouble> {
     match open(path, FILE_READ_ATTRIBUTES.0, FILE_FLAG_OPEN_REPARSE_POINT.0) {
-        Ok(file) => facts_of(&file).map(Some),
+        Ok(file) => match facts_of(&file).and_then(|facts| settled(path, facts)) {
+            // Deleted while its time was waited for.
+            Err(_) if is_gone(path) => Ok(None),
+            other => other.map(Some),
+        },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(_) => Err(Trouble::Other(UNREADABLE.into())),
     }
+}
+
+/// FAT and exFAT keep the time of a change in steps of two seconds (in units of 100 ns).
+const COARSE: u64 = 20_000_000;
+/// Many servers and older file systems keep whole seconds.
+const SECOND: u64 = 10_000_000;
+
+/// How long it takes until any further change must show in the time of a file changed at `modified`, if that is not so
+/// already. Files with finer times are not waited for.
+fn unsettled(modified: u64, now: u64) -> Option<std::time::Duration> {
+    // Drivers may round up, so the time can be a little ahead.
+    let recent = modified <= now + COARSE && now <= modified + COARSE;
+    (modified != 0 && modified.is_multiple_of(SECOND) && recent)
+        .then(|| std::time::Duration::from_nanos((modified + COARSE - now) * 100 + 20_000_000))
+}
+
+/// For facts that a later look is compared with. On drives with coarse times a file changed a moment ago could be changed
+/// again without looking any different, so that moment is waited for and the file looked at again.
+pub fn settled(path: &Path, mut facts: Facts) -> Result<Facts, Trouble> {
+    for _ in 0..5 {
+        // SAFETY: no arguments.
+        let now = unsafe { windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime() };
+        let now = (u64::from(now.dwHighDateTime) << 32) | u64::from(now.dwLowDateTime);
+        let wait = unsettled(facts.modified, now).filter(|_| !facts.is_dir());
+        let Some(wait) = wait else { return Ok(facts) };
+        std::thread::sleep(wait);
+        facts = self::facts(path, false)?;
+    }
+    // Saved again and again: no facts that could be relied on.
+    Err(Trouble::Other(CHANGED.into()))
 }
 
 /// For names that were taken, but by nothing that could be found. Each time a little later; false = give up.
@@ -441,12 +475,18 @@ const FEW_OF_MANY: usize = 20;
 /// decision of the user's.
 pub struct Listing(HashMap<OsString, Facts>);
 
+/// The folders that have been listed.
+#[cfg(test)]
+pub static LISTINGS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
 impl Listing {
     /// `None` if it is not worth it, or not possible.
     pub fn of(folder: &Path, items: usize) -> Option<Self> {
         if items < MANY {
             return None;
         }
+        #[cfg(test)]
+        LISTINGS.lock().push(folder.to_owned());
         let limit = items.saturating_mul(FEW_OF_MANY);
         let entries = pin(folder, None, true).ok()?.list(folder, limit).ok()??;
         Some(Self(

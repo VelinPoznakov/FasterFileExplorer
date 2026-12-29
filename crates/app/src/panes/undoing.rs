@@ -379,9 +379,23 @@ fn compare(paths: Vec<PathBuf>, before: &Stamps) -> Vec<PathBuf> {
         .collect()
 }
 
+/// USB sticks and some servers note times in whole seconds, or only every second one. A file changed just now could be
+/// changed again without looking any different, unless its length tells (which it does if there is nothing in it yet).
+fn may_change_unseen(entry: &Entry) -> bool {
+    const SECOND: u64 = 10_000_000;
+    entry.size > 0
+        && entry.modified != 0
+        && entry.modified.is_multiple_of(SECOND)
+        && fx_core::format::now_filetime().abs_diff(entry.modified) <= 2 * SECOND
+}
+
+/// `None`: nothing is there, or nothing can be said about it. Then the user is asked.
 fn stamp_of(path: &Path, budget: &mut usize) -> Option<Stamp> {
     let entry = fx_fs::list::stat(path).ok()?;
     if !entry.is_dir() {
+        if may_change_unseen(&entry) {
+            return None;
+        }
         return Some(Stamp {
             is_dir: false,
             size: entry.size,
@@ -422,7 +436,7 @@ fn digest(root: &Path, budget: &mut usize) -> u64 {
                     folders.push_back(e.path(&dir));
                 }
             } else {
-                (e.size, e.modified).hash(&mut hash);
+                (e.size, e.modified, may_change_unseen(e)).hash(&mut hash);
             }
         }
     }
@@ -463,5 +477,32 @@ mod tests {
         fs::remove_dir_all(at("d")).unwrap();
         fs::write(at("d"), "").unwrap();
         assert_eq!(compare(vec![at("d")], &folder), [at("d")], "a file instead");
+    }
+
+    /// Like on a USB stick with FAT or exFAT.
+    #[test]
+    fn coarse_times_are_not_trusted() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |s: &str| dir.path().join(s);
+        fs::create_dir(at("d")).unwrap();
+        let save = |path: &Path, text: &str, secs: u64| {
+            fs::write(path, text).unwrap();
+            let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+            let file = fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(time).unwrap();
+        };
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+        let (file, inside) = (at("f"), at("d/f"));
+        save(&file, "one", now);
+        save(&inside, "one", now);
+        save(&at("empty"), "", now);
+        save(&at("old"), "one", now - 60);
+        let paths = vec![file.clone(), at("d"), at("empty"), at("old")];
+        let before = collect(paths.clone());
+        save(&file, "two", now);
+        save(&inside, "two", now);
+        // Not asked at once, so the time looks good by then.
+        std::thread::sleep(std::time::Duration::from_millis(3100));
+        assert_eq!(compare(paths, &before), [file, at("d")]);
     }
 }

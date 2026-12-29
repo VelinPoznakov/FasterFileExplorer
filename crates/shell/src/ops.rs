@@ -484,7 +484,11 @@ impl Engine {
             rounds[round].0.insert(&item.0.name);
             rounds[round].1.push(item);
         }
-        for (_, items) in rounds {
+        for (n, (_, mut items)) in rounds.into_iter().enumerate() {
+            if n > 0 {
+                // The user may have taken a long time to answer the questions of the round before.
+                items.iter_mut().for_each(|(item, _)| item.seen = None);
+            }
             if self.shared.cancelled() {
                 return;
             }

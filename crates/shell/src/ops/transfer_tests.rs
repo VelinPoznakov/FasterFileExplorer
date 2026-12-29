@@ -742,7 +742,8 @@ fn cancel_in_the_middle_of_a_folder() {
             std::thread::yield_now();
         }
         handle.control.set_paused(true);
-        std::thread::sleep(Duration::from_millis(150));
+        // What is being written at that moment is finished, which takes a slow drive a while.
+        std::thread::sleep(Duration::from_millis(if elsewhere() { 5_000 } else { 150 }));
         let paused = handle.progress.lock().clone();
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(

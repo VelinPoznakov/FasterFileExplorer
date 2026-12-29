@@ -18,6 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString, c_void};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Storage::FileSystem::{
@@ -78,7 +79,7 @@ struct Folder {
     /// The target exists and gets the contents.
     merge: bool,
     /// What there is in the target, if it exists and there are many items to go there.
-    names: Option<NameSet>,
+    names: Option<Arc<NameSet>>,
     skip: bool,
     /// Created by us.
     created: bool,
@@ -198,7 +199,8 @@ impl<'a> Copying<'a> {
     fn scan(&mut self, items: Vec<Item>, dest_id: Id) -> Vec<Collision> {
         let mut collisions = Vec::new();
         let mut names = NameSet::default();
-        let count = items.len();
+        // Once for all the folders the items come from.
+        let there = held::Listing::names(&self.dest.real, items.len()).map(Arc::new);
         let mut parents: HashMap<PathBuf, usize> = HashMap::new();
         // The folder the items are in is held while they are looked at.
         let mut pinned: Option<(usize, Pinned)> = None;
@@ -240,7 +242,7 @@ impl<'a> Copying<'a> {
                         modified: None,
                         is_link: false,
                         merge: true,
-                        names: held::Listing::names(&self.dest.real, count),
+                        names: there.clone(),
                         skip: false,
                         created: false,
                         denied: false,
@@ -273,7 +275,8 @@ impl<'a> Copying<'a> {
                 let on_disk = taken_in(&self.dest.real);
                 let listed = self.folders[index].names.as_ref();
                 let taken = |n: &OsStr| {
-                    names.contains(n) || (listed.is_none_or(|l| l.contains(n)) && on_disk(n))
+                    names.contains(n)
+                        || ((facts.is_dir() || listed.is_none_or(|l| l.contains(n))) && on_disk(n))
                 };
                 if taken(&name) {
                     let is_dir = facts.is_dir();
@@ -338,7 +341,8 @@ impl<'a> Copying<'a> {
             let root = self.folders[current].root;
             if self.folders[current].merge {
                 self.folders[current].names =
-                    held::Listing::names(&self.folders[current].target, entries.len());
+                    held::Listing::names(&self.folders[current].target, entries.len())
+                        .map(Arc::new);
             }
             for entry in entries {
                 if let Some((_, Some(collision))) = self.add(current, entry, None, root) {
@@ -426,7 +430,7 @@ impl<'a> Copying<'a> {
         let there = if free {
             None
         } else {
-            held::facts(&target, false).ok()
+            held::occupant(&target).ok().flatten()
         };
         // The user decides by size and time, so these have to be right.
         if there.is_some()
@@ -750,7 +754,14 @@ impl<'a> Copying<'a> {
                         let target = self.folders[file.folder].target.join(file.target_name());
                         match held::occupant(&target) {
                             Ok(Some(there)) => {
-                                let (size, modified) = (file.size, file.modified);
+                                let now = held::facts(
+                                    &self.folders[file.folder].source.join(&file.name),
+                                    false,
+                                );
+                                let (size, modified) = now
+                                    .ok()
+                                    .filter(|f| !f.is_link)
+                                    .map_or((file.size, file.modified), |f| (f.size, f.modified));
                                 let source = ConflictSide {
                                     path: self.shown_file(file),
                                     is_dir: false,
@@ -1032,7 +1043,11 @@ impl<'a> Copying<'a> {
             folder.target.join(file.target_name()),
         );
         // Taken before the copy: whatever is written to the file from now on makes it another one.
-        let before = held::facts(&from, false)?;
+        let mut before = held::facts(&from, false)?;
+        if self.moving {
+            // The original is deleted later only if it still looks like this.
+            before = held::settled(&from, before)?;
+        }
         if before.is_dir() {
             return Err(Trouble::Other(held::CHANGED.into()));
         }
