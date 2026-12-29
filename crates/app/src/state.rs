@@ -48,7 +48,11 @@ impl Pane {
     /// Full path of an entry of this pane (physical path for Recycle Bin items).
     pub fn path_of(&self, idx: u32) -> Option<PathBuf> {
         let e = self.entries.get(idx as usize)?;
-        let dir = self.location().folder().map(PathBuf::from).unwrap_or_default();
+        let dir = self
+            .location()
+            .folder()
+            .map(PathBuf::from)
+            .unwrap_or_default();
         Some(e.path(&dir))
     }
     /// Selected paths in view order. Empty for archives (their items are not on disk).
@@ -56,7 +60,12 @@ impl Pane {
         if matches!(self.location(), Location::Archive { .. }) {
             return Vec::new();
         }
-        self.view.order.iter().filter(|&&i| self.selection.contains(i)).filter_map(|&i| self.path_of(i)).collect()
+        self.view
+            .order
+            .iter()
+            .filter(|&&i| self.selection.contains(i))
+            .filter_map(|&i| self.path_of(i))
+            .collect()
     }
     /// The single selected entry, if exactly one is selected.
     pub fn single_selected(&self) -> Option<(u32, &Entry)> {
@@ -106,7 +115,12 @@ impl ImageCache {
     const BUDGET: usize = 256 << 20;
 
     pub fn new(wake: Wake) -> Self {
-        Self { loader: ImageLoader::new(wake), map: HashMap::new(), bytes: 0, tick: 0 }
+        Self {
+            loader: ImageLoader::new(wake),
+            map: HashMap::new(),
+            bytes: 0,
+            tick: 0,
+        }
     }
     /// Texture if ready; otherwise requests it. `Some(None)` = known to have no image; `None` = still loading.
     pub fn get(&mut self, key: &ImageKey) -> Option<Option<egui::TextureHandle>> {
@@ -217,7 +231,11 @@ impl App {
     /// Build a tab and start loading it.
     pub fn make_tab(&mut self, loc: Location) -> Tab {
         let pane = self.make_pane(loc);
-        Tab { id: self.new_id(), panes: vec![pane], active: 0 }
+        Tab {
+            id: self.new_id(),
+            panes: vec![pane],
+            active: 0,
+        }
     }
     pub fn make_pane(&mut self, loc: Location) -> Pane {
         let id = self.new_id();

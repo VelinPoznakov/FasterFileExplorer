@@ -1,9 +1,9 @@
 //! Keeps the listing of a pane in step with the disk: loading, watching, merging changes, re-sorting.
-use super::loader::{self, Msg, Pending, Request, Update};
-use super::util::{drop_entries, pos_of, recount, worker};
-use super::{GRACE, Ghost, PaneInner, Place, SelectAfter, Then, merge, nav};
+use super::loader::{self, Msg, Pending, Request, Snapshot, Update};
+use super::util::{drop_entries, find_names, pane_wake, pos_of, recount};
+use super::{GRACE, Ghost, Kept, PaneInner, Place, SelectAfter, Then, merge, nav, pool};
 use crate::Action;
-use crate::state::{self, App, LoadState, Pane};
+use crate::state::{App, LoadState, Pane};
 use crossbeam_channel::{Sender, TryRecvError};
 use eframe::egui;
 use fx_core::settings::Settings;
@@ -14,6 +14,7 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 pub fn spec_for(settings: &Settings, pane: &Pane) -> ViewSpec {
@@ -56,10 +57,17 @@ pub fn start_load(ctx: &egui::Context, settings: &Settings, pane: &mut Pane) {
     };
     let loc = pane.history.current().clone();
     // Everything that belongs to the old listing goes; what survives is listed here.
-    let old = std::mem::take(inner);
+    let mut old = std::mem::take(inner);
     *inner = PaneInner {
         ghost,
         visible: old.visible,
+        hidden: old.hidden.clone(),
+        hidden_since: old.hidden_since,
+        collapsed: match &old.kept {
+            Some(_) => std::mem::take(&mut old.collapsed),
+            None => Default::default(),
+        },
+        kept: old.kept.take(),
         places: old.places,
         restore: old.restore,
         select_after: old.select_after,
@@ -86,7 +94,7 @@ pub fn start_load(ctx: &egui::Context, settings: &Settings, pane: &mut Pane) {
     let spec = spec_for(settings, pane);
     pane.inner.load = Some(loader::start(
         Request { loc, spec, watch },
-        state::wake(ctx),
+        pane_wake(ctx, &pane.inner.hidden),
     ));
     ctx.request_repaint_after(GRACE);
 }
@@ -136,15 +144,21 @@ pub fn pump(ctx: &egui::Context, app: &mut App) {
         ..
     } = app;
     for (t, tab) in tabs.iter_mut().enumerate() {
-        for pane in &mut tab.panes {
+        for (i, pane) in tab.panes.iter_mut().enumerate() {
+            let active = t == active_tab && i == tab.active;
             let mut p = Pump {
                 ctx,
                 settings,
                 actions,
                 tx: &panes.tx,
+                active,
                 pane,
             };
+            let was_visible = p.pane.inner.visible;
             p.visibility(t == active_tab, focused);
+            if was_visible && t != active_tab {
+                panes.sizes.forget_requests();
+            }
             p.watch_events();
             p.load();
             p.job();
@@ -153,11 +167,27 @@ pub fn pump(ctx: &egui::Context, app: &mut App) {
     }
 }
 
+impl PaneInner {
+    fn set_visible(&mut self, visible: bool) {
+        self.visible = visible;
+        self.hidden.store(!visible, Ordering::Relaxed);
+        self.hidden_since = (!visible).then(Instant::now);
+    }
+}
+
+fn replace_newest(newest: &mut Option<Snapshot>, s: Snapshot) {
+    if let Some(old) = newest.replace(s) {
+        drop_entries(old.entries);
+    }
+}
+
 struct Pump<'a> {
     ctx: &'a egui::Context,
     settings: &'a mut Settings,
     actions: &'a mut Vec<Action>,
     tx: &'a Sender<Then>,
+    /// Actions work on this pane.
+    active: bool,
     pane: &'a mut Pane,
 }
 
@@ -173,8 +203,13 @@ impl Pump<'_> {
         let inner = &mut self.pane.inner;
         let ready = inner.load.is_none() && self.pane.load == LoadState::Ready;
         let again = inner.watch_again.is_some_and(|at| at <= Instant::now());
+        if visible && inner.kept.is_some() && inner.load.is_none() {
+            inner.set_visible(true);
+            start_load(self.ctx, self.settings, self.pane);
+            return;
+        }
         if visible && (!inner.visible || again) {
-            inner.visible = true;
+            inner.set_visible(true);
             inner.watch_again = None;
             if ready && (folder && (inner.stale || again) || bin) {
                 inner.pending.relist = true;
@@ -185,10 +220,17 @@ impl Pump<'_> {
                 }
             }
         } else if !visible && inner.visible {
-            inner.visible = false;
+            inner.set_visible(false);
             inner.stale = true;
             inner.rename = None;
             inner.watcher = Default::default();
+            if self.pane.entries.len() >= LARGE {
+                self.ctx
+                    .request_repaint_after(KEEP + Duration::from_secs(1));
+            }
+        } else if !visible && inner.hidden_since.is_some_and(|t| t.elapsed() >= KEEP) {
+            set_aside(self.pane);
+            return;
         }
         if visible
             && window_focused
@@ -222,19 +264,28 @@ impl Pump<'_> {
         if std::mem::replace(&mut self.pane.inner.leaving, true) {
             return;
         }
-        let (tx, id, wake) = (self.tx.clone(), self.pane.id, state::wake(self.ctx));
-        worker("find parent", move || {
+        let (tx, id, wake) = (
+            self.tx.clone(),
+            self.pane.id,
+            pane_wake(self.ctx, &self.pane.inner.hidden),
+        );
+        pool::run(move || {
             // It may have been replaced by a new folder of the same name (as some programs save).
             let again = fx_fs::list::stat(&dir).is_ok_and(|e| e.is_dir());
             let to = if again {
-                Some(dir.clone())
+                None
             } else {
                 loader::nearest_existing(&dir)
             };
             let then: Then = Box::new(move |ctx, app| {
-                let still_there =
-                    nav::find(app, id).is_some_and(|p| p.location().folder() == Some(&dir));
-                if still_there {
+                let pane = nav::find(app, id).filter(|p| p.location().folder() == Some(&dir));
+                let Some(pane) = pane else { return };
+                if again {
+                    // Read and watch the new folder; what is selected stays selected.
+                    pane.inner.leaving = false;
+                    pane.inner.watch_again = Some(Instant::now());
+                    ctx.request_repaint();
+                } else {
                     nav::replace(ctx, app, id, to.map_or(Location::ThisPc, Location::Folder));
                 }
             });
@@ -265,40 +316,53 @@ impl Pump<'_> {
             match msg {
                 Msg::Watching(w) if self.pane.inner.visible => self.pane.inner.watcher = w,
                 Msg::Watching(_) => self.pane.inner.stale = true,
-                Msg::Snapshot {
-                    entries,
-                    view,
-                    spec,
+                Msg::Snapshot(s) => replace_newest(&mut newest, s),
+                Msg::Done {
+                    last,
+                    result,
+                    truncated,
                 } => {
-                    if let Some((old, ..)) = newest.replace((entries, view, spec)) {
-                        drop_entries(old);
+                    if let Some(s) = last {
+                        replace_newest(&mut newest, s);
                     }
+                    done = Some((result, truncated));
                 }
-                Msg::Done { result, truncated } => done = Some((result, truncated)),
             }
         }
         // While streaming, the first (possibly empty) results of a fast search or listing must not replace the old view.
-        if let Some((entries, view, spec)) =
-            newest.filter(|(e, ..)| done.is_some() || !e.is_empty())
+        let newest = newest.filter(|s| done.is_some() || !s.entries.is_empty());
+        if let Some(Snapshot {
+            entries,
+            view,
+            spec,
+        }) = newest
         {
             // Entries are only ever appended while loading, so selected indices stay valid.
             drop_entries(std::mem::replace(&mut self.pane.entries, entries));
             self.pane.view = view;
             self.pane.inner.rows.clear();
             self.pane.inner.ghost = None;
+            // Items arriving above must not push away what the user is looking at.
+            self.pane.inner.anchor = self.pane.inner.top;
             if spec == spec_for(self.settings, self.pane) {
                 view_changed(self.pane, spec);
             } else {
                 refresh_view(self.settings, self.pane);
             }
+            if self.pane.inner.all {
+                self.pane.selection.select_all(&self.pane.view.order);
+                recount(self.pane);
+            }
             try_select(self.pane);
         }
         match done {
             Some((result, truncated)) => self.loaded(result, truncated),
+            None if !self.pane.inner.visible => {}
             None if self.pane.searching => {
                 self.ctx.request_repaint_after(Duration::from_millis(100))
             }
-            None => {}
+            // Results announce themselves; this is for a worker that died.
+            None => self.ctx.request_repaint_after(Duration::from_secs(1)),
         }
     }
 
@@ -306,13 +370,22 @@ impl Pump<'_> {
         self.pane.inner.load = None;
         self.pane.inner.ghost = None;
         self.pane.searching = false;
+        self.pane.inner.all = false;
+        let deferred = std::mem::take(&mut self.pane.inner.deferred);
+        let kept = self.pane.inner.kept.take();
         match result {
             Ok(()) => {
                 self.pane.load = LoadState::Ready;
+                if self.active {
+                    self.actions.extend(deferred);
+                }
                 if let Location::Folder(dir) = self.pane.location().clone() {
                     self.settings.note_recent(&dir);
                 }
-                restore_place(self.pane);
+                match kept {
+                    Some(kept) => bring_back(self.pane, kept),
+                    None => restore_place(self.pane),
+                }
                 if truncated {
                     let count = fx_core::format::count(loader::MAX_RESULTS as u64);
                     self.actions.push(Action::Toast {
@@ -374,7 +447,12 @@ impl Pump<'_> {
         };
         let update = match job.rx.try_recv() {
             Ok(u) => u,
-            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Empty) => {
+                if self.pane.inner.visible {
+                    self.ctx.request_repaint_after(Duration::from_secs(1));
+                }
+                return;
+            }
             // The worker died; nothing was changed.
             Err(TryRecvError::Disconnected) => {
                 self.pane.inner.job = None;
@@ -404,6 +482,7 @@ impl Pump<'_> {
             return;
         }
         apply(self.pane, entries, view);
+        super::rename::read(self.pane);
         if spec == spec_for(self.settings, self.pane) {
             view_changed(self.pane, spec);
         } else {
@@ -428,16 +507,15 @@ impl Pump<'_> {
         }
         let todo: Pending = std::mem::take(&mut pane.inner.pending);
         let spec = spec_for(self.settings, pane);
-        let renames = pane.inner.renames.clone();
         let base = pane.entries.clone();
         let loc = pane.location().clone();
+        super::rename::reading(pane);
         pane.inner.job = Some(loader::start_job(
             loc,
             base,
             todo,
             spec,
-            renames,
-            state::wake(self.ctx),
+            pane_wake(self.ctx, &pane.inner.hidden),
         ));
     }
 }
@@ -454,13 +532,15 @@ fn apply(
     };
     let new = |old: u32| map.get(old as usize).copied().filter(|&i| i != merge::GONE);
     let focus_pos = pane.selection.focus.and_then(|f| pos_of(&pane.view, f));
+    super::rename::orphan(pane, &map);
     pane.selection.remap(&new);
     let inner = &mut pane.inner;
     inner.anchor = inner.top.and_then(|(idx, delta)| Some((new(idx)?, delta)));
     inner.rename_wait = inner
         .rename_wait
         .and_then(|(idx, at)| Some((new(idx)?, at)));
-    inner.press = None;
+    inner.press = inner.press.take().and_then(|p| p.remap(&new));
+    inner.clicked = inner.clicked.and_then(new);
     inner.reveal = inner.reveal.and_then(new);
     if let Some(m) = &mut inner.marquee {
         m.base.remap(&new);
@@ -479,6 +559,7 @@ fn apply(
         let last = pane.view.order.len().saturating_sub(1);
         pane.selection.focus = pane.view.order.get((pos as usize).min(last)).copied();
     }
+    super::rename::adopt(pane);
 }
 
 /// Let go of a drive so that it can be ejected. If it is still there some seconds later, watching goes on.
@@ -516,17 +597,18 @@ pub fn try_select(pane: &mut Pane) {
     let Some(after) = &pane.inner.select_after else {
         return;
     };
-    let found: Vec<u32> = pane
-        .view
-        .order
-        .iter()
-        .copied()
-        .filter(|&i| {
-            pane.entries
-                .get(i as usize)
-                .is_some_and(|e| after.keys.contains(&merge::key(e.os_name())))
-        })
-        .collect();
+    let listed: HashSet<u32> = find_names(&pane.entries, &after.keys).into_iter().collect();
+    // In view order, and without those that a filter hides.
+    let found: Vec<u32> = match listed.is_empty() {
+        true => Vec::new(),
+        false => pane
+            .view
+            .order
+            .iter()
+            .copied()
+            .filter(|i| listed.contains(i))
+            .collect(),
+    };
     let complete = found.len() >= after.keys.len();
     let expired = after.until < Instant::now() && pane.inner.load.is_none();
     if let Some(&first) = found.first() {
@@ -545,18 +627,77 @@ pub fn try_select(pane: &mut Pane) {
     }
 }
 
+/// Listings of background tabs with at least this many entries are dropped from memory after a while.
+const LARGE: usize = 5000;
+const KEEP: Duration = Duration::from_secs(180);
+
+/// Free a big listing nobody has looked at for some time. It is read again when its tab is activated.
+pub fn set_aside(pane: &mut Pane) {
+    if pane.inner.load.is_some() || pane.inner.job.is_some() {
+        return;
+    }
+    pane.inner.hidden_since = None;
+    // Repeating a search could take long and find something else.
+    let again = matches!(
+        pane.location(),
+        Location::Folder(_) | Location::Archive { .. }
+    );
+    if !again || pane.entries.len() < LARGE || pane.load != LoadState::Ready {
+        return;
+    }
+    let all_but = pane.selection.len() * 2 > pane.entries.len();
+    let names = (0u32..)
+        .zip(pane.entries.iter())
+        .filter(|(i, _)| pane.selection.contains(*i) != all_but)
+        .map(|(_, e)| merge::key(e.os_name()))
+        .collect();
+    let place = place_of(pane);
+    pane.inner.kept = Some(Kept {
+        place,
+        names,
+        all_but,
+    });
+    drop_entries(std::mem::take(&mut pane.entries));
+    pane.view = Default::default();
+    pane.selection = Default::default();
+    pane.selected_bytes = 0;
+    pane.inner.rows = Default::default();
+}
+
+fn bring_back(pane: &mut Pane, kept: Kept) {
+    let untouched = pane.selection.is_empty();
+    pane.inner.restore = Some(kept.place);
+    restore_place(pane);
+    // Exactly as it was left, even if the focused item was scrolled out of view.
+    pane.inner.reveal = None;
+    if untouched && (kept.all_but || !kept.names.is_empty()) {
+        for (i, e) in (0u32..).zip(pane.entries.iter()) {
+            if kept.names.contains(&merge::key(e.os_name())) != kept.all_but {
+                pane.selection.insert(i);
+            } else {
+                pane.selection.remove(i);
+            }
+        }
+        pane.selection.retain_visible(&pane.view.order);
+        recount(pane);
+    }
+}
+
+fn place_of(pane: &Pane) -> Place {
+    let focused = pane
+        .selection
+        .focus
+        .and_then(|i| pane.entries.get(i as usize));
+    Place {
+        offset: pane.inner.offset,
+        focus: focused.map(|e| merge::key(e.os_name())),
+    }
+}
+
 /// Remember scroll position and focus before leaving the current location.
 pub fn remember_place(pane: &mut Pane) {
     const MAX: usize = 50;
-    let name = pane
-        .selection
-        .focus
-        .and_then(|i| pane.entries.get(i as usize))
-        .map(|e| merge::key(e.os_name()));
-    let place = Place {
-        offset: pane.inner.offset,
-        focus: name,
-    };
+    let place = place_of(pane);
     let loc = pane.location().clone();
     pane.inner.places.retain(|(l, _)| *l != loc);
     if pane.inner.places.len() >= MAX {
@@ -577,12 +718,8 @@ fn restore_place(pane: &mut Pane) {
         return;
     }
     pane.inner.scroll_to = Some(place.offset);
-    let find = |k: &OsString| {
-        pane.entries
-            .iter()
-            .position(|e| merge::key(e.os_name()) == *k)
-    };
-    let Some(idx) = place.focus.as_ref().and_then(find).map(|i| i as u32) else {
+    let Some(name) = place.focus else { return };
+    let Some(&idx) = find_names(&pane.entries, &HashSet::from([name])).first() else {
         return;
     };
     if pos_of(&pane.view, idx).is_some() {

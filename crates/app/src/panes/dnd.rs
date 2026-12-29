@@ -229,10 +229,6 @@ pub fn pane_zones(v: &mut View, ui: &Ui, f: &Frame) {
         return;
     }
     input::auto_scroll(v.pane, ui, f, at, 28.0);
-    if v.st.dnd.drag.as_ref().is_some_and(|d| d.external) {
-        // OLE keeps the mouse for itself, so nothing else would wake us up.
-        ui.ctx().request_repaint_after_secs(0.05);
-    }
     let layer = ui.layer_id();
     let folder_like = matches!(
         v.pane.location(),
@@ -647,6 +643,7 @@ mod foreign {
                 move |ui, s: &mut Option<App>| {
                     let app = s.get_or_insert_with(|| {
                         let mut app = App::new(ui.ctx(), Default::default(), None, 0, Vec::new());
+                        app.panes.engine = super::super::fake::engine();
                         app.tabs = vec![app.make_tab(start.clone())];
                         app
                     });

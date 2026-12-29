@@ -3,9 +3,10 @@ use super::body::{Frame, ItemState};
 use super::grid::{self, CHECK};
 use super::paint::{self, Text, galley};
 use super::rows::Row;
+use super::util::paced_wake;
 use super::{PanesState, View};
 use crate::Action;
-use crate::state::{Pane, wake};
+use crate::state::Pane;
 use eframe::egui::{
     self, Align, CursorIcon, Id, Painter, PointerButton, Rect, Sense, Stroke, TextStyle, Ui, pos2,
     vec2,
@@ -428,8 +429,9 @@ pub fn row(
             if !st.renaming {
                 let color = st.text_color(&v.theme);
                 let mark = f.mark(name, &v.theme);
-                let g = galley(
+                let g = row.text(
                     p,
+                    0,
                     Text {
                         text: name,
                         font: f.font.clone(),
@@ -462,8 +464,9 @@ pub fn row(
         };
         let color = v.theme.text_dim.gamma_multiply(st.opacity());
         let room = cell.shrink2(vec2(8.0, 0.0));
-        let g = galley(
+        let g = row.text(
             p,
+            col as usize,
             Text {
                 text,
                 font: f.font.clone(),
@@ -494,7 +497,7 @@ fn folder_size_text(v: &mut View, p: &Painter, e: &Entry) -> String {
         return String::new();
     }
     let path = e.path(v.dir.as_deref().unwrap_or("".as_ref()));
-    match v.st.sizes.get(&path, || wake(p.ctx())) {
+    match v.st.sizes.get(&path, || paced_wake(p.ctx())) {
         Some(size) => format::size_kb(size),
         None => "…".to_owned(),
     }

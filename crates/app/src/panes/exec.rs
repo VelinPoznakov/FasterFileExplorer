@@ -2,11 +2,12 @@
 use super::layout::Layout;
 use super::loader::is_server;
 use super::ops::{self, Kind, OpInner, background, toast, try_in_background};
+use super::pool;
 use super::transfer::{self, Transfer, archive_selection, target_folder, what};
-use super::util::{pos_of, recount, worker};
+use super::util::{pos_of, recount};
 use super::{PanesState, Then, details, input, merge, nav, rename, sync};
-use crate::Action;
 use crate::state::{App, LoadState, Pane};
+use crate::{Action, chrome};
 use eframe::egui;
 use fx_core::Location;
 use fx_core::entry::ATTR_HIDDEN;
@@ -22,6 +23,12 @@ const MAX_OPEN: usize = 15;
 
 pub fn handle(ctx: &egui::Context, app: &mut App, action: Action) -> Option<Action> {
     let id = app.pane().id;
+    let pane = app.pane_mut();
+    // "Select all, then ..." in a folder that is still being read means all of it.
+    if pane.inner.all && pane.inner.load.is_some() && uses_selection(&action) {
+        pane.inner.deferred.push(action);
+        return None;
+    }
     match action {
         Action::Navigate(loc) => nav::navigate(ctx, app, id, loc),
         Action::NavigateNewTab(loc, activate) => new_tab(app, loc, activate),
@@ -98,7 +105,11 @@ pub fn handle(ctx: &egui::Context, app: &mut App, action: Action) -> Option<Acti
             }
         }
         Action::RunOp { label, request } => ops::start(app, label, request, OpInner::for_pane(id)),
-        Action::SelectAll => select(app.pane_mut(), |s, order| s.select_all(order)),
+        Action::SelectAll => {
+            let pane = app.pane_mut();
+            select(pane, |s, order| s.select_all(order));
+            pane.inner.all = pane.inner.load.is_some();
+        }
         Action::SelectNone => select(app.pane_mut(), |s, _| s.clear()),
         Action::InvertSelection => select(app.pane_mut(), |s, order| s.invert(order)),
         Action::SetViewMode(mode) => change_view(app, |v| v.mode = mode),
@@ -211,6 +222,7 @@ fn is_zip(path: &Path) -> bool {
 
 /// Folders are shown in the pane, archives browsed, everything else goes to its program.
 fn open_path(app: &mut App, pane: u64, path: PathBuf) {
+    let open = app.panes.engine.open.clone();
     background(app, move || {
         let go = |loc: Location| -> Option<Then> {
             Some(Box::new(move |ctx: &egui::Context, app: &mut App| {
@@ -236,7 +248,7 @@ fn open_path(app: &mut App, pane: u64, path: PathBuf) {
         {
             return go(Location::Folder(target));
         }
-        let error = launch::open(&path).err()?;
+        let error = open(&path).err()?;
         Some(Box::new(move |_, app| app.push(toast(error))))
     });
 }
@@ -256,7 +268,8 @@ fn open_from_archive(app: &mut App, zip: PathBuf, item: String) {
             let then = Box::new(|app: &mut App, outcome: &fx_core::ops::OpOutcome| {
                 if let Some(OpRecord::Created { path }) = outcome.records.first() {
                     let path = path.clone();
-                    try_in_background(app, move || launch::open(&path));
+                    let open = app.panes.engine.open.clone();
+                    try_in_background(app, move || open(&path));
                 }
             });
             let inner = OpInner {
@@ -354,7 +367,7 @@ fn properties(app: &mut App) {
             _ => return,
         };
     }
-    try_in_background(app, move || launch::properties(&paths));
+    chrome::show_properties(app, paths);
 }
 
 fn copy_path(app: &mut App) {
@@ -723,7 +736,36 @@ fn toggle_hidden(app: &mut App) {
 
 // ---- view ----
 
+/// Works on the selected items, here or in chrome.
+fn uses_selection(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::OpenSelection
+            | Action::OpenSelectionNewTab
+            | Action::OpenWith
+            | Action::RunAsAdmin
+            | Action::Properties
+            | Action::Cut
+            | Action::Copy
+            | Action::CopyPath
+            | Action::CopyTo(_)
+            | Action::MoveTo(_)
+            | Action::Duplicate
+            | Action::Delete
+            | Action::DeletePermanently
+            | Action::CreateShortcut
+            | Action::Rename
+            | Action::ShowBulkRename
+            | Action::CompressToZip
+            | Action::ExtractAll
+            | Action::RestoreSelection
+            | Action::ToggleHiddenAttribute
+            | Action::InvertSelection
+    )
+}
+
 fn select(pane: &mut Pane, change: impl FnOnce(&mut fx_core::selection::Selection, &[u32])) {
+    pane.inner.new_selection();
     change(&mut pane.selection, &pane.view.order);
     recount(pane);
 }
@@ -870,7 +912,7 @@ impl PanesState {
             _ => return,
         };
         pane.load = LoadState::Loading;
-        worker("find parent", move || {
+        pool::run(move || {
             let to =
                 super::loader::nearest_existing(&from).map_or(Location::ThisPc, Location::Folder);
             let _ = tx.send(Box::new(move |ctx, app| nav::navigate(ctx, app, id, to)));

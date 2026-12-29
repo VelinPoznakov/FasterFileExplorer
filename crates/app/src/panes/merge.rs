@@ -93,32 +93,6 @@ pub fn paths(old: &[Entry], changes: Vec<(PathBuf, Option<Entry>)>) -> Merged {
     )
 }
 
-/// An item that vanished under its old name and appeared under the new one is the same item.
-pub fn follow_renames(
-    old: &[Entry],
-    new: &[Entry],
-    map: &mut [u32],
-    renames: &[(OsString, OsString)],
-) {
-    if renames.is_empty() || !map.contains(&GONE) {
-        return;
-    }
-    let targets: HashMap<&OsString, &OsString> = renames.iter().map(|(a, b)| (a, b)).collect();
-    // Entries that survived keep their place at the front; everything behind them is new.
-    let first_new = map.iter().filter(|&&i| i != GONE).count();
-    let added: HashMap<OsString, u32> = new
-        .iter()
-        .enumerate()
-        .skip(first_new)
-        .map(|(i, e)| (identity(e), i as u32))
-        .collect();
-    for (e, slot) in old.iter().zip(map).filter(|(_, slot)| **slot == GONE) {
-        if let Some(&i) = targets.get(&identity(e)).and_then(|t| added.get(*t)) {
-            *slot = i;
-        }
-    }
-}
-
 /// `lookup`: `None` = leave the entry alone, `Some(None)` = remove, `Some(Some(e))` = replace. `rest` appends new entries.
 fn merge<S>(
     old: &[Entry],
@@ -202,15 +176,6 @@ mod tests {
         assert_eq!(map, [GONE, 0, 1]);
         assert!(names(&old, [(k("a"), Some(e("a", 1)))].into()).is_none());
         assert!(names(&old, [(k("zzz"), None)].into()).is_none());
-    }
-
-    #[test]
-    fn renamed_items_keep_their_identity() {
-        let old = [e("a", 1), e("b", 1)];
-        let (v, mut map) = names(&old, [(k("a"), None), (k("c"), Some(e("C", 1)))].into()).unwrap();
-        assert_eq!(map, [GONE, 0]);
-        follow_renames(&old, &v, &mut map, &[(k("a"), k("c")), (k("b"), k("c"))]);
-        assert_eq!(map, [1, 0]);
     }
 
     #[test]

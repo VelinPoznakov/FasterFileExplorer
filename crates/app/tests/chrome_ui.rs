@@ -3,6 +3,7 @@ use eframe::egui::accesskit::Role;
 use eframe::egui::{self, Event, Key, Modifiers, Pos2, Vec2, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
+use fx_app::panes::Engine;
 use fx_app::state::{LoadState, RunningOp};
 use fx_app::{Action, App};
 use fx_core::Location;
@@ -13,6 +14,9 @@ use fx_core::settings::{Settings, SidePane, StartWith, ThemeChoice};
 use std::ffi::OsString;
 use std::path::Path;
 use std::time::{Duration, Instant};
+
+#[path = "panes_common/fake.rs"]
+mod fake;
 
 type Ui = Harness<'static, Option<App>>;
 
@@ -36,13 +40,20 @@ fn open_with(settings: Settings, folders: &[&Path], size: Vec2) -> Ui {
         .build_ui_state(
             move |ui, app: &mut Option<App>| {
                 app.get_or_insert_with(|| {
-                    App::new(
+                    let mut app = App::new(
                         ui.ctx(),
                         settings.take().unwrap_or_default(),
                         None,
                         0,
                         args.clone(),
-                    )
+                    );
+                    // Neither the shell nor the user's Recycle Bin is touched.
+                    let engine = Engine {
+                        run: fake::runner(),
+                        open: std::sync::Arc::new(|_| Ok(())),
+                    };
+                    fx_app::panes::set_engine(&mut app, engine);
+                    app
                 })
                 .frame(ui);
             },
