@@ -4,6 +4,7 @@ use std::fs;
 use std::sync::Arc;
 use std::time::Instant;
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+use windows::core::HSTRING;
 
 /// Not a test of its own: this is what the helper of the other tests runs.
 #[test]
@@ -20,8 +21,9 @@ const EAT_MEMORY: u8 = 3;
 const LIE: u8 = 4;
 const PANIC: u8 = 5;
 const TOO_LARGE: u8 = 6;
-const TRY_TO_ESCAPE: u8 = 7;
 const SLOW: u8 = 8;
+const SPIN: u8 = 9;
+const TAKEN_OVER: u8 = 10;
 
 /// In the helper.
 pub(super) fn misbehave(what: u8, px: u32) -> Option<Image> {
@@ -36,6 +38,10 @@ pub(super) fn misbehave(what: u8, px: u32) -> Option<Image> {
         HANG => loop {
             std::thread::sleep(Duration::from_secs(1));
         },
+        SPIN => loop {
+            std::hint::spin_loop();
+        },
+        TAKEN_OVER => return taken_over(),
         // SAFETY: deliberately none.
         CRASH => unsafe { std::ptr::null_mut::<u8>().write_volatile(1) },
         EAT_MEMORY => {
@@ -47,37 +53,93 @@ pub(super) fn misbehave(what: u8, px: u32) -> Option<Image> {
         LIE => return image(10, 4),
         PANIC => panic!("expected by the test"),
         TOO_LARGE => return image(px + 1, px as usize * 4 + 4),
-        TRY_TO_ESCAPE => {
-            let file = std::env::temp_dir().join(format!("fx-escaped-{}", std::process::id()));
-            let wrote = fs::write(&file, "x").is_ok();
-            let _ = fs::remove_file(&file);
-            let started = std::process::Command::new("cmd")
-                .args(["/c", "exit"])
-                .status()
-                .is_ok();
-            // The width tells what was possible.
-            let width = 1 + u32::from(wrote) + 2 * u32::from(started);
-            return image(width, width as usize * 4);
-        }
         SLOW => std::thread::sleep(Duration::from_millis(300)),
         _ => {}
     }
     image(1, 4)
 }
 
-fn ask(client: &Client, what: u8, limit: Duration) -> Option<Image> {
-    ask_until(client, what, limit, &|| false)
+const FORBIDDEN: [&str; 9] = [
+    "write a file",
+    "start a program",
+    "read a private file",
+    "connect to another program",
+    "reach an event of ours",
+    "reach a mutex of ours",
+    "read our memory",
+    "copy our handles",
+    "start threads in our process",
+];
+
+/// What somebody could do who has got the helper under control by way of a prepared video. Tries it all, in the helper;
+/// the parent tells the places by environment.
+fn taken_over() -> Option<Image> {
+    use windows::Win32::System::Threading::{
+        EVENT_MODIFY_STATE, OpenEventW, OpenMutexW, PROCESS_CREATE_THREAD, PROCESS_DUP_HANDLE,
+        PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE, SYNCHRONIZATION_SYNCHRONIZE,
+    };
+    let told = |name: &str| std::env::var(format!("FX_TELL_{name}")).unwrap();
+    let folder = PathBuf::from(told("FOLDER"));
+    let port: u16 = told("PORT").parse().unwrap();
+    let name = |kind: &str| HSTRING::from(format!("Local\\{kind}-{}", told("PID")));
+    let open = |access| {
+        // SAFETY: plain call.
+        unsafe { OpenProcess(access, false, told("PID").parse().unwrap()) }.is_ok()
+    };
+    let could = [
+        fs::write(folder.join("new"), "x").is_ok(),
+        std::process::Command::new(system_folder().join("cmd.exe"))
+            .args(["/c", "exit"])
+            .status()
+            .is_ok(),
+        fs::read(folder.join("private")).is_ok(),
+        std::net::TcpStream::connect_timeout(
+            &([127, 0, 0, 1], port).into(),
+            Duration::from_secs(2),
+        )
+        .is_ok(),
+        // SAFETY: plain calls.
+        unsafe { OpenEventW(EVENT_MODIFY_STATE, false, &name("event")) }.is_ok(),
+        // SAFETY: as above.
+        unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, &name("mutex")) }.is_ok(),
+        open(PROCESS_VM_READ),
+        open(PROCESS_DUP_HANDLE),
+        open(PROCESS_CREATE_THREAD | PROCESS_VM_WRITE | PROCESS_VM_OPERATION),
+    ];
+    Some(Image {
+        width: could.len() as u32,
+        height: 1,
+        rgba: could
+            .iter()
+            .flat_map(|c| [u8::from(*c), 0, 0, 255])
+            .collect(),
+    })
 }
 
-fn ask_until(
-    client: &Client,
-    what: u8,
-    limit: Duration,
-    stopped: &dyn Fn() -> bool,
-) -> Option<Image> {
+/// For what never ends. All else gets the usual limits, because the computer may be busy.
+const LIMITS: Limits = Limits {
+    start: Duration::from_secs(90),
+    work: Duration::from_secs(1),
+    idle: Duration::from_secs(3),
+    total: Duration::from_secs(60),
+};
+
+fn ask(client: &Client, what: u8) -> Option<Image> {
+    let limits = if matches!(what, HANG | SPIN) {
+        &LIMITS
+    } else {
+        &Limits::USUAL
+    };
+    match try_ask(client, what, limits, &|| false) {
+        Outcome::Done(image) => image,
+        Outcome::Later => None,
+    }
+}
+
+fn try_ask(client: &Client, what: u8, limits: &Limits, stopped: &dyn Fn() -> bool) -> Outcome {
     let path = std::env::current_exe().unwrap();
     let file = File::open(&path).unwrap();
-    client.preview(Kind::Test(what), &path, file, 64, limit, stopped)
+    client.preview(Kind::Test(what), &path, file, 64, limits, stopped)
 }
 
 fn is_off(client: &Client) -> bool {
@@ -128,67 +190,160 @@ fn arguments_and_other_programs() {
 
 #[test]
 fn survives_whatever_the_helper_does() {
-    let client = Client::new();
-    let long = Duration::from_secs(20);
-    assert!(ask(&client, FINE, long).is_some());
+    let client = Client::new(Walls::LowRights);
+    assert!(ask(&client, FINE).is_some(), "{:?}", client.why_not());
     let first = pid(&client);
-    assert!(ask(&client, FINE, long).is_some());
+    assert!(ask(&client, FINE).is_some(), "{:?}", client.why_not());
     assert_eq!(pid(&client), first, "started anew without need");
     // A panic is caught over there and costs one picture only.
-    assert!(ask(&client, PANIC, long).is_none());
+    assert!(ask(&client, PANIC).is_none());
     assert_eq!(pid(&client), first);
 
-    for (what, limit) in [
-        (HANG, Duration::from_millis(400)),
-        (CRASH, long),
-        (EAT_MEMORY, long),
-        (LIE, long),
-        (TOO_LARGE, long),
-    ] {
-        let start = Instant::now();
-        assert!(ask(&client, what, limit).is_none(), "{what}");
-        assert!(
-            start.elapsed() < Duration::from_secs(15),
-            "{what}: {:?}",
-            start.elapsed()
-        );
+    for what in [HANG, SPIN, CRASH, EAT_MEMORY, LIE, TOO_LARGE] {
+        assert!(ask(&client, what).is_none(), "{what}");
         assert_eq!(client.state.lock().failures, 1, "{what}");
         assert!(client.state.lock().helper.is_none());
         assert!(!is_off(&client));
         // The next one is fine again.
-        assert!(ask(&client, FINE, long).is_some(), "after {what}");
+        assert!(ask(&client, FINE).is_some(), "after {what}");
         assert_eq!(client.state.lock().failures, 0);
     }
     assert!(ends(first));
 
     for i in 1..=MAX_FAILURES {
         assert!(!is_off(&client));
-        assert!(ask(&client, CRASH, long).is_none());
+        assert!(ask(&client, CRASH).is_none());
         assert_eq!(is_off(&client), i == MAX_FAILURES);
     }
     let start = Instant::now();
-    assert!(ask(&client, FINE, long).is_none(), "not switched off");
+    assert!(ask(&client, FINE).is_none(), "not switched off");
     assert!(start.elapsed() < Duration::from_millis(100));
+}
+
+/// Taking long is no failure, but worth another try; stuck ones get that too.
+#[test]
+fn slow_is_not_broken() {
+    let client = Client::new(Walls::LowRights);
+    assert!(ask(&client, FINE).is_some(), "{:?}", client.why_not());
+    let short = Limits {
+        total: Duration::from_millis(100),
+        ..LIMITS
+    };
+    for _ in 0..MAX_FAILURES + 1 {
+        assert!(matches!(
+            try_ask(&client, HANG, &short, &|| false),
+            Outcome::Later
+        ));
+        assert_eq!(client.state.lock().failures, 0);
+    }
+    assert!(ask(&client, SLOW).is_some());
+    assert!(matches!(
+        try_ask(&client, HANG, &LIMITS, &|| false),
+        Outcome::Later
+    ));
+    assert!(matches!(
+        try_ask(&client, CRASH, &LIMITS, &|| false),
+        Outcome::Done(None)
+    ));
+}
+
+thread_local! {
+    /// To be started instead of this program.
+    static PROGRAM: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn program() -> std::io::Result<PathBuf> {
+    PROGRAM
+        .with_borrow(|p| p.clone())
+        .map_or_else(std::env::current_exe, Ok)
+}
+
+#[test]
+fn a_refused_start_is_not_repeated() {
+    let dir = tempfile::tempdir().unwrap();
+    let nonsense = dir.path().join("nonsense.exe");
+    fs::write(&nonsense, "not a program").unwrap();
+    // Refused by the system; and a program that ends without a word.
+    for (program, step) in [
+        (nonsense, "System(\"process\""),
+        (system_folder().join("where.exe"), "Ended("),
+    ] {
+        PROGRAM.set(Some(program));
+        let client = Client::new(Walls::Container);
+        assert!(!is_off(&client));
+        assert!(ask(&client, FINE).is_none());
+        let why = client.why_not().unwrap();
+        assert!(why.starts_with(step), "{why}");
+        assert!(is_off(&client), "{why}");
+        PROGRAM.set(None);
+        assert!(ask(&client, FINE).is_none(), "tried again");
+    }
+    // Not later on, when it has worked before.
+    let client = Client::new(Walls::LowRights);
+    assert!(ask(&client, FINE).is_some(), "{:?}", client.why_not());
+    client.state.lock().helper = None;
+    PROGRAM.set(Some(dir.path().join("missing.exe")));
+    assert!(ask(&client, FINE).is_none());
+    assert!(!is_off(&client));
+    PROGRAM.set(None);
+    assert!(ask(&client, FINE).is_some(), "{:?}", client.why_not());
 }
 
 #[test]
 fn has_hardly_any_rights() {
-    let client = Client::new();
-    let image = ask(&client, TRY_TO_ESCAPE, Duration::from_secs(20)).unwrap();
-    assert_eq!(
-        image.width, 1,
-        "1 = it could write a file, 2 = start a program, 3 = both, each plus one"
-    );
+    use windows::Win32::System::Threading::{CreateEventW, CreateMutexW};
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("private"), "secret").unwrap();
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    let id = std::process::id();
+    // SAFETY: plain calls. No other test uses these variables, and nobody else reads the environment by other means than
+    // the standard library.
+    let _names = unsafe {
+        std::env::set_var("FX_TELL_FOLDER", dir.path());
+        std::env::set_var("FX_TELL_PORT", port.to_string());
+        std::env::set_var("FX_TELL_PID", id.to_string());
+        (
+            CreateEventW(
+                None,
+                true,
+                false,
+                &HSTRING::from(format!("Local\\event-{id}")),
+            )
+            .unwrap(),
+            CreateMutexW(None, false, &HSTRING::from(format!("Local\\mutex-{id}"))).unwrap(),
+        )
+    };
+    // What `Walls` says about them.
+    let reachable = [
+        "read a private file",
+        "connect to another program",
+        "reach a mutex of ours",
+    ];
+    for (walls, known) in [(Walls::Container, &[][..]), (Walls::LowRights, &reachable)] {
+        let client = Client::new(walls);
+        let image =
+            ask(&client, TAKEN_OVER).unwrap_or_else(|| panic!("{walls:?}: {:?}", client.why_not()));
+        let could: Vec<_> = image
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(FORBIDDEN)
+            .filter_map(|(p, what)| (p[0] == 1).then_some(what))
+            .filter(|what| !known.contains(what))
+            .collect();
+        assert_eq!(could, [""; 0], "{walls:?}");
+    }
 }
 
 #[test]
 fn ends_when_idle_and_comes_back() {
-    let client = Client::new();
-    let long = Duration::from_secs(20);
-    assert!(ask(&client, FINE, long).is_some());
+    let client = Client::new(Walls::LowRights);
+    assert!(ask(&client, FINE).is_some(), "{:?}", client.why_not());
     let first = pid(&client);
     assert!(ends(first), "still there");
-    assert!(ask(&client, FINE, long).is_some());
+    assert!(ask(&client, FINE).is_some(), "{:?}", client.why_not());
     assert_eq!(client.state.lock().failures, 0);
     let second = pid(&client);
     assert_ne!(second, first);
@@ -198,13 +353,16 @@ fn ends_when_idle_and_comes_back() {
 
 #[test]
 fn callers_can_stop_waiting() {
-    let client = Client::new();
-    assert!(ask(&client, FINE, LIMIT).is_some());
+    let client = Client::new(Walls::LowRights);
+    assert!(ask(&client, FINE).is_some(), "{:?}", client.why_not());
     let start = Instant::now();
     let stopped = || start.elapsed() > Duration::from_millis(200);
-    assert!(ask_until(&client, HANG, Duration::from_secs(60), &stopped).is_none());
+    assert!(matches!(
+        try_ask(&client, HANG, &LIMITS, &stopped),
+        Outcome::Later
+    ));
     assert!(
-        start.elapsed() < Duration::from_secs(3),
+        start.elapsed() < Duration::from_secs(15),
         "{:?}",
         start.elapsed()
     );
@@ -222,21 +380,18 @@ fn makes_way_for_renaming() {
         println!("skipped: this drive has no opportunistic locks");
         return;
     }
-    let client = Client::new();
-    assert!(ask(&client, FINE, Duration::from_secs(20)).is_some());
+    let client = Client::new(Walls::LowRights);
+    assert!(ask(&client, FINE).is_some(), "{:?}", client.why_not());
     std::thread::scope(|scope| {
         let busy = scope.spawn(|| {
             let file = File::open(&path).unwrap();
             let start = Instant::now();
-            let image = client.preview(
-                Kind::Test(HANG),
-                &path,
-                file,
-                64,
-                Duration::from_secs(30),
-                &|| false,
-            );
-            assert!(image.is_none());
+            let limits = Limits {
+                idle: Duration::from_secs(30),
+                ..LIMITS
+            };
+            let outcome = client.preview(Kind::Test(HANG), &path, file, 64, &limits, &|| false);
+            assert!(matches!(outcome, Outcome::Later));
             start.elapsed()
         });
         std::thread::sleep(Duration::from_millis(500));
@@ -282,12 +437,12 @@ fn parent_process() {
     let Some(folder) = std::env::var_os(PARENT_FOLDER).map(PathBuf::from) else {
         return;
     };
-    let client = Client::new();
-    assert!(ask(&client, FINE, Duration::from_secs(20)).is_some());
+    let client = Client::new(Walls::LowRights);
+    assert!(ask(&client, FINE).is_some(), "{:?}", client.why_not());
     fs::write(folder.join("new"), pid(&client).to_string()).unwrap();
     fs::rename(folder.join("new"), folder.join("pid")).unwrap();
     // The helper is in the middle of something when we are killed.
-    ask(&client, HANG, Duration::from_secs(60));
+    ask(&client, HANG);
 }
 
 #[test]
@@ -304,7 +459,7 @@ fn ends_with_its_parent() {
         if let Ok(text) = fs::read_to_string(dir.path().join("pid")) {
             break text.parse().unwrap();
         }
-        assert!(start.elapsed() < Duration::from_secs(40));
+        assert!(start.elapsed() < Duration::from_secs(200));
         std::thread::sleep(Duration::from_millis(10));
     };
     std::thread::sleep(Duration::from_millis(100));
@@ -340,7 +495,7 @@ fn pdf_documents() {
     };
     let good = samples::pdf(400, 200, false);
     let path = save("good.pdf", &good);
-    let image = load(&path, 128).expect("no picture");
+    let image = load(&path, 128).unwrap_or_else(|| panic!("no picture: {:?}", why_not()));
     assert_eq!((image.width, image.height), (128, 64));
     assert!(near(&image, 10, 30, RED) && near(&image, 117, 30, BLUE));
     let tall = load(&save("tall.PDF", &samples::pdf(100, 400, false)), 1024).unwrap();
@@ -360,7 +515,7 @@ fn pdf_documents() {
     fs::rename(&path, dir.path().join("moved.pdf")).unwrap();
     assert!(load(&dir.path().join("moved.pdf"), 64).is_some());
     fs::remove_file(dir.path().join("moved.pdf")).unwrap();
-    assert!(!is_off(&CLIENT));
+    assert!(!is_off(&DOCUMENTS) && !is_off(&VIDEOS));
 }
 
 #[test]
@@ -378,7 +533,7 @@ fn videos() {
         println!("skipped: this Windows cannot write H.264 videos");
         return;
     }
-    let image = load(&path, 128).expect("no picture");
+    let image = load(&path, 128).unwrap_or_else(|| panic!("no picture: {:?}", why_not()));
     assert_eq!((image.width, image.height), (128, 64));
     assert!(
         near(&image, 10, 30, RED) && near(&image, 117, 30, BLUE),
@@ -413,7 +568,8 @@ fn videos() {
     // Fits into the memory allowed only because few threads decode it.
     let large = dir.path().join("large.mp4");
     if samples::mp4(&large, 3840, 2160, (1, 1), 0, 8).is_some() {
-        let image = load(&large, 128).expect("no picture of a 4K video");
+        let image = load(&large, 128)
+            .unwrap_or_else(|| panic!("no picture of a 4K video: {:?}", why_not()));
         assert_eq!((image.width, image.height), (128, 72));
     }
 
@@ -442,7 +598,7 @@ fn videos() {
     // Something else under this name.
     fs::write(&bad, vec![b'x'; 5000]).unwrap();
     assert!(load(&bad, 64).is_none());
-    assert!(!is_off(&CLIENT));
+    assert!(!is_off(&DOCUMENTS) && !is_off(&VIDEOS));
 }
 
 /// Pictures come from another pool of threads than videos.
@@ -460,7 +616,7 @@ fn pictures_do_not_wait_for_videos() {
         cached_only: false,
     };
     // Whoever holds the client looks like a video that takes for ever.
-    let busy = CLIENT.state.lock();
+    let busy = VIDEOS.state.lock();
     let loader = ImageLoader::new(Arc::new(|| {}));
     for i in 0..5 {
         fs::write(dir.path().join(format!("{i}.mp4")), vec![1; 5000]).unwrap();

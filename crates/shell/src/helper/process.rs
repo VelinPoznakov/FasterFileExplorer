@@ -6,17 +6,21 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, bounded};
 use std::ffi::{OsString, c_void};
 use std::fs::File;
 use std::io;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
-    DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation,
-    WAIT_OBJECT_0,
+    DUPLICATE_SAME_ACCESS, DuplicateHandle, FILETIME, GENERIC_ALL, HANDLE, HANDLE_FLAG_INHERIT,
+    NTSTATUS, SetHandleInformation, WAIT_OBJECT_0,
 };
+use windows::Win32::Security::Isolation::DeriveAppContainerSidFromAppContainerName;
 use windows::Win32::Security::{
-    CreateRestrictedToken, CreateWellKnownSid, DISABLE_MAX_PRIVILEGE, PSID, SECURITY_MAX_SID_SIZE,
-    SID_AND_ATTRIBUTES, SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY,
-    TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel, WELL_KNOWN_SID_TYPE,
-    WinBuiltinAdministratorsSid, WinLowLabelSid,
+    ACL, ACL_REVISION, AddAccessAllowedAce, CreateRestrictedToken, CreateWellKnownSid,
+    DISABLE_MAX_PRIVILEGE, FreeSid, GetTokenInformation, InitializeAcl, PSID,
+    SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
+    TOKEN_ALL_ACCESS, TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE,
+    TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenDefaultDacl, TokenIntegrityLevel,
+    TokenUser, WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid, WinLocalSystemSid, WinLowLabelSid,
 };
 use windows::Win32::System::JobObjects::{
     CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
@@ -25,22 +29,55 @@ use windows::Win32::System::JobObjects::{
     JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation, SetInformationJobObject,
     TerminateJobObject,
 };
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::SystemServices::SE_GROUP_INTEGRITY;
 use windows::Win32::System::Threading::{
-    BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT,
-    CreateProcessAsUserW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
-    GetCurrentProcess, GetExitCodeProcess, InitializeProcThreadAttributeList,
-    LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-    PROC_THREAD_ATTRIBUTE_JOB_LIST, PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, PROCESS_INFORMATION,
-    STARTF_FORCEOFFFEEDBACK, STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
+    CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
+    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+    GetExitCodeProcess, GetProcessIoCounters, GetProcessTimes, IO_COUNTERS,
+    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+    PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, PROCESS_INFORMATION, STARTF_FORCEOFFFEEDBACK,
+    STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
 };
-use windows::core::{HSTRING, PCWSTR, PWSTR, Result};
+use windows::core::{Error, HSTRING, PCWSTR, PWSTR, Result, s, w};
 
 /// Memory the helper may use, far below what would disturb other programs.
 const MEMORY: usize = 512 << 20;
-/// Starting may take a while when a virus scanner looks at the program first.
-const START: Duration = Duration::from_secs(10);
+/// How much a helper is shut in. Whatever the kind: no writing, no other programs, and nothing of our process. If the walls
+/// cannot be put up there is no helper; there are never lower ones instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Walls {
+    /// Low integrity and no privileges. Files of the user can still be read by path, and the network be reached.
+    LowRights,
+    /// Neither of these either. Not for videos: in there Windows does not find the decoders that come from its Store (HEVC,
+    /// VP9, AV1).
+    Container,
+}
+
+/// How long a helper may take. Time on the clock says little, as the computer may be busy with other things: the 5 s
+/// allowed once were exceeded by perfectly good videos. So what it does itself is measured too.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    /// Until it is ready. Virus scanners hold up a program they do not know yet, sometimes for more than 40 s.
+    pub start: Duration,
+    /// Processor time for one file, on all processors together.
+    pub work: Duration,
+    /// Without having computed or read anything at all.
+    pub idle: Duration,
+    /// For one file altogether.
+    pub total: Duration,
+}
+
+impl Limits {
+    pub const USUAL: Self = Self {
+        start: Duration::from_secs(90),
+        work: Duration::from_secs(15),
+        idle: Duration::from_secs(20),
+        total: Duration::from_secs(60),
+    };
+}
 
 /// What came back for a request.
 pub enum Answer {
@@ -48,8 +85,12 @@ pub enum Answer {
     Done(Option<Image>),
     /// It had just ended because there was nothing to do: ask a new one.
     WasIdle,
-    /// Crashed, hung, or answered nonsense.
+    /// Crashed, or answered nonsense.
     Failed,
+    /// Got stuck, or into work without end.
+    Hung,
+    /// Not finished in time, through no fault of its own as far as can be seen.
+    TooSlow,
     /// The caller has lost interest.
     Stopped,
 }
@@ -74,24 +115,60 @@ unsafe fn owned(handle: HANDLE) -> OwnedHandle {
     unsafe { OwnedHandle::from_raw_handle(handle.0) }
 }
 
+/// Why there is no helper.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The caller has lost interest.
+    Stopped,
+    /// The step that did not work, and what the system says.
+    System(&'static str, String),
+    /// It ended before it was ready, with this exit code.
+    Ended(u32),
+    /// It did not say anything, or not the right thing.
+    NoGreeting,
+}
+
+fn step<T, E: std::fmt::Display>(
+    name: &'static str,
+    result: std::result::Result<T, E>,
+) -> std::result::Result<T, Refusal> {
+    result.map_err(|e| Refusal::System(name, e.to_string()))
+}
+
+/// What a process has done so far.
+#[derive(Clone, Copy, PartialEq)]
+struct Effort {
+    work: Duration,
+    read: u64,
+}
+
 impl Helper {
-    /// `None` also when `stopped`.
-    pub fn start(stopped: &dyn Fn() -> bool) -> Option<Self> {
+    pub fn start(
+        walls: Walls,
+        limit: Duration,
+        stopped: &dyn Fn() -> bool,
+    ) -> std::result::Result<Self, Refusal> {
         let nonce = nonce();
-        let (child_requests, requests) = pipe(true).ok()?;
-        let (replies, child_replies) = pipe(false).ok()?;
+        let (child_requests, requests) = step("pipe", pipe(true))?;
+        let (replies, child_replies) = step("pipe", pipe(false))?;
         let spec = Spec {
             nonce,
             requests: child_requests.as_raw_handle() as u64,
             replies: child_replies.as_raw_handle() as u64,
         };
-        let job = job().ok()?;
-        let process = spawn(&job, &spec, [raw(&child_requests), raw(&child_replies)]).ok()?;
+        let job = step("job", job())?;
+        let token = step("token", token())?;
+        let token = match walls {
+            Walls::LowRights => token,
+            Walls::Container => step("container", contained(&token))?,
+        };
+        let ends = [raw(&child_requests), raw(&child_replies)];
+        let process = step("process", spawn(&job, &token, &spec, ends))?;
         drop((child_requests, child_replies));
 
         let (tx, rx) = bounded(1);
         let mut replies = File::from(replies);
-        std::thread::Builder::new()
+        let listener = std::thread::Builder::new()
             .name("fx-helper".into())
             .spawn(move || {
                 // Told apart from replies by its number, which no request has.
@@ -108,19 +185,34 @@ impl Helper {
                         return;
                     }
                 }
-            })
-            .ok()?;
-        let mut helper = Self {
+            });
+        let helper = Self {
             process,
             job,
             requests: requests.into(),
             replies: rx,
             next: 1,
         };
-        match helper.wait(0, START, stopped) {
-            Answer::Done(None) => Some(helper),
-            _ => None,
+        step("thread", listener)?;
+        match helper.wait(
+            0,
+            |waited, _| (waited > limit).then_some(Answer::TooSlow),
+            stopped,
+        ) {
+            Answer::Done(None) => Ok(helper),
+            Answer::Stopped => Err(Refusal::Stopped),
+            _ => Err(helper
+                .exit_code()
+                .map_or(Refusal::NoGreeting, Refusal::Ended)),
         }
+    }
+
+    /// `None` = still running.
+    fn exit_code(&self) -> Option<u32> {
+        let mut code = 0;
+        // SAFETY: valid handle; pointer to a live local.
+        let known = unsafe { GetExitCodeProcess(raw(&self.process), &mut code) }.is_ok();
+        (self.has_ended() && known).then_some(code)
     }
 
     pub fn has_ended(&self) -> bool {
@@ -133,7 +225,7 @@ impl Helper {
         kind: protocol::Kind,
         file: &File,
         px: u32,
-        limit: Duration,
+        limits: &Limits,
         stopped: &dyn Fn() -> bool,
     ) -> Answer {
         let mut handle = HANDLE::default();
@@ -164,31 +256,64 @@ impl Helper {
         if request.send(&mut self.requests).is_err() {
             return self.gone();
         }
-        match self.wait(number, limit, stopped) {
+        let before = self.effort();
+        let mut last = (before, Instant::now());
+        let too_long = |waited: Duration, helper: &Self| {
+            let now = helper.effort();
+            if now != last.0 {
+                last = (now, Instant::now());
+            }
+            if now.work.saturating_sub(before.work) > limits.work || last.1.elapsed() > limits.idle
+            {
+                Some(Answer::Hung)
+            } else {
+                (waited > limits.total).then_some(Answer::TooSlow)
+            }
+        };
+        match self.wait(number, too_long, stopped) {
             Answer::Done(Some(image)) if image.width.max(image.height) > px => Answer::Failed,
             other => other,
         }
     }
 
-    fn wait(&mut self, number: u32, limit: Duration, stopped: &dyn Fn() -> bool) -> Answer {
+    /// `too_long` is asked now and then, with the time waited so far.
+    fn wait(
+        &self,
+        number: u32,
+        mut too_long: impl FnMut(Duration, &Self) -> Option<Answer>,
+        stopped: &dyn Fn() -> bool,
+    ) -> Answer {
         let start = Instant::now();
         loop {
             if stopped() {
                 return Answer::Stopped;
             }
-            let Some(rest) = limit.checked_sub(start.elapsed()) else {
-                return Answer::Failed;
-            };
-            match self
-                .replies
-                .recv_timeout(rest.min(Duration::from_millis(50)))
-            {
+            match self.replies.recv_timeout(Duration::from_millis(50)) {
                 Ok(Ok((got, image))) if got == number => return Answer::Done(image),
                 // An answer to something that was never asked.
                 Ok(Ok(_)) => return Answer::Failed,
                 Ok(Err(_)) | Err(RecvTimeoutError::Disconnected) => return self.gone(),
                 Err(RecvTimeoutError::Timeout) => {}
             }
+            if let Some(answer) = too_long(start.elapsed(), self) {
+                return answer;
+            }
+        }
+    }
+
+    fn effort(&self) -> Effort {
+        let [mut created, mut ended, mut kernel, mut user] = [FILETIME::default(); 4];
+        let mut io = IO_COUNTERS::default();
+        // SAFETY: valid handle, and pointers to live locals. After a failure they are zero, or as they were.
+        unsafe {
+            let process = raw(&self.process);
+            let _ = GetProcessTimes(process, &mut created, &mut ended, &mut kernel, &mut user);
+            let _ = GetProcessIoCounters(process, &mut io);
+        }
+        let ticks = |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+        Effort {
+            work: Duration::from_nanos((ticks(kernel) + ticks(user)).saturating_mul(100)),
+            read: io.ReadTransferCount,
         }
     }
 
@@ -315,6 +440,32 @@ fn token() -> Result<OwnedHandle> {
             &mut token,
         )?;
         let token = owned(token);
+        // What the helper creates belongs to the user. By default an elevated process leaves that to administrators, and
+        // without that right the helper could not even load its libraries.
+        let mut user = [0u64; 32];
+        let mut size = size_of_val(&user) as u32;
+        GetTokenInformation(
+            raw(&own),
+            TokenUser,
+            Some(user.as_mut_ptr().cast()),
+            size,
+            &mut size,
+        )?;
+        let user = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+        let system = Sid::new(WinLocalSystemSid)?;
+        let mut acl = [0u64; 32];
+        let list: *mut ACL = acl.as_mut_ptr().cast();
+        InitializeAcl(list, size_of_val(&acl) as u32, ACL_REVISION)?;
+        AddAccessAllowedAce(list, ACL_REVISION, GENERIC_ALL.0, user)?;
+        AddAccessAllowedAce(list, ACL_REVISION, GENERIC_ALL.0, system.get())?;
+        let dacl = TOKEN_DEFAULT_DACL { DefaultDacl: list };
+        let size = size_of_val(&dacl) as u32;
+        SetTokenInformation(
+            raw(&token),
+            TokenDefaultDacl,
+            (&raw const dacl).cast(),
+            size,
+        )?;
         let label = TOKEN_MANDATORY_LABEL {
             Label: SID_AND_ATTRIBUTES {
                 Sid: low.get(),
@@ -375,12 +526,91 @@ impl Drop for Attributes {
     }
 }
 
-fn spawn(job: &OwnedHandle, spec: &Spec, inherited: [HANDLE; 2]) -> Result<OwnedHandle> {
+/// The same token inside of an "AppContainer" without any capabilities: files and names of the user and the network are out
+/// of reach then. The documented way demands a profile, which would leave traces in the registry and in a folder. So the
+/// token is made with the function underneath, which is the same since Windows 8.
+fn contained(token: &OwnedHandle) -> Result<OwnedHandle> {
+    type CreateLowBoxToken = unsafe extern "system" fn(
+        token: *mut HANDLE,
+        existing: HANDLE,
+        access: u32,
+        attributes: *const c_void,
+        container: PSID,
+        capability_count: u32,
+        capabilities: *const SID_AND_ATTRIBUTES,
+        handle_count: u32,
+        handles: *const HANDLE,
+    ) -> NTSTATUS;
+    struct Name(PSID);
+    impl Drop for Name {
+        fn drop(&mut self) {
+            // SAFETY: allocated by the system for us.
+            unsafe { FreeSid(self.0) };
+        }
+    }
+    // SAFETY: the function is of the type above; everything passed outlives the call, and the new handle is ours.
+    unsafe {
+        let name = Name(DeriveAppContainerSidFromAppContainerName(w!(
+            "FasterFileExplorer.Preview"
+        ))?);
+        let function = GetProcAddress(
+            GetModuleHandleW(w!("ntdll.dll"))?,
+            s!("NtCreateLowBoxToken"),
+        )
+        .ok_or_else(Error::from_thread)?;
+        let create: CreateLowBoxToken = std::mem::transmute(function);
+        let mut out = HANDLE::default();
+        let nothing = std::ptr::null();
+        create(
+            &mut out,
+            raw(token),
+            TOKEN_ALL_ACCESS.0,
+            nothing,
+            name.0,
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+        )
+        .ok()?;
+        Ok(owned(out))
+    }
+}
+
+/// Only what Windows itself needs; the rest is nobody's business.
+fn environment() -> Vec<u16> {
+    let mut all = Vec::new();
+    for name in ["SystemDrive", "SystemRoot", "windir"] {
+        if let Some(value) = std::env::var_os(name) {
+            all.extend(name.encode_utf16().chain([u16::from(b'=')]));
+            all.extend(value.encode_wide().chain([0]));
+        }
+    }
+    #[cfg(test)]
+    for (name, value) in
+        std::env::vars_os().filter(|v| v.0.to_string_lossy().starts_with("FX_TELL_"))
+    {
+        all.extend(
+            name.encode_wide()
+                .chain([u16::from(b'=')])
+                .chain(value.encode_wide())
+                .chain([0]),
+        );
+    }
+    all.push(0);
+    all
+}
+
+fn spawn(
+    job: &OwnedHandle,
+    token: &OwnedHandle,
+    spec: &Spec,
+    inherited: [HANDLE; 2],
+) -> Result<OwnedHandle> {
     /// Libraries neither from other computers, nor by way of the old methods to get into every process.
     const NO_REMOTE_IMAGES: u64 = 1 << 52;
     const NO_EXTENSION_POINTS: u64 = 1 << 32;
-    let token = token()?;
-    let program = std::env::current_exe()?;
+    let program = super::program()?;
     let mut command = OsString::from("\"");
     command.push(&program);
     command.push("\" ");
@@ -388,6 +618,7 @@ fn spawn(job: &OwnedHandle, spec: &Spec, inherited: [HANDLE; 2]) -> Result<Owned
     let mut command = crate::util::wide(command);
     // Not the current folder, which could not be renamed then.
     let folder = HSTRING::from(super::system_folder().as_os_str());
+    let environment = environment();
     let jobs = [raw(job)];
     let policy = NO_REMOTE_IMAGES | NO_EXTENSION_POINTS;
     let mut attributes = Attributes::new(3)?;
@@ -402,17 +633,14 @@ fn spawn(job: &OwnedHandle, spec: &Spec, inherited: [HANDLE; 2]) -> Result<Owned
         startup.StartupInfo.dwFlags = STARTF_FORCEOFFFEEDBACK;
         startup.lpAttributeList = attributes.get();
         CreateProcessAsUserW(
-            Some(raw(&token)),
+            Some(raw(token)),
             &HSTRING::from(program.as_os_str()),
             Some(PWSTR(command.as_mut_ptr())),
             None,
             None,
             true,
-            EXTENDED_STARTUPINFO_PRESENT
-                | CREATE_NO_WINDOW
-                | CREATE_UNICODE_ENVIRONMENT
-                | BELOW_NORMAL_PRIORITY_CLASS,
-            None,
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            Some(environment.as_ptr().cast()),
             &folder,
             &startup.StartupInfo,
             &mut info,
