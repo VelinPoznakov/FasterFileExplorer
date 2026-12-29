@@ -13,6 +13,7 @@ use eframe::egui::{
     accesskit::Role, pos2, vec2,
 };
 use fx_core::Location;
+use fx_core::i18n::{tr, trf};
 use fx_core::location::Crumb;
 use std::path::PathBuf;
 
@@ -48,7 +49,7 @@ pub fn show(ui: &mut Ui, app: &mut App) {
                     )
                 };
                 let round = size - 2.0;
-                let resp = IconButton::new(Icon::ChevronLeft, "Back")
+                let resp = IconButton::new(Icon::ChevronLeft, tr("Back"))
                     .shortcut("Alt+Left")
                     .enabled(back)
                     .size(round)
@@ -57,7 +58,7 @@ pub fn show(ui: &mut Ui, app: &mut App) {
                 if resp.clicked() {
                     app.push(Action::Back);
                 }
-                let resp = IconButton::new(Icon::ChevronRight, "Forward")
+                let resp = IconButton::new(Icon::ChevronRight, tr("Forward"))
                     .shortcut("Alt+Right")
                     .enabled(forward)
                     .size(round)
@@ -66,7 +67,7 @@ pub fn show(ui: &mut Ui, app: &mut App) {
                 if resp.clicked() {
                     app.push(Action::Forward);
                 }
-                if IconButton::new(Icon::Up, "Up")
+                if IconButton::new(Icon::Up, tr("Up"))
                     .shortcut("Alt+Up")
                     .enabled(up)
                     .size(round)
@@ -157,7 +158,7 @@ const CHEVRON: f32 = 18.0;
 fn crumbs(ui: &mut Ui, app: &mut App, t: &Theme, rect: Rect) {
     let field = ui.interact(rect, Id::unique("address-field"), Sense::click());
     paint_field(ui, t, rect, field.has_focus());
-    widgets::describe(&field, Role::Button, "Address, click to edit");
+    widgets::describe(&field, Role::Button, tr("Address, click to edit"));
     if field.clicked() {
         app.push(Action::FocusAddress);
     }
@@ -172,11 +173,11 @@ fn crumbs(ui: &mut Ui, app: &mut App, t: &Theme, rect: Rect) {
     let refresh = ui.interact(r, Id::unique("refresh"), Sense::click());
     widgets::paint_round(ui, t, r, &refresh, false);
     icons::paint(ui.painter(), r.center(), Icon::Refresh, 12.0, t.text_dim);
-    widgets::describe(&refresh, Role::Button, "Refresh");
+    widgets::describe(&refresh, Role::Button, tr("Refresh"));
     if refresh.clicked() {
         app.push(Action::Refresh);
     }
-    widgets::tooltip(refresh, "Refresh", "F5");
+    widgets::tooltip(refresh, tr("Refresh"), "F5");
     let end = r.left();
 
     let icon = Rect::from_center_size(
@@ -216,7 +217,7 @@ fn crumbs(ui: &mut Ui, app: &mut App, t: &Theme, rect: Rect) {
         let resp = ui.interact(r, Id::unique("crumb-hidden"), Sense::click());
         widgets::paint_state(ui, t, r, &resp, false);
         icons::paint(ui.painter(), r.center(), Icon::More, 12.0, t.text_dim);
-        widgets::describe(&resp, Role::Button, "Hidden folders");
+        widgets::describe(&resp, Role::Button, tr("Hidden folders"));
         Popup::menu(&resp).show(|ui| {
             for c in crumbs[..hidden].iter().rev() {
                 if MenuItem::new(super::tabs::location_glyph(&c.location), &c.label)
@@ -292,20 +293,20 @@ fn has_children(loc: &Location) -> bool {
 
 fn address_menu(app: &mut App, t: &Theme, resp: &Response, loc: &Location) {
     Popup::context_menu(resp).show(|ui| {
-        if MenuItem::new(Icon::Copy, "Copy address")
+        if MenuItem::new(Icon::Copy, tr("Copy address"))
             .show(ui, t)
             .clicked()
         {
             ui.ctx().copy_text(loc.address());
         }
-        if MenuItem::new(Icon::Rename, "Edit address")
+        if MenuItem::new(Icon::Rename, tr("Edit address"))
             .shortcut("Ctrl+L")
             .show(ui, t)
             .clicked()
         {
             app.push(Action::FocusAddress);
         }
-        if MenuItem::new(Icon::Add, "Open in new tab")
+        if MenuItem::new(Icon::Add, tr("Open in new tab"))
             .show(ui, t)
             .clicked()
         {
@@ -314,9 +315,9 @@ fn address_menu(app: &mut App, t: &Theme, resp: &Response, loc: &Location) {
         if let Location::Folder(p) = loc {
             let pinned = super::tabs::is_pinned(app, p);
             let (icon, text) = if pinned {
-                (Icon::Unpin, "Unpin folder")
+                (Icon::Unpin, tr("Unpin folder"))
             } else {
-                (Icon::Pin, "Pin folder")
+                (Icon::Pin, tr("Pin folder"))
             };
             if MenuItem::new(icon, text).show(ui, t).clicked() {
                 app.push(Action::TogglePin(p.clone()));
@@ -328,7 +329,11 @@ fn address_menu(app: &mut App, t: &Theme, resp: &Response, loc: &Location) {
 fn children_button(ui: &mut Ui, app: &mut App, t: &Theme, rect: Rect, n: usize, loc: &Location) {
     let resp = ui.interact(rect, Id::unique(("crumb-children", n)), Sense::click());
     widgets::paint_state(ui, t, rect, &resp, false);
-    widgets::describe(&resp, Role::Button, &format!("Folders in {}", loc.title()));
+    widgets::describe(
+        &resp,
+        Role::Button,
+        &trf("Folders in {folder}", &[("folder", &loc.title())]),
+    );
     if resp.clicked() {
         load_children(ui.ctx(), app, loc);
     }
@@ -405,17 +410,17 @@ fn children_menu(ui: &mut Ui, app: &mut App, t: &Theme, loc: &Location) {
         None if menu.job.is_some() => {
             ui.horizontal(|ui| {
                 widgets::spinner(ui, t);
-                widgets::dim(ui, t, "Loading...");
+                widgets::dim(ui, t, tr("Loading..."));
             });
         }
         None => {
-            widgets::dim(ui, t, "This folder cannot be listed.");
+            widgets::dim(ui, t, tr("This folder cannot be listed."));
         }
         Some(Err(e)) => {
             widgets::dim(ui, t, e.clone());
         }
         Some(Ok(items)) if items.is_empty() => {
-            widgets::dim(ui, t, "No folders");
+            widgets::dim(ui, t, tr("No folders"));
         }
         Some(Ok(items)) => {
             let row = t.row_height.max(24.0) + 2.0;

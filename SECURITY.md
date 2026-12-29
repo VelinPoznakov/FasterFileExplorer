@@ -18,5 +18,5 @@ This is a volunteer project, so there is no guaranteed response time.
 
 ## What counts
 
-Especially welcome are reports about lost or overwritten files, archives that write outside the chosen folder, and files
-that run code just by being listed or previewed.
+Especially welcome are reports about lost or overwritten files, archives that write outside the chosen folder, files that run
+code just by being listed or previewed, and any way to make the app install an update that we have not signed.

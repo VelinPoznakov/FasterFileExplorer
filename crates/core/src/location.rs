@@ -1,3 +1,4 @@
+use crate::i18n::{tr, trf};
 use crate::rename::is_reserved;
 use crate::text;
 use serde::{Deserialize, Serialize};
@@ -127,16 +128,16 @@ impl Location {
     /// Short name for tabs ("Downloads", "C:\\", "This PC", "photos.zip", "Search: foo").
     pub fn title(&self) -> String {
         match self {
-            Self::Home => "Home".into(),
-            Self::ThisPc => "This PC".into(),
-            Self::RecycleBin => "Recycle Bin".into(),
-            Self::Network => "Network".into(),
+            Self::Home => tr("Home").into(),
+            Self::ThisPc => tr("This PC").into(),
+            Self::RecycleBin => tr("Recycle Bin").into(),
+            Self::Network => tr("Network").into(),
             Self::Folder(p) => folder_title(p),
             Self::Archive { zip, inner } => match inner.trim_end_matches('/').rsplit('/').next() {
                 Some(last) if !last.is_empty() => last.to_owned(),
                 _ => folder_title(zip),
             },
-            Self::Search { query, .. } => format!("Search: {query}"),
+            Self::Search { query, .. } => trf("Search: {query}", &[("query", query)]),
         }
     }
 
@@ -532,6 +533,18 @@ fn strip_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> 
 }
 
 fn virtual_name(text: &str) -> Option<Location> {
+    // The names on screen, and always the English ones: addresses are kept and passed on across a change of the language.
+    let typed = text.to_lowercase();
+    let shown = |l: Location| (l.title().to_lowercase() == typed).then_some(l);
+    let found = [
+        Location::Home,
+        Location::ThisPc,
+        Location::RecycleBin,
+        Location::Network,
+    ];
+    if let Some(l) = found.into_iter().find_map(shown) {
+        return Some(l);
+    }
     let is = |names: &[&str]| names.iter().any(|n| n.eq_ignore_ascii_case(text));
     if is(&["Home", "Quick access", "shell:Home"]) {
         Some(Location::Home)

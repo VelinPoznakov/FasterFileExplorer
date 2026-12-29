@@ -78,11 +78,12 @@ pub struct Image {
     pub rgba: Vec<u8>,
 }
 
-/// Two pools of worker threads: icons come from the shell, thumbnails from our own decoder (`thumbnail`), so that slow
-/// ones never delay the icons. LIFO: newest requests first, so what is on screen now wins while scrolling.
+/// Three pools of worker threads: icons come from the shell, pictures from our own decoder (`thumbnail`), videos and
+/// documents from a helper process. So slow ones never delay the others. LIFO: newest requests first, so what is on screen now wins while scrolling.
 pub struct ImageLoader {
     icons: Arc<Pool>,
     thumbs: Arc<Pool>,
+    foreign: Arc<Pool>,
 }
 
 impl ImageLoader {
@@ -92,30 +93,41 @@ impl ImageLoader {
             std::thread::available_parallelism().map_or(2, |n| (n.get() / 4).clamp(1, 4));
         Self {
             icons: Pool::new("fx-icons", 2, true, wake.clone()),
-            thumbs: Pool::new("fx-thumbs", decoders, false, wake),
+            thumbs: Pool::new("fx-thumbs", decoders, false, wake.clone()),
+            // The helper does one thing at a time.
+            foreign: Pool::new("fx-foreign", 1, false, wake),
         }
     }
     /// Non-blocking; a key already queued or in flight is ignored.
     pub fn request(&self, key: ImageKey) {
-        let pool = if matches!(key, ImageKey::Thumb { .. }) {
-            &self.thumbs
-        } else {
-            &self.icons
+        let pool = match &key {
+            ImageKey::Thumb { path, .. } => {
+                let ext = path.extension().unwrap_or_default().to_string_lossy();
+                if crate::helper::supports(&ext) {
+                    &self.foreign
+                } else {
+                    &self.thumbs
+                }
+            }
+            _ => &self.icons,
         };
         pool.request(key);
     }
     /// Forget queued (not started) thumbnail requests, e.g. on navigation. They may be requested again.
     pub fn clear_pending(&self) {
-        let mut state = self.thumbs.state.lock();
-        let State { queue, known, .. } = &mut *state;
-        for key in queue.drain(..) {
-            known.remove(&key);
+        for pool in [&self.thumbs, &self.foreign] {
+            let mut state = pool.state.lock();
+            let State { queue, known, .. } = &mut *state;
+            for key in queue.drain(..) {
+                known.remove(&key);
+            }
         }
     }
     /// Finished images since the last call; `None` = no image available.
     pub fn poll(&self) -> Vec<(ImageKey, Option<Image>)> {
         let mut out = self.icons.take_done();
         out.append(&mut self.thumbs.take_done());
+        out.append(&mut self.foreign.take_done());
         out
     }
 }
@@ -126,6 +138,8 @@ impl Drop for ImageLoader {
     fn drop(&mut self) {
         self.icons.close();
         self.thumbs.close();
+        self.foreign.close();
+        crate::helper::shut_down();
         let start = Instant::now();
         while !self.icons.state.lock().workers.is_empty()
             && start.elapsed() < Duration::from_secs(2)

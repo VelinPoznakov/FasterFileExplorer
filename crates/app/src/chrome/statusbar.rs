@@ -5,41 +5,37 @@ use crate::Action;
 use crate::state::{App, LoadState, Pane};
 use eframe::egui::{self, Ui};
 use fx_core::format;
+use fx_core::i18n::{tr, trf, trn};
 use fx_core::view::ViewMode;
-
-pub fn plural(n: usize, one: &str, many: &str) -> String {
-    format!(
-        "{} {}",
-        format::count(n as u64),
-        if n == 1 { one } else { many }
-    )
-}
 
 fn items_text(pane: &Pane) -> String {
     match &pane.load {
-        LoadState::Loading if pane.entries.is_empty() => return "Loading...".into(),
-        LoadState::Failed(_) => return "Not available".into(),
+        LoadState::Loading if pane.entries.is_empty() => return tr("Loading...").into(),
+        LoadState::Failed(_) => return tr("Not available").into(),
         _ => {}
     }
-    let shown = pane.view.order.len();
-    let text = plural(shown, "item", "items");
+    let shown = pane.view.order.len() as u64;
     if pane.filter.is_empty() {
-        text
+        trn(shown, "{n} item", "{n} items", &[])
     } else {
-        format!("{text} found")
+        trn(shown, "{n} item found", "{n} items found", &[])
     }
 }
 
 fn selection_text(pane: &Pane) -> Option<String> {
-    let n = pane.selection.len();
+    let n = pane.selection.len() as u64;
     if n == 0 {
         return None;
     }
-    let text = plural(n, "selected", "selected");
     Some(if pane.selected_bytes > 0 {
-        format!("{text}, {}", format::size(pane.selected_bytes))
+        trn(
+            n,
+            "{n} selected, {size}",
+            "{n} selected, {size}",
+            &[("size", &format::size(pane.selected_bytes))],
+        )
     } else {
-        text
+        trn(n, "{n} selected", "{n} selected", &[])
     })
 }
 
@@ -71,7 +67,7 @@ pub fn show(ui: &mut Ui, app: &mut App) {
                     .folder()
                     .and_then(|p| app.chrome.places.drive_of(p))
                     .filter(|d| d.total > 0)
-                    .map(|d| format!("{} free", format::size(d.free)));
+                    .map(|d| trf("{size} free", &[("size", &format::size(d.free))]));
                 if let Some(free) = free.filter(|_| ui.available_width() > 300.0) {
                     ui.label(faint(&free));
                 }
@@ -80,8 +76,13 @@ pub fn show(ui: &mut Ui, app: &mut App) {
                 }
                 let running = app.ops.len();
                 if running > 0 && !app.chrome.ops_panel.is_open() {
-                    let text = plural(running, "operation running", "operations running");
-                    if widgets::chip(ui, &t, &text, "Show progress").clicked() {
+                    let text = trn(
+                        running as u64,
+                        "{n} operation running",
+                        "{n} operations running",
+                        &[],
+                    );
+                    if widgets::chip(ui, &t, &text, tr("Show progress")).clicked() {
                         app.chrome.ops_panel.set_open(true);
                     }
                 }
@@ -94,8 +95,11 @@ pub fn show(ui: &mut Ui, app: &mut App) {
                     text = format!("{text}  \u{b7}  {selected}");
                 }
                 if pane.searching {
-                    let scanned = format::count(pane.scanned);
-                    text = format!("{text}  \u{b7}  Searching, {scanned} scanned");
+                    let scanned = trf(
+                        "Searching, {n} scanned",
+                        &[("n", &format::count(pane.scanned))],
+                    );
+                    text = format!("{text}  \u{b7}  {scanned}");
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.add(egui::Label::new(faint(&text)).truncate());
@@ -120,8 +124,8 @@ fn size_slider(ui: &mut Ui, app: &mut App) {
         .show_value(false)
         .trailing_fill(true)
         .handle_shape(egui::style::HandleShape::Circle);
-    let resp = ui.add(slider).on_hover_text("Icon size");
-    resp.widget_info(|| egui::WidgetInfo::slider(true, size as f64, "Icon size"));
+    let resp = ui.add(slider).on_hover_text(tr("Icon size"));
+    resp.widget_info(|| egui::WidgetInfo::slider(true, size as f64, tr("Icon size")));
     widgets::note_focus(&resp);
     if size != at {
         app.push(Action::SetViewMode(ICON_SIZES[size]));

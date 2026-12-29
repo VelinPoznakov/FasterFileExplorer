@@ -60,12 +60,23 @@ impl Default for FolderView {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Language {
+    /// As Windows itself.
+    System,
+    English,
+    Bulgarian,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub theme: ThemeChoice,
     /// Accent colour of Windows instead of our own blue.
     pub use_system_accent: bool,
+    pub language: Language,
+    /// Look for a new version once a day and install it at the next start.
+    pub auto_update: bool,
     pub start_with: StartWith,
     pub show_hidden: bool,
     pub show_system: bool,
@@ -102,6 +113,8 @@ impl Default for Settings {
         Self {
             theme: ThemeChoice::System,
             use_system_accent: false,
+            language: Language::System,
+            auto_update: true,
             start_with: StartWith::Home,
             show_hidden: false,
             show_system: false,

@@ -1103,7 +1103,7 @@ fn properties_show_facts_without_moving_and_rename() {
     let ok = ui.get_by_label("OK").rect();
     assert!(ui.get_by_label("OK").is_focused());
     wait_ui(&mut ui, "sizes", |ui| {
-        ui.query_by_label("Contains: 1 files, 0 folders").is_some()
+        ui.query_by_label("Contains: 1 file, 0 folders").is_some()
             && ui.query_by_label("Size: 5 bytes (5 bytes)").is_some()
             && ui.query_by_label_contains("Calculating").is_none()
     });

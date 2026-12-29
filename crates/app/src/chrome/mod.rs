@@ -9,9 +9,11 @@ mod address;
 mod bulk;
 mod conflicts;
 mod dialogs;
+mod explorer_entry;
 mod fonts;
 mod icons;
 mod keys;
+mod language;
 mod menu;
 mod motion;
 mod nav;
@@ -21,6 +23,7 @@ mod places;
 mod properties;
 mod remember;
 mod search;
+mod settings_page;
 mod sidebar;
 mod sidepane;
 mod start;
@@ -31,9 +34,11 @@ mod theme;
 mod toasts;
 mod toolbar;
 mod tree;
+mod updates;
 mod widgets;
 mod worker;
 
+pub use language::apply as set_language;
 pub use startup::{before_exit, initial_locations};
 pub use theme::Theme;
 // Also used by the file panes.
@@ -46,6 +51,7 @@ use crate::{Action, panes};
 use dialogs::Dialog;
 use eframe::egui::{self, ViewportCommand};
 use fx_core::Location;
+use fx_core::i18n::{tr_msg, trf};
 use fx_core::location::{is_same_or_inside, same_path};
 use fx_core::settings::{Settings, SidePane};
 use std::path::{Path, PathBuf};
@@ -88,6 +94,7 @@ pub struct ChromeState {
     ops_panel: ops_panel::OpsPanel,
     keys: keys::Keys,
     geometry: startup::Geometry,
+    updates: updates::Updates,
     /// There is something to paste (checked once per frame).
     can_paste: bool,
     /// Shell calls whose only result is an error or a short confirmation.
@@ -146,6 +153,7 @@ impl ChromeState {
             ops_panel: Default::default(),
             keys: Default::default(),
             geometry: startup::Geometry::from_settings(settings),
+            updates: Default::default(),
             can_paste: false,
             calls: Vec::new(),
             pin_job: None,
@@ -238,6 +246,7 @@ pub fn pump(ctx: &egui::Context, app: &mut App) {
         crate::native::color_title_bar(app.hwnd, t.sidebar, t.text, t.line);
     }
     app.chrome.geometry.update(ctx);
+    updates::pump(ctx, app);
     system_changes(ctx, app);
     app.chrome.can_paste = panes::can_paste(app);
     if app.chrome.places.pump(ctx) {
@@ -389,9 +398,14 @@ fn note_location(app: &mut App) {
 
 fn save_when_dirty(ctx: &egui::Context, app: &mut App) {
     if let Some(Err(e)) = take(&mut app.chrome.save_job) {
-        app.chrome
-            .toasts
-            .add(format!("Could not save settings: {e}"), true, None);
+        app.chrome.toasts.add(
+            trf(
+                "Could not save settings: {error}",
+                &[("error", &tr_msg(&e))],
+            ),
+            true,
+            None,
+        );
     }
     notice_changes(app);
     if !app.chrome.settings_dirty || app.chrome.save_job.is_some() {
@@ -645,7 +659,7 @@ fn eject(ctx: &egui::Context, app: &mut App, root: PathBuf) {
     app.chrome.side = Default::default();
     app.chrome.sidebar.collapse(&root);
     panes::release_drive(app, &root);
-    let done = format!("{} can be removed now", root.display());
+    let done = trf("{drive} can be removed now", &[("drive", &root.display())]);
     let job = Job::spawn(ctx, "eject", move |_| {
         // The current directory of a process counts as an open folder as well.
         if std::env::current_dir().is_ok_and(|dir| is_same_or_inside(&dir, &root)) {
@@ -680,6 +694,6 @@ fn new_window(ctx: &egui::Context, app: &mut App) {
             .arg(address)
             .spawn()
             .map(drop)
-            .map_err(|e| format!("Could not open a new window: {e}"))
+            .map_err(|e| trf("Could not open a new window: {error}", &[("error", &e)]))
     });
 }
