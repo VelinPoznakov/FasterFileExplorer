@@ -542,7 +542,13 @@ fn an_unfinished_copy_has_no_final_name() {
     fs::create_dir_all(d.join("t")).unwrap();
     let data = vec![0xAB; if elsewhere() { 80 << 20 } else { 500 << 20 }];
     fs::write(d.join("s/big.bin"), &data).unwrap();
-    // Nothing at all is there when it is killed just as it gives up the fast way, which it does on a busy drive.
+    // An empty file is only the probe for two folders being the same one; the copy has its full length from the beginning.
+    let begun = || {
+        names(&d.join("t"))
+            .iter()
+            .any(|name| fs::metadata(d.join("t").join(name)).is_ok_and(|m| m.len() > 0))
+    };
+    // Again if it gives up the fast way at that very moment: then there is nothing at all.
     let interrupted = || {
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "ops::safety_tests::copy_process"])
@@ -551,7 +557,7 @@ fn an_unfinished_copy_has_no_final_name() {
             .spawn()
             .unwrap();
         let start = Instant::now();
-        while names(&d.join("t")).is_empty() && start.elapsed() < PATIENCE {
+        while !begun() && start.elapsed() < PATIENCE {
             std::thread::sleep(Duration::from_millis(1));
         }
         std::thread::sleep(Duration::from_millis(30));
@@ -561,6 +567,7 @@ fn an_unfinished_copy_has_no_final_name() {
     };
     let left = (0..10)
         .map(|_| interrupted())
+        .inspect(|left| println!("left: {left:?}"))
         .find(|left| !left.is_empty())
         .unwrap_or_default();
     if left == ["big.bin"] {
