@@ -171,6 +171,11 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.frame(ui);
     }
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if ctx.input(|i| i.viewport().minimized) == Some(true) {
+            self.frame_unseen(ctx);
+        }
+    }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.shutdown();
     }
@@ -195,6 +200,13 @@ impl App {
         panes::drag_overlay(ui, self);
         chrome::overlays(ui, self);
         self.dispatch(ui.ctx());
+    }
+
+    /// What goes on while the window is minimised: operations are completed, and those that wait for them begin. Messages are
+    /// shown when it is back.
+    pub fn frame_unseen(&mut self, ctx: &egui::Context) {
+        panes::pump_operations(ctx, self);
+        chrome::taskbar::pump(self);
     }
 
     /// Collect results of background work.

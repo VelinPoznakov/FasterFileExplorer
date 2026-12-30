@@ -776,6 +776,46 @@ fn the_next_operation_waits_until_the_previous_one_is_recorded() {
     assert_eq!(*seen.lock(), [rename("other"), rename("b")]);
 }
 
+/// Nothing is drawn then, but the work goes on.
+#[test]
+fn operations_are_completed_while_the_window_is_minimised() {
+    let mut t = T::new();
+    let (seen, tx) = slow_engine(&mut t);
+    let dir = t.pane().location().folder().unwrap().to_path_buf();
+    let rename = |from: &str, to: &str| OpRequest::Rename {
+        renames: vec![(dir.join(from), to.into())],
+    };
+    let (label, request) = ("Rename".into(), rename("a", "b"));
+    t.act(Action::RunOp { label, request });
+    let record = OpRecord::Renamed {
+        from: dir.join("a"),
+        to: dir.join("b"),
+    };
+    let outcome = OpOutcome {
+        records: vec![record],
+        ..Default::default()
+    };
+    tx.send(outcome).unwrap();
+    let ctx = t.h.ctx.clone();
+    let app = t.app();
+    app.frame_unseen(&ctx);
+    assert!(app.ops.is_empty() && app.undo.undo_id().is_some());
+    // Begun before the first one is recorded for undo, so it has to wait for that, which happens in the background.
+    let inner = Default::default();
+    super::ops::start(app, "Rename".into(), rename("b", "c"), inner);
+    let begin = std::time::Instant::now();
+    while seen.lock().len() < 2 {
+        assert!(begin.elapsed().as_secs() < 20, "still waiting");
+        app.frame_unseen(&ctx);
+        std::thread::sleep(std::time::Duration::from_millis(3));
+    }
+    // The message is not over before anybody could read it.
+    assert!(matches!(
+        app.actions.as_slice(),
+        [Action::OpFinished { .. }]
+    ));
+}
+
 #[test]
 fn acting_before_anything_is_listed_says_so_and_keeps_everything_selected() {
     let mut t = T::new();

@@ -14,6 +14,7 @@ pub mod ops;
 pub mod places;
 pub mod register;
 pub mod system;
+pub mod taskbar;
 pub mod thumbnail;
 mod util;
 

@@ -213,6 +213,8 @@ pub struct PanesState {
     /// Columns that only exist in search results and the Recycle Bin.
     folder_width: f32,
     deleted_width: f32,
+    /// An operation has reported errors since the user was last called.
+    pub(crate) trouble: bool,
 }
 
 /// Remove what is left of earlier sessions, and tell the user about files of theirs among it.
@@ -270,6 +272,7 @@ impl PanesState {
             split: 0.5,
             folder_width: 260.0,
             deleted_width: 150.0,
+            trouble: false,
         }
     }
     /// Share of the left one of two panes.
@@ -403,14 +406,19 @@ pub fn pump(ctx: &egui::Context, app: &mut App) {
     if hold {
         ctx.request_repaint();
     } else {
-        run_continuations(ctx, app);
-        ops::pump(ctx, app);
-        undoing::pump(app);
+        pump_operations(ctx, app);
     }
     dnd::begin_frame(ctx, app);
     transfer::pump(app);
     app.panes.sizes.poll();
     sync::pump(ctx, app, hold);
+}
+
+/// Also while the window is minimised, when nothing else of this module runs.
+pub fn pump_operations(ctx: &egui::Context, app: &mut App) {
+    run_continuations(ctx, app);
+    ops::pump(ctx, app);
+    undoing::pump(app);
 }
 
 fn run_continuations(ctx: &egui::Context, app: &mut App) {

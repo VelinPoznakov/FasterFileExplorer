@@ -269,6 +269,7 @@ fn finish(app: &mut App, op: RunningOp, outcome: OpOutcome) {
     for pane in app.tabs.iter_mut().flat_map(|t| &mut t.panes) {
         rename::settle(pane);
     }
+    app.panes.trouble |= !outcome.errors.is_empty();
     let failed = !outcome.errors.is_empty() || outcome.aborted;
     if let Some(pane) = inner
         .pane
