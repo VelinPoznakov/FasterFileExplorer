@@ -172,9 +172,10 @@ fn agree(wanted: DropAction, permitted: NSDragOperation) -> (DropAction, NSDragO
         DropAction::Link => &[(DropAction::Link, NSDragOperation::Link)],
         DropAction::Move => &[
             (DropAction::Move, NSDragOperation::Move),
+            // Before `Generic`, which many programs permit that only want to give a copy away.
+            (DropAction::Copy, NSDragOperation::Copy),
             // This is all that is left while Command is held.
             (DropAction::Move, NSDragOperation::Generic),
-            (DropAction::Copy, NSDragOperation::Copy),
         ],
     };
     let possible = candidates.iter().find(|c| permitted.contains(c.1));
@@ -309,6 +310,9 @@ mod tests {
         let of = |wanted, permitted| agree(wanted, permitted).0;
         assert_eq!(of(Move, NSDragOperation::Generic), Move);
         assert_eq!(of(Move, NSDragOperation::Copy), Copy);
+        let no_move = NSDragOperation::Copy | NSDragOperation::Generic | NSDragOperation::Link;
+        assert_eq!(of(Move, no_move), Copy);
+        assert_eq!(of(Move, no_move | NSDragOperation::Move), Move);
         assert_eq!(of(Copy, NSDragOperation::Move), None);
         assert_eq!(of(Link, NSDragOperation::Copy), None);
     }

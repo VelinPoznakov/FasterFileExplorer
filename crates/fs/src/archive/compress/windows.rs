@@ -35,6 +35,11 @@ impl Details {
         Ok(Self(()))
     }
 
+    /// Not looked at here.
+    pub fn is_current(&self, _: &File) -> io::Result<bool> {
+        Ok(true)
+    }
+
     /// Something to be stored next to the item.
     pub fn companion(&mut self) -> Option<Vec<u8>> {
         None

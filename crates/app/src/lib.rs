@@ -198,9 +198,13 @@ impl eframe::App for App {
         self.frame(ui);
     }
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if ctx.input(|i| i.viewport().minimized) == Some(true) {
+        // `ui` is not called then, and on macOS neither while other windows cover this one or the program is hidden.
+        if ctx.input(|i| i.viewport().visible()) == Some(false) {
             self.frame_unseen(ctx);
         }
+        // Without an answer, eframe closes the window.
+        #[cfg(target_os = "macos")]
+        chrome::close_request(ctx, self);
     }
     #[cfg(target_os = "macos")]
     fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
@@ -234,7 +238,7 @@ impl App {
         native::set_busy(chrome::is_working(self));
     }
 
-    /// What goes on while the window is minimised: operations are completed, and those that wait for them begin. Messages are
+    /// What goes on while the window cannot be seen: operations are completed, and those that wait for them begin. Messages are
     /// shown when it is back.
     pub fn frame_unseen(&mut self, ctx: &egui::Context) {
         panes::pump_operations(ctx, self);

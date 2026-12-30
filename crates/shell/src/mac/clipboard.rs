@@ -14,7 +14,7 @@ use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
-/// Clipboard state (`changeCount`) of the last cut that we put there or handed out.
+/// Clipboard state (`changeCount`) of the last cut that was handed out.
 static CUT: Mutex<Option<isize>> = Mutex::new(None);
 /// Whether there were files in this state of the clipboard: the interface asks in every frame.
 static FILES: Mutex<Option<(isize, bool)>> = Mutex::new(None);
@@ -37,12 +37,8 @@ fn general() -> Retained<NSPasteboard> {
 
 /// UI-THREAD. Put files on the clipboard so that the Finder and other apps can paste them, also after we have ended.
 pub fn set_files(paths: &[PathBuf], cut: bool) -> Result<(), String> {
-    autoreleasepool(|_| {
-        let board = general();
-        put_files(&board, paths, cut)?;
-        *CUT.lock() = cut.then(|| board.changeCount());
-        Ok(())
-    })
+    // Not remembered in `CUT`: an earlier cut may still be on its way, and its end must not take this one away.
+    autoreleasepool(|_| put_files(&general(), paths, cut))
 }
 
 /// How other programs get a file.
@@ -73,16 +69,17 @@ fn put_files(board: &NSPasteboard, paths: &[PathBuf], cut: bool) -> Result<(), S
 
 /// UI-THREAD. Files on the clipboard, from any app.
 pub fn get_files() -> Option<FileClip> {
-    autoreleasepool(|_| {
-        let board = general();
-        let count = board.changeCount();
-        let clip = take_files(&board)?;
-        // Of something that was put there while we were reading, `finish_cut` must not take anything away.
-        if clip.cut {
-            *CUT.lock() = Some(count);
-        }
-        Some(clip)
-    })
+    autoreleasepool(|_| hand_out(&general()))
+}
+
+fn hand_out(board: &NSPasteboard) -> Option<FileClip> {
+    let count = board.changeCount();
+    let clip = take_files(board)?;
+    // Of something that was put there while we were reading, `finish_cut` must not take anything away.
+    if clip.cut {
+        *CUT.lock() = Some(count);
+    }
+    Some(clip)
 }
 
 pub(super) fn take_files(board: &NSPasteboard) -> Option<FileClip> {
@@ -145,12 +142,12 @@ pub fn has_files() -> bool {
 
 /// UI-THREAD. After a cut+paste completed: clear the clipboard if it still holds that cut.
 pub fn finish_cut() {
-    let Some(cut) = CUT.lock().take() else { return };
-    autoreleasepool(|_| clear_if(&general(), cut));
+    autoreleasepool(|_| clear_cut(&general()));
 }
 
-fn clear_if(board: &NSPasteboard, state: isize) {
-    if board.changeCount() == state {
+fn clear_cut(board: &NSPasteboard) {
+    let cut = CUT.lock().take();
+    if cut == Some(board.changeCount()) {
         board.clearContents();
     }
 }
@@ -293,14 +290,16 @@ mod tests {
     fn a_finished_cut_clears_only_itself() {
         let board = Board::new();
         let paths = [PathBuf::from("/tmp/a")];
-        put_files(&board.0, &paths, true).unwrap();
-        let cut = board.0.changeCount();
-        // Somebody copies something else in the meantime.
-        put_files(&board.0, &paths, false).unwrap();
-        clear_if(&board.0, cut);
-        assert_eq!(board.files(), clip(&paths, false));
-        put_files(&board.0, &paths, true).unwrap();
-        clear_if(&board.0, board.0.changeCount());
+        // Something else is copied or cut in the meantime.
+        for cut in [false, true] {
+            put_files(&board.0, &paths, true).unwrap();
+            assert_eq!(hand_out(&board.0), clip(&paths, true));
+            put_files(&board.0, &paths, cut).unwrap();
+            clear_cut(&board.0);
+            assert_eq!(board.files(), clip(&paths, cut));
+        }
+        assert_eq!(hand_out(&board.0), clip(&paths, true));
+        clear_cut(&board.0);
         assert!(board.files().is_none() && !has(&board.0, file_type()));
     }
 }

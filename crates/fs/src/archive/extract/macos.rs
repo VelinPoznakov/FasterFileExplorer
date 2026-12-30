@@ -12,7 +12,8 @@ pub(super) struct Mark(Vec<u8>);
 impl Mark {
     pub fn of(zip: &Path) -> Option<Self> {
         let zip = File::open(zip).ok()?;
-        apple_double::get(&zip, QUARANTINE).ok()?.map(Self)
+        let mark = apple_double::get(&zip, QUARANTINE).ok()??;
+        Some(Self(not_approved(mark)))
     }
 
     /// Before there is any content, so that there never is a program without it. Better no file than one that seems safe.
@@ -28,6 +29,21 @@ impl Mark {
 
     /// When all the content is there.
     pub fn complete(&self, _: &Path) {}
+}
+
+/// That the user agreed to open the archive does not mean that they agree to run what is in it. The flags come first, in
+/// hexadecimal digits.
+fn not_approved(mut mark: Vec<u8>) -> Vec<u8> {
+    const APPROVED: u32 = 0x40;
+    let end = mark.iter().position(|b| *b == b';').unwrap_or(mark.len());
+    let digits = std::str::from_utf8(&mark[..end]).ok();
+    if let Some(flags) = digits.and_then(|d| u32::from_str_radix(d, 16).ok())
+        && flags & APPROVED != 0
+    {
+        let flags = format!("{:04x}", flags & !APPROVED);
+        mark.splice(..end, flags.into_bytes());
+    }
+    mark
 }
 
 /// Folders are marked, too: a program is one.
