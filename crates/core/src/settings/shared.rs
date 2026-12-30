@@ -12,8 +12,11 @@ use std::time::{Duration, Instant};
 
 /// How long another program (virus scanner, backup) may keep the file to itself.
 const PATIENCE: Duration = Duration::from_millis(400);
-/// How long another window may take to save.
+/// How long to try when the lock cannot be made, for whatever reason.
 const TURN: Duration = Duration::from_secs(2);
+/// How long other windows may take to save. On a slow drive several of them need more than a moment. A window that has
+/// crashed holds nobody up, as the system then removes its lock.
+const OTHERS: Duration = Duration::from_secs(15);
 
 /// State of the settings when this window last agreed with the file; shared by all copies, so that a copy can be saved on
 /// a worker. Empty for settings that were never loaded: they simply replace the file.
@@ -54,18 +57,31 @@ pub(super) fn read(file: &Path) -> io::Result<Option<Vec<u8>>> {
     }
 }
 
-/// Keeps other windows from saving between our reading and writing. Without it after a while: saving matters more.
+/// Keeps other windows from saving between our reading and writing. Without it after a while: saving matters more. Too early
+/// would be a loss, though, since the other window then writes over what we have saved.
 pub(super) fn take_turn(file: &Path) -> Option<File> {
     let lock = with_suffix(file, ".lock");
     let begin = Instant::now();
-    while begin.elapsed() < TURN {
+    // While a lock is being removed the system says "denied" for a moment, so only that alone for a while counts.
+    let mut denied = begin;
+    loop {
         match exclusive(&lock) {
             Ok(turn) => return Some(turn),
             Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
-            Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) if is_taken(&e) => denied = Instant::now(),
+            Err(_) => {}
         }
+        if denied.elapsed() >= TURN || begin.elapsed() >= OTHERS {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
-    None
+}
+
+/// Another window has the lock.
+fn is_taken(e: &io::Error) -> bool {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    cfg!(windows) && e.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
 }
 
 #[cfg(windows)]
@@ -341,6 +357,31 @@ mod tests {
         });
         assert_eq!(text(&Settings::load(&file).pinned), "pq");
         release.join().unwrap();
+    }
+
+    /// The drive is slow or busy: it takes the other window seconds to save.
+    #[cfg(windows)]
+    #[test]
+    fn a_slow_window_is_waited_for() {
+        let (_dir, file) = start(Settings::default());
+        let mut mine = Settings::load(&file);
+        let turn = take_turn(&file).unwrap();
+        let before = read(&file).unwrap().and_then(|b| parse(&b)).unwrap();
+        let slow = std::thread::spawn({
+            let file = file.clone();
+            move || {
+                std::thread::sleep(TURN + Duration::from_millis(700));
+                let mut fields = before;
+                fields.insert("pinned".into(), serde_json::json!([r"C:\a"]));
+                std::fs::write(&file, serde_json::to_vec(&fields).unwrap()).unwrap();
+                drop(turn);
+            }
+        });
+        mine.pinned.push(r"C:\b".into());
+        mine.save(&file).unwrap();
+        slow.join().unwrap();
+        let both = Settings::load(&file).pinned;
+        assert_eq!(text(&both), "ab");
     }
 
     #[test]
