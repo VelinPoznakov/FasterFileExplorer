@@ -10,9 +10,9 @@ mod system;
 
 pub(super) use system::Temporary;
 
-// The names are those of the copy engine (`fx_shell::ops::held`), so that each cleans up after the other: computer, process
-// number, process start, running number. The two must stay the same. This engine counts from far above, so that the names
-// of one process never meet.
+// Computer, process number, process start, running number. On Windows the names are those of the copy engine
+// (`fx_shell::ops::held`), so that each cleans up after the other. The two must stay the same. This engine counts from far
+// above, so that the names of one process never meet.
 const PREFIX: &str = "~copy-";
 const SUFFIX: &str = ".tmp";
 const FIRST_NUMBER: u64 = 1 << 32;

@@ -233,8 +233,8 @@ const ALL: [&str; 7] = [
 enum Times {
     Exact,
     Seconds,
-    /// `ditto` does not set those of folders.
-    SecondsOfFiles,
+    /// `ditto` reads only the old field, which has steps of two seconds, and does not set those of folders.
+    Ditto,
 }
 
 fn assert_same(one: &Path, other: &Path, times: Times) {
@@ -247,7 +247,8 @@ fn assert_same(one: &Path, other: &Path, times: Times) {
             // Other programs store whole seconds.
             let modified = match times {
                 Times::Exact => entry.modified,
-                Times::SecondsOfFiles if entry.is_dir() => 0,
+                Times::Ditto if entry.is_dir() => 0,
+                Times::Ditto => entry.modified / 20_000_000,
                 _ => entry.modified / 10_000_000,
             };
             (mode(&path), names.map(|n| get(&path, n)), modified)
@@ -299,7 +300,7 @@ fn programs_of_the_system_read_our_archives() {
     );
     run_in(t.path(), "/usr/bin/unzip", &["-tq", "a.zip"]);
     run_in(t.path(), "/usr/bin/ditto", &["-x", "-k", "a.zip", "ditto"]);
-    assert_same(&src, &t.path().join("ditto/src"), Times::SecondsOfFiles);
+    assert_same(&src, &t.path().join("ditto/src"), Times::Ditto);
     run_in(t.path(), "/usr/bin/unzip", &["-q", "a.zip", "-d", "unzip"]);
     assert_eq!(tree(&t.path().join("unzip/src")), tree(&src));
     for item in ALL {

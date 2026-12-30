@@ -111,9 +111,16 @@ fn names(file: &File) -> io::Result<Vec<CString>> {
         let length = unsafe { libc::flistxattr(file.as_raw_fd(), buffer, size, 0) };
         usize::try_from(length).map_err(|_| io::Error::last_os_error())
     };
+    let none = |e: &io::Error| {
+        // The last two are what the system says on disks as described at `is_storage`: about the files there, and about
+        // others if theirs is not what it should be.
+        matches!(
+            e.raw_os_error(),
+            Some(libc::ENOTSUP | libc::EPERM | libc::ENOATTR)
+        )
+    };
     let size = match list(std::ptr::null_mut(), 0) {
-        // The second one is what the system says about the files described at `is_storage`.
-        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::EPERM)) => 0,
+        Err(e) if none(&e) => 0,
         size => size?,
     };
     if size == 0 {
