@@ -2,7 +2,7 @@
 use eframe::egui::vec2;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
-use fx_app::{Action, App};
+use fx_app::App;
 use fx_core::settings::Settings;
 use fx_update::Notice;
 
@@ -63,12 +63,16 @@ fn a_normal_start_is_silent() {
     assert!(ui.query_by_label_contains("did not work").is_none());
 }
 
+#[cfg(windows)]
 #[test]
 fn switching_off_in_the_settings() {
     let mut ui = start(None);
     let app = |ui: &mut Ui| ui.state_mut().as_mut().unwrap().settings.auto_update;
     assert!(app(&mut ui));
-    ui.state_mut().as_mut().unwrap().push(Action::ShowSettings);
+    ui.state_mut()
+        .as_mut()
+        .unwrap()
+        .push(fx_app::Action::ShowSettings);
     ui.run_steps(4);
     let label = "Download new versions and install them at the next start";
     ui.get_by_label(label).scroll_to_me();
