@@ -142,24 +142,8 @@ fn bench_archive() {
     use crate::archive;
     use std::path::PathBuf;
     use std::sync::Arc;
-    let t = tempfile::tempdir().unwrap();
-    let src = t.path().join("src");
     let words = ["alpha ", "beta ", "gamma\n", "delta ", "epsilon ", "zeta\n"];
     let mut state = 1usize;
-    for i in 0..3_000 {
-        let dir = src.join(format!("{}", i % 30));
-        fs::create_dir_all(&dir).unwrap();
-        let mut text = String::new();
-        while text.len() < 50_000 {
-            state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1);
-            text.push_str(words[(state >> 33) % words.len()]);
-        }
-        fs::write(dir.join(format!("{i}.txt")), text).unwrap();
-    }
-    println!("archive of 3 000 text files, 150 MB");
-    let zip = t.path().join("a.zip");
     let wake: fx_core::ops::Wake = Arc::new(|| {});
     let time = |what: &str, f: &dyn Fn() -> fx_core::ops::OpHandle| {
         let start = Instant::now();
@@ -170,14 +154,32 @@ fn bench_archive() {
             start.elapsed().as_secs_f64() * 1000.0
         );
     };
-    let sources: Vec<PathBuf> = vec![src];
-    // The first access to new files includes the virus scanner.
-    for run in ["compress, first time", "compress, again"] {
-        time(run, &|| {
-            archive::start_compress(sources.clone(), zip.clone(), wake.clone())
+    for (files, folders, size) in [(3_000, 30, 50_000), (10_000, 100, 4_000)] {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("src");
+        for i in 0..files {
+            let dir = src.join(format!("{}", i % folders));
+            fs::create_dir_all(&dir).unwrap();
+            let mut text = String::new();
+            while text.len() < size {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                text.push_str(words[(state >> 33) % words.len()]);
+            }
+            fs::write(dir.join(format!("{i}.txt")), text).unwrap();
+        }
+        println!("archive of {files} text files of {} KB", size / 1000);
+        let zip = t.path().join("a.zip");
+        let sources: Vec<PathBuf> = vec![src];
+        // The first access to new files includes the virus scanner.
+        for run in ["compress, first time", "compress, again"] {
+            time(run, &|| {
+                archive::start_compress(sources.clone(), zip.clone(), wake.clone())
+            });
+        }
+        time("extract", &|| {
+            archive::start_extract(zip.clone(), t.path().join("out"), None, wake.clone())
         });
     }
-    time("extract", &|| {
-        archive::start_extract(zip.clone(), t.path().join("out"), None, wake.clone())
-    });
 }

@@ -5,8 +5,9 @@ use std::sync::Arc;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileClip {
     pub paths: Vec<PathBuf>,
-    /// Cut (move on paste) rather than copy.
-    pub cut: bool,
+    /// Cut (move on paste) rather than copied: the state of the clipboard (`sequence`) that `finish_cut` has to be told
+    /// afterwards.
+    pub cut: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

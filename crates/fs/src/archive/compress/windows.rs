@@ -5,6 +5,7 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
+use std::time::SystemTime;
 use windows::Win32::Storage::FileSystem::FILE_FLAG_SEQUENTIAL_SCAN;
 use zip::System;
 use zip::result::ZipResult;
@@ -22,22 +23,27 @@ pub(super) fn belongs_to_another(_: &Path) -> bool {
     false
 }
 
-/// What only the item itself can tell: nothing that the listing of its folder does not say.
+/// What only the item itself can tell.
 #[derive(Default)]
-pub(super) struct Details(());
+pub(super) struct Details {
+    /// Size and time of the last change.
+    state: Option<(u64, SystemTime)>,
+}
 
 impl Details {
-    pub fn of(_: &File) -> io::Result<Self> {
-        Ok(Self(()))
+    pub fn of(item: &File) -> io::Result<Self> {
+        let state = Some(state(item)?);
+        Ok(Self { state })
     }
 
+    /// The listing of its folder says everything about it.
     pub fn of_dir(_: &Path) -> io::Result<Self> {
-        Ok(Self(()))
+        Ok(Self::default())
     }
 
-    /// Not looked at here.
-    pub fn is_current(&self, _: &File) -> io::Result<bool> {
-        Ok(true)
+    /// Whether the item is still as it was. If not, what has been read may be a mixture that never existed.
+    pub fn is_current(&self, item: &File) -> io::Result<bool> {
+        Ok(self.state == Some(state(item)?))
     }
 
     /// Something to be stored next to the item.
@@ -51,6 +57,13 @@ impl Details {
             .system(System::Dos)
             .external_attributes(source.attrs & kept)
     }
+}
+
+/// Not the "change time": it also moves when only the attributes, the name or a stream change, which virus scanners and
+/// programs for synchronisation do to files that others are reading.
+fn state(item: &File) -> io::Result<(u64, SystemTime)> {
+    let metadata = item.metadata()?;
+    Ok((metadata.len(), metadata.modified()?))
 }
 
 /// Times that other programs understand better than the exact ones.

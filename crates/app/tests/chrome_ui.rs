@@ -1486,6 +1486,11 @@ fn about_names_product_license_and_home() {
         )
         .is_some()
     );
+    let libraries = "Libraries and fonts inside, and their licenses";
+    assert!(
+        ui.query_by_role_and_label(Role::Link, libraries).is_some(),
+        "what the licenses of others ask for"
+    );
     assert!(ui.get_by_label("Close").is_focused());
 }
 

@@ -14,8 +14,6 @@ use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
-/// Clipboard state (`changeCount`) of the last cut that was handed out.
-static CUT: Mutex<Option<isize>> = Mutex::new(None);
 /// Whether there were files in this state of the clipboard: the interface asks in every frame.
 static FILES: Mutex<Option<(isize, bool)>> = Mutex::new(None);
 
@@ -37,7 +35,6 @@ fn general() -> Retained<NSPasteboard> {
 
 /// UI-THREAD. Put files on the clipboard so that the Finder and other apps can paste them, also after we have ended.
 pub fn set_files(paths: &[PathBuf], cut: bool) -> Result<(), String> {
-    // Not remembered in `CUT`: an earlier cut may still be on its way, and its end must not take this one away.
     autoreleasepool(|_| put_files(&general(), paths, cut))
 }
 
@@ -69,20 +66,12 @@ fn put_files(board: &NSPasteboard, paths: &[PathBuf], cut: bool) -> Result<(), S
 
 /// UI-THREAD. Files on the clipboard, from any app.
 pub fn get_files() -> Option<FileClip> {
-    autoreleasepool(|_| hand_out(&general()))
-}
-
-fn hand_out(board: &NSPasteboard) -> Option<FileClip> {
-    let count = board.changeCount();
-    let clip = take_files(board)?;
-    // Of something that was put there while we were reading, `finish_cut` must not take anything away.
-    if clip.cut {
-        *CUT.lock() = Some(count);
-    }
-    Some(clip)
+    autoreleasepool(|_| take_files(&general()))
 }
 
 pub(super) fn take_files(board: &NSPasteboard) -> Option<FileClip> {
+    // Before anything is read: of something that is put there meanwhile, `finish_cut` must not take anything away.
+    let state = state_of(board);
     let classes = NSArray::from_slice(&[NSURL::class()]);
     // SAFETY: a constant of the system.
     let only_files = unsafe { NSPasteboardURLReadingFileURLsOnlyKey };
@@ -102,7 +91,7 @@ pub(super) fn take_files(board: &NSPasteboard) -> Option<FileClip> {
         // Without the slash at the end of folders.
         .map(|p| p.components().collect())
         .collect();
-    let cut = has(board, cut_type());
+    let cut = has(board, cut_type()).then_some(state);
     (!paths.is_empty()).then_some(FileClip { paths, cut })
 }
 
@@ -140,21 +129,25 @@ pub fn has_files() -> bool {
     })
 }
 
-/// UI-THREAD. After a cut+paste completed: clear the clipboard if it still holds that cut.
-pub fn finish_cut() {
-    autoreleasepool(|_| clear_cut(&general()));
+/// UI-THREAD. After a cut+paste completed: clear the clipboard if it still holds that cut (`FileClip::cut`), and not
+/// something that was cut or copied while the files were being moved.
+pub fn finish_cut(cut: u32) {
+    autoreleasepool(|_| clear_cut(&general(), cut));
 }
 
-fn clear_cut(board: &NSPasteboard) {
-    let cut = CUT.lock().take();
-    if cut == Some(board.changeCount()) {
+fn clear_cut(board: &NSPasteboard, cut: u32) {
+    if state_of(board) == cut {
         board.clearContents();
     }
 }
 
 /// Changes whenever anybody modifies the clipboard.
 pub fn sequence() -> u32 {
-    autoreleasepool(|_| general().changeCount() as u32)
+    autoreleasepool(|_| state_of(&general()))
+}
+
+fn state_of(board: &NSPasteboard) -> u32 {
+    board.changeCount() as u32
 }
 
 pub fn set_text(text: &str) -> Result<(), String> {
@@ -196,8 +189,10 @@ mod tests {
         }
     }
 
-    fn clip(paths: &[PathBuf], cut: bool) -> Option<FileClip> {
+    /// What has just been put there.
+    fn clip(board: &Board, paths: &[PathBuf], cut: bool) -> Option<FileClip> {
         let paths = paths.to_vec();
+        let cut = cut.then(|| state_of(&board.0));
         Some(FileClip { paths, cut })
     }
 
@@ -232,7 +227,7 @@ mod tests {
         for cut in [false, true, false] {
             put_files(&board.0, &paths, cut).unwrap();
             assert!(has(&board.0, file_type()));
-            assert_eq!(board.files(), clip(&paths, cut));
+            assert_eq!(board.files(), clip(&board, &paths, cut));
         }
         // What other programs find there.
         let items = board.0.pasteboardItems().unwrap();
@@ -266,7 +261,10 @@ mod tests {
         let urls = NSArray::from_retained_slice(&[by_number(&file), by_number(&folder)]);
         board.0.clearContents();
         assert!(board.0.writeObjects(&urls));
-        assert_eq!(board.files(), clip(&[file.clone(), folder.clone()], false));
+        assert_eq!(
+            board.files(),
+            clip(&board, &[file.clone(), folder.clone()], false)
+        );
         // One that is gone is not left out silently.
         std::fs::remove_file(&file).unwrap();
         let found = board.files().unwrap().paths;
@@ -293,13 +291,15 @@ mod tests {
         // Something else is copied or cut in the meantime.
         for cut in [false, true] {
             put_files(&board.0, &paths, true).unwrap();
-            assert_eq!(hand_out(&board.0), clip(&paths, true));
+            let first = board.files().unwrap().cut.unwrap();
             put_files(&board.0, &paths, cut).unwrap();
-            clear_cut(&board.0);
-            assert_eq!(board.files(), clip(&paths, cut));
+            // Also if the second one has been pasted already.
+            assert_eq!(board.files(), clip(&board, &paths, cut));
+            clear_cut(&board.0, first);
+            assert_eq!(board.files(), clip(&board, &paths, cut));
         }
-        assert_eq!(hand_out(&board.0), clip(&paths, true));
-        clear_cut(&board.0);
+        let second = board.files().unwrap().cut.unwrap();
+        clear_cut(&board.0, second);
         assert!(board.files().is_none() && !has(&board.0, file_type()));
     }
 }

@@ -55,8 +55,8 @@ pub struct OpInner {
     pub(super) pane: Option<u64>,
     /// Start renaming the new item.
     pub(super) rename: bool,
-    /// Paste of a cut: clear the clipboard afterwards.
-    pub(super) cut: bool,
+    /// Paste of a cut (`FileClip::cut`): take it off the clipboard afterwards.
+    pub(super) cut: Option<u32>,
     pub(super) then: Option<Finish>,
     /// What an undo or redo was asked to do.
     pub(super) entry: Option<UndoEntry>,
@@ -261,9 +261,10 @@ fn finish(app: &mut App, op: RunningOp, outcome: OpOutcome) {
     if !outcome.records.is_empty() {
         undoing::stamp(app, new);
     }
-    if inner.cut && !outcome.records.is_empty() {
-        fx_shell::clipboard::finish_cut();
-        app.panes.cut = None;
+    if let Some(cut) = inner.cut
+        && !outcome.records.is_empty()
+    {
+        super::transfer::finish_cut(app, cut);
     }
     touch(app, &outcome);
     for pane in app.tabs.iter_mut().flat_map(|t| &mut t.panes) {
