@@ -262,11 +262,10 @@ impl Places {
 
     /// Name of a location on the screen: that of a drive as in the sidebar, "Data (D:)".
     pub fn name_of(&self, loc: &Location) -> String {
-        let drive = |d: &&Drive| loc.folder().is_some_and(|p| same_path(p, &d.root));
-        match self.drives.iter().find(drive) {
-            Some(d) => d.name.clone(),
-            None => loc.title(),
-        }
+        // Asked for every part of the address in every frame, and comparing paths is not free.
+        let root = loc.folder().filter(|p| p.parent().is_none());
+        let drive = root.and_then(|p| self.drives.iter().find(|d| same_path(p, &d.root)));
+        drive.map_or_else(|| loc.title(), |d| d.name.clone())
     }
 
     /// The drive a folder lives on.
