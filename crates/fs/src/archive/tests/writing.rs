@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 mod damaged;
 #[cfg(target_os = "macos")]
 mod macos;
+mod sevenzip;
 
 fn extract(zip: &Path, dest: &Path, entries: Option<&[&str]>) -> OpOutcome {
     let entries = entries.map(|e| e.iter().map(|s| s.to_string()).collect());
@@ -70,6 +71,7 @@ fn names_in_a_code_page_are_extracted() {
         &index.items,
         Some(&["При/вет.txt".into()]),
         Default::default(),
+        true,
         &|| false,
     );
     assert_eq!(

@@ -11,6 +11,9 @@ rayon.workspace = true
 memchr.workspace = true
 crossbeam-channel.workspace = true
 parking_lot.workspace = true
+# In the program because of `zip` anyway.
+crc32fast = "1"
+sevenz-rust2 = { version = "0.30", default-features = false, features = ["bzip2", "deflate", "ppmd"] }
 zip = { version = "9.10", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
@@ -20,4 +23,5 @@ windows = { version = "0.101", features = ["Win32_Foundation", "Win32_Storage_Fi
 libc = "0.2"
 
 [dev-dependencies]
+sevenz-rust2 = { version = "0.30", default-features = false, features = ["compress"] }
 tempfile.workspace = true

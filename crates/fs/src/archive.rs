@@ -1,4 +1,4 @@
-//! Browsing, extracting and creating .zip files.
+//! Browsing and extracting .zip and .7z files, and creating .zip files.
 #[cfg(target_os = "macos")]
 mod apple_double;
 mod compress;
@@ -10,6 +10,7 @@ mod index;
 mod job;
 mod output;
 mod plan;
+mod sevenzip;
 mod temporary;
 mod time;
 
@@ -39,7 +40,7 @@ pub fn list(zip: &Path, inner: &str) -> io::Result<Vec<Entry>> {
 /// On macOS only names that lead elsewhere are refused, as all others are possible there. The rights of files are kept, but
 /// never the bits that lend the rights of their owner. What is stored next to files as `__MACOSX/._name` (resource forks
 /// and extended attributes) becomes part of them again, except what would decide whether they are trusted. If that is not
-/// possible, it stays a file of its own.
+/// possible, it stays a file of its own. In a .7z file they always do.
 pub fn start_extract(
     zip: PathBuf,
     dest_dir: PathBuf,

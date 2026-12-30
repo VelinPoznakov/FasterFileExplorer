@@ -63,13 +63,8 @@ fn read_everything(zip: &Path, inner: &str, left: &mut usize) {
     }
 }
 
-/// `FX_ROUNDS` = how many files, `FX_SEED` = where to begin.
 #[test]
 fn damaged_archives_do_no_harm() {
-    let number = |name: &str, usual: usize| {
-        let set = std::env::var(name).ok();
-        set.and_then(|v| v.parse().ok()).unwrap_or(usual)
-    };
     let text = "some text that packs well ".repeat(300);
     let good = [
         zip_bytes(&[
@@ -90,12 +85,22 @@ fn damaged_archives_do_no_harm() {
         ]),
         zip_bytes(&[]),
     ];
+    do_no_harm(&good, |_, _| {});
+}
+
+/// `FX_ROUNDS` = how many files, `FX_SEED` = where to begin. `finish` gets the damaged archives and something random.
+pub(super) fn do_no_harm(good: &[Vec<u8>], finish: impl Fn(&mut Vec<u8>, usize)) {
+    let number = |name: &str, usual: usize| {
+        let set = std::env::var(name).ok();
+        set.and_then(|v| v.parse().ok()).unwrap_or(usual)
+    };
     let first = number("FX_SEED", 1);
     let (mut slowest, mut opened) = ((Duration::ZERO, 0), 0);
     for seed in first..first + number("FX_ROUNDS", 150) {
         let mut dice = Dice((seed as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         let mut data = good[dice.roll(good.len())].clone();
         dice.damage(&mut data);
+        finish(&mut data, dice.roll(1000));
         let t = tempfile::tempdir().unwrap();
         let zip = t.path().join("bad.zip");
         fs::write(&zip, &data).unwrap();

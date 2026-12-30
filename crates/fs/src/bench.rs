@@ -183,3 +183,52 @@ fn bench_archive() {
         });
     }
 }
+
+/// `FX_ARCHIVE` = which archive, `FX_DEST` = an empty folder on the disk to be measured.
+#[test]
+#[ignore = "benchmark"]
+fn bench_extract() {
+    use crate::archive;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    let path = |name| PathBuf::from(std::env::var_os(name).expect(name));
+    let (from, to) = (path("FX_ARCHIVE"), path("FX_DEST"));
+    let start = Instant::now();
+    let items = archive::list(&from, "").unwrap().len();
+    println!("{items} items listed in {:?}", start.elapsed());
+    for run in 1..=3 {
+        let dest = to.join(run.to_string());
+        let start = Instant::now();
+        let handle = archive::start_extract(from.clone(), dest.clone(), None, Arc::new(|| {}));
+        let outcome = handle.outcome.recv().unwrap();
+        println!("extracted in {:?}", start.elapsed());
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        fs::remove_dir_all(dest).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_large_directory() {
+    use crate::archive;
+    use sevenz_rust2::{ArchiveEntry, ArchiveWriter, NtTime, SourceReader};
+    let t = tempfile::tempdir().unwrap();
+    let path = t.path().join("many.7z");
+    let entry = |i: u64| ArchiveEntry {
+        last_modified_date: NtTime::new(130_000_000_000_000_000 + i),
+        has_last_modified_date: true,
+        ..ArchiveEntry::new_file(&format!("folder {}/another/file number {i}.txt", i % 300))
+    };
+    let mut writer = ArchiveWriter::create(&path).unwrap();
+    let contents = (0..100_000).map(|_| SourceReader::new(&b"text"[..]));
+    writer
+        .push_archive_entries((0..100_000).map(entry).collect(), contents.collect())
+        .unwrap();
+    writer.finish().unwrap();
+    println!("100 000 items in {} bytes", path.metadata().unwrap().len());
+    for (what, inner) in [("first look", ""), ("a folder in it", "folder 7/another")] {
+        let start = Instant::now();
+        let count = archive::list(&path, inner).unwrap().len();
+        println!("{what}: {count} entries in {:?}", start.elapsed());
+    }
+}
