@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// (moving, to another volume)
-const WAYS: [(bool, bool); 3] = [(false, false), (true, false), (true, true)];
+pub(super) const WAYS: [(bool, bool); 3] = [(false, false), (true, false), (true, true)];
 
 pub(super) fn junction(at: &Path, target: &Path) {
     assert!(tool(
@@ -36,7 +36,7 @@ fn everyone(dir: &Path) {
     ));
 }
 
-fn transfer(moving: bool, sources: &[&Path], dest: &Path) -> OpRequest {
+pub(super) fn transfer(moving: bool, sources: &[&Path], dest: &Path) -> OpRequest {
     if moving {
         mv(sources, dest, false)
     } else {
@@ -155,7 +155,7 @@ fn save_with_coarse_time(path: &Path, text: &str, step: u64) {
 }
 
 /// So that two quick changes get the same time, and one that is not a multiple of two seconds.
-fn wait_for_an_odd_second() {
+pub(super) fn wait_for_an_odd_second() {
     while std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() % 2000 / 100 != 10 {
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -220,9 +220,14 @@ fn facts_to_compare_with_do_not_fit_a_later_change() {
     let file = write(&d.join("f"), "");
     wait_for_an_odd_second();
     save_with_coarse_time(&file, "one", 1);
-    let before = held::settled(&file, held::facts(&file, false).unwrap()).unwrap();
+    let path = literal(&file).unwrap();
+    let before = held::before_copying(&path).unwrap();
+    let shown = held::settled(&path).unwrap();
     save_with_coarse_time(&file, "two", 1);
-    assert!(held::delete_unchanged(&file, &before).is_err() && read(&file) == "two");
+    for before in [&before, &shown] {
+        let gone = held::delete_unchanged(&path, before, || Ok(read(&file) == "one"));
+        assert!(gone.is_err() && read(&file) == "two");
+    }
     // Older files and those with exact times cost no time.
     let start = Instant::now();
     for time in [1_600_000_000_000, 1_600_000_000_123] {
@@ -230,7 +235,7 @@ fn facts_to_compare_with_do_not_fit_a_later_change() {
         let time = std::time::UNIX_EPOCH + Duration::from_millis(time);
         handle.set_modified(time).unwrap();
         drop(handle);
-        held::settled(&file, held::facts(&file, false).unwrap()).unwrap();
+        held::settled(&path).unwrap();
     }
     assert!(start.elapsed() < Duration::from_secs(1));
 }
@@ -324,7 +329,7 @@ fn no_temporary_name_survives_a_broken_undo() {
 
 /// Waits until a paused operation has come to its stop, however long it takes on a busy computer. False: it was finished
 /// before the pause.
-fn has_stopped(handle: &fx_core::ops::OpHandle) -> bool {
+pub(super) fn has_stopped(handle: &fx_core::ops::OpHandle) -> bool {
     let start = Instant::now();
     let control = Arc::as_ptr(&handle.control) as usize;
     loop {

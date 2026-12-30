@@ -9,6 +9,7 @@ use super::disk::{self, Trouble, Volume};
 use super::held::{self, Entry, Facts, Holds, Id, Pinned, Temporary};
 use super::large;
 use super::names::{NameSet, copy_name, free_name, taken_in};
+use super::same;
 use super::sink::Shared;
 use super::{Engine, How, Leftover, NOT_FOUND, Shown, real};
 use crate::util::{literal, plain, pump_pending};
@@ -1044,11 +1045,12 @@ impl<'a> Copying<'a> {
             folder.target.join(file.target_name()),
         );
         // Taken before the copy: whatever is written to the file from now on makes it another one.
-        let mut before = held::facts(&from, false)?;
-        if self.moving {
+        let before = if self.moving {
             // The original is deleted later only if it still looks like this.
-            before = held::settled(&from, before)?;
-        }
+            held::before_copying(&from)?
+        } else {
+            held::facts(&from, false)?
+        };
         if before.is_dir() {
             return Err(Trouble::Other(held::CHANGED.into()));
         }
@@ -1185,10 +1187,22 @@ impl<'a> Copying<'a> {
             };
             let problem = match board.hold(file.folder) {
                 Ok(()) => match self.arrived(file, before, &source, &target) {
-                    Ok(()) => held::delete_unchanged(&source, before)
-                        .inspect(|()| self.roots[file.root].shrunk.store(true, Ordering::Relaxed))
-                        .err()
-                        .map(kept),
+                    Ok(()) => {
+                        let is_copied = || {
+                            if file.is_link {
+                                Ok(disk::link_data(&target)? == disk::link_data(&source)?)
+                            } else {
+                                same::has_contents_of(&target, &source, &crew)
+                            }
+                        };
+                        held::delete_unchanged(&source, before, is_copied)
+                            .inspect(|()| {
+                                self.roots[file.root].shrunk.store(true, Ordering::Relaxed)
+                            })
+                            .err()
+                            .filter(|e| *e != Trouble::Cancelled)
+                            .map(kept)
+                    }
                     Err(problem) => Some(problem.to_owned()),
                 },
                 Err(Trouble::Reported) => None,

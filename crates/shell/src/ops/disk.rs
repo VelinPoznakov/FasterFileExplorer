@@ -48,7 +48,7 @@ use windows::Win32::System::Ioctl::{
     STORAGE_PROPERTY_ID, STORAGE_PROPERTY_QUERY, StorageAdapterProperty,
     StorageDeviceSeekPenaltyProperty,
 };
-use windows::Win32::System::WindowsProgramming::DRIVE_FIXED;
+use windows::Win32::System::WindowsProgramming::{DRIVE_FIXED, DRIVE_REMOVABLE};
 use windows::core::{BOOL, Error, HSTRING};
 
 /// Why a step did not happen.
@@ -460,9 +460,9 @@ fn delete_classic(path: &Path, file: &File) -> Step {
     })
 }
 
-/// Creates `to` as an exact copy of the link `from` (junction or symbolic link), not of what it points to.
-pub fn clone_link(from: &Path, to: &Path, is_dir: bool) -> Step {
-    let source = open(from, FILE_READ_ATTRIBUTES.0, FILE_FLAG_OPEN_REPARSE_POINT.0)?;
+/// What a link (junction or symbolic link) consists of.
+pub fn link_data(link: &Path) -> std::result::Result<Vec<u8>, Trouble> {
+    let source = open(link, FILE_READ_ATTRIBUTES.0, FILE_FLAG_OPEN_REPARSE_POINT.0)?;
     let mut data = vec![0u8; 16 * 1024];
     let mut len = 0;
     // SAFETY: the buffer is passed with its size, which is the largest a reparse point can have.
@@ -479,6 +479,13 @@ pub fn clone_link(from: &Path, to: &Path, is_dir: bool) -> Step {
             None,
         )?;
     }
+    data.truncate(len as usize);
+    Ok(data)
+}
+
+/// Creates `to` as an exact copy of the link `from` (junction or symbolic link), not of what it points to.
+pub fn clone_link(from: &Path, to: &Path, is_dir: bool) -> Step {
+    let data = link_data(from)?;
     if is_dir {
         make_folder(to)?;
     } else {
@@ -489,13 +496,13 @@ pub fn clone_link(from: &Path, to: &Path, is_dir: bool) -> Step {
             .write(true)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
             .open(to)?;
-        // SAFETY: `len` bytes of the buffer have been filled above.
+        // SAFETY: the data is passed with its length.
         unsafe {
             DeviceIoControl(
                 handle(&target),
                 FSCTL_SET_REPARSE_POINT,
                 Some(data.as_ptr().cast()),
-                len,
+                data.len() as u32,
                 None,
                 0,
                 None,
@@ -658,6 +665,22 @@ fn root_of(path: &Path) -> Option<HSTRING> {
     // SAFETY: the buffer is passed with its length.
     unsafe { GetVolumePathNameW(&verbatim(path), &mut buf) }.ok()?;
     Some(HSTRING::from(from_buf(&buf).as_os_str()))
+}
+
+/// Whether files in this folder get their times from the clock of this computer, and in a way that is known. Not on a
+/// server, and maybe not with drivers for drives of other kinds.
+pub fn uses_our_clock(folder: &Path) -> bool {
+    let Some(volume) = root_of(folder) else {
+        return false;
+    };
+    let mut name = [0u16; 64];
+    // SAFETY: valid string; the buffer is passed with its length.
+    unsafe {
+        [DRIVE_FIXED, DRIVE_REMOVABLE].contains(&GetDriveTypeW(&volume))
+            && GetVolumeInformationW(&volume, None, None, None, None, Some(&mut name)).is_ok()
+            && ["NTFS", "ReFS", "FAT", "FAT32", "exFAT"]
+                .contains(&&*from_buf(&name).to_string_lossy())
+    }
 }
 
 /// Working on many files at once only helps where reading and writing at several places costs nothing. More than six

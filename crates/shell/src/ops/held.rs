@@ -1,6 +1,7 @@
 //! Acting on exactly the item that was looked at before. A path can come to mean something else at any moment: a file is
 //! saved anew, a folder makes way for a link that leads elsewhere. So everything that destroys something opens the item
 //! first, compares it with what is known, and then works through that same handle.
+use super::clock::{self, Clock};
 use super::disk::{self, Rights, Step, Trouble, handle, open};
 use super::names::{NameSet, exact};
 use fx_core::entry::{ATTR_DIRECTORY, ATTR_REPARSE_POINT};
@@ -64,6 +65,8 @@ pub struct Facts {
     pub attrs: u32,
     pub size: u64,
     pub modified: u64,
+    /// When anything about it was last changed, whatever date it was given. 0: not known (FAT, exFAT).
+    pub changed: u64,
     pub is_link: bool,
 }
 
@@ -71,7 +74,7 @@ impl Facts {
     pub fn is_dir(&self) -> bool {
         self.attrs & ATTR_DIRECTORY != 0
     }
-    /// The same item with the same contents, as far as can be told without reading them.
+    /// The same item with the same contents, as far as size and date can tell.
     fn is_still(&self, before: &Self) -> bool {
         self.id == before.id
             && self.size == before.size
@@ -113,7 +116,7 @@ fn id_of(file: &File) -> windows::core::Result<Id> {
     })
 }
 
-fn facts_of(file: &File) -> Result<Facts, Trouble> {
+pub(super) fn facts_of(file: &File) -> Result<Facts, Trouble> {
     let basic: FILE_BASIC_INFO = query(file, FileBasicInfo)?;
     let standard: FILE_STANDARD_INFO = query(file, FileStandardInfo)?;
     let mut is_link = false;
@@ -127,6 +130,7 @@ fn facts_of(file: &File) -> Result<Facts, Trouble> {
         attrs: basic.FileAttributes,
         size: if is_dir { 0 } else { standard.EndOfFile as u64 },
         modified: basic.LastWriteTime as u64,
+        changed: basic.ChangeTime as u64,
         is_link,
     })
 }
@@ -243,44 +247,46 @@ pub const UNREADABLE: &str = "There is already an item with this name in this lo
 /// What has taken a name. `None`: nothing (any more).
 pub fn occupant(path: &Path) -> Result<Option<Facts>, Trouble> {
     match open(path, FILE_READ_ATTRIBUTES.0, FILE_FLAG_OPEN_REPARSE_POINT.0) {
-        Ok(file) => match facts_of(&file).and_then(|facts| settled(path, facts)) {
-            // Deleted while its time was waited for.
-            Err(_) if is_gone(path) => Ok(None),
-            other => other.map(Some),
-        },
+        Ok(file) => {
+            drop(file);
+            match settled(path) {
+                // Deleted while its time was waited for.
+                Err(_) if is_gone(path) => Ok(None),
+                other => other.map(Some),
+            }
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(_) => Err(Trouble::Other(UNREADABLE.into())),
     }
 }
 
-/// FAT and exFAT keep the time of a change in steps of two seconds (in units of 100 ns).
-const COARSE: u64 = 20_000_000;
-/// Many servers and older file systems keep whole seconds.
-const SECOND: u64 = 10_000_000;
-
-/// How long it takes until any further change must show in the time of a file changed at `modified`, if that is not so
-/// already. Files with finer times are not waited for.
-fn unsettled(modified: u64, now: u64) -> Option<std::time::Duration> {
-    // Drivers may round up, so the time can be a little ahead.
-    let recent = modified <= now + COARSE && now <= modified + COARSE;
-    (modified != 0 && modified.is_multiple_of(SECOND) && recent)
-        .then(|| std::time::Duration::from_nanos((modified + COARSE - now) * 100 + 20_000_000))
-}
-
-/// For facts that a later look is compared with. On drives with coarse times a file changed a moment ago could be changed
-/// again without looking any different, so that moment is waited for and the file looked at again.
-pub fn settled(path: &Path, mut facts: Facts) -> Result<Facts, Trouble> {
+/// What an item is like, for comparing the date with a later look. A file changed a moment ago could be changed again and
+/// still have the same date, on some drives for two seconds. So that moment is waited for, and the file looked at again.
+pub fn settled(path: &Path) -> Result<Facts, Trouble> {
     for _ in 0..5 {
-        // SAFETY: no arguments.
-        let now = unsafe { windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime() };
-        let now = (u64::from(now.dwHighDateTime) << 32) | u64::from(now.dwLowDateTime);
-        let wait = unsettled(facts.modified, now).filter(|_| !facts.is_dir());
-        let Some(wait) = wait else { return Ok(facts) };
-        std::thread::sleep(wait);
-        facts = self::facts(path, false)?;
+        let now = clock::now();
+        let facts = facts(path, false)?;
+        if facts.is_dir() {
+            return Ok(facts);
+        }
+        match Clock::of(path, facts.id.volume).wait(facts.modified, now) {
+            None => return Ok(facts),
+            Some(wait) => std::thread::sleep(wait),
+        }
     }
     // Saved again and again: no facts that could be relied on.
     Err(Trouble::Other(CHANGED.into()))
+}
+
+/// What an original is like before it is copied, for `delete_unchanged`. Nothing is waited for: where a later change might
+/// not show, `changed` is 0, and the contents will be compared.
+pub fn before_copying(path: &Path) -> Result<Facts, Trouble> {
+    let now = clock::now();
+    let mut facts = facts(path, false)?;
+    if facts.changed != 0 && !Clock::of(path, facts.id.volume).would_show(facts.changed, now) {
+        facts.changed = 0;
+    }
+    Ok(facts)
 }
 
 /// For names that were taken, but by nothing that could be found. Each time a little later; false = give up.
@@ -459,6 +465,7 @@ impl Pinned {
                 info.EndOfFile as u64
             },
             modified: info.LastWriteTime as u64,
+            changed: info.ChangeTime as u64,
             is_link: attrs & ATTR_REPARSE_POINT != 0 && info.ReparsePointTag & NAME_SURROGATE != 0,
         };
         Entry { name, facts }
@@ -534,13 +541,24 @@ pub fn delete(path: &Path, id: &Id) -> Step {
 }
 
 /// Deletes the original of a copy, but only as it was when it was copied, and not while anybody is writing to it.
-pub fn delete_unchanged(path: &Path, before: &Facts) -> Step {
+///
+/// The date alone does not prove that: programs put it back after a change. The time of the last change does, unless a
+/// program goes out of its way to set that as well. But it also moves when a virus scanner or somebody else changes nothing
+/// but attributes, rights or names. Then, and where that time is not known, `is_copied` has to compare the contents. Nobody
+/// can write to the file meanwhile.
+pub fn delete_unchanged(
+    path: &Path,
+    before: &Facts,
+    is_copied: impl FnOnce() -> Result<bool, Trouble>,
+) -> Step {
     let file = OpenOptions::new()
         .access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0)
         .share_mode(1)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
         .open(path)?;
-    if !facts_of(&file)?.is_still(before) {
+    let now = facts_of(&file)?;
+    let untouched = before.changed != 0 && now.changed == before.changed;
+    if !now.is_still(before) || !(untouched || is_copied()?) {
         return Err(Trouble::Other(CHANGED.into()));
     }
     disk::dispose(path, &file)
@@ -1084,12 +1102,12 @@ mod tests {
         assert_eq!(relocate(&a, &fa.id, &b, None), Err(Trouble::Exists));
         fs::write(&b, "changed").unwrap();
         assert_eq!(relocate(&a, &fa.id, &b, Some(&fb)), Err(Trouble::Exists));
-        assert!(delete_unchanged(&b, &fb).is_err() && b.exists());
+        assert!(delete_unchanged(&b, &fb, || Ok(true)).is_err() && b.exists());
         let fb = facts(&b, false).unwrap();
         disk::set_attributes(&b, 0x21).unwrap();
         // While somebody writes to it, it is left alone.
         let writer = OpenOptions::new().append(true).open(&a).unwrap();
-        assert!(delete_unchanged(&a, &fa).is_err());
+        assert!(delete_unchanged(&a, &fa, || Ok(true)).is_err());
         drop(writer);
         relocate(&a, &fa.id, &b, Some(&fb)).unwrap();
         assert_eq!(
@@ -1100,7 +1118,13 @@ mod tests {
             relocate(&b, &fa.id, &b, Some(&fa)).is_err(),
             "replaced itself"
         );
-        delete_unchanged(&b, &fa).unwrap();
+        // Its name, rights or attributes have changed: the contents decide.
+        assert!(delete_unchanged(&b, &fa, || Ok(false)).is_err() && b.exists());
+        delete_unchanged(&b, &fa, || Ok(true)).unwrap();
+        // Nothing has happened to this one, so nobody needs to read it, if the drive can tell.
+        let c = write(&d.join("c"), "c");
+        let fc = facts(&c, false).unwrap();
+        delete_unchanged(&c, &fc, || Ok(fc.changed == 0)).unwrap();
         assert!(names(&d).is_empty());
     }
 
