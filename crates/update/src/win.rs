@@ -294,8 +294,25 @@ pub fn create(path: &Path, fresh: bool, readable: bool) -> io::Result<File> {
     options.open(path)
 }
 
+/// Open a file for reading, writing and renaming, or create it. Nobody else can open it meanwhile.
+pub fn go_on_with(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .access_mode(GENERIC_READ.0 | GENERIC_WRITE.0 | DELETE.0)
+        .share_mode(0)
+        .open(path)
+}
+
 /// SHA-256 of the whole file and its length.
 pub fn digest(file: &mut File) -> io::Result<(String, u64)> {
+    let (sha, size) = begin_digest(file)?;
+    Ok((hex(&sha.finalize()), size))
+}
+
+/// The same for a file that grows. Its position is at the end then.
+pub fn begin_digest(file: &mut File) -> io::Result<(Sha256, u64)> {
     file.seek(SeekFrom::Start(0))?;
     let mut sha = Sha256::new();
     let mut size = 0;
@@ -303,7 +320,7 @@ pub fn digest(file: &mut File) -> io::Result<(String, u64)> {
     loop {
         let n = file.read(&mut buffer)?;
         if n == 0 {
-            return Ok((hex(&sha.finalize()), size));
+            return Ok((sha, size));
         }
         sha.update(&buffer[..n]);
         size += n as u64;

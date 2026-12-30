@@ -62,7 +62,14 @@ mod tests {
     struct Pages(Vec<(String, Vec<u8>)>);
 
     impl Fetch for Pages {
-        fn get(&self, url: &str, _: u64, sink: Sink, _: &CancelToken) -> Result<u64, Error> {
+        fn get_rest(
+            &self,
+            url: &str,
+            _: u64,
+            _: u64,
+            sink: Sink,
+            _: &CancelToken,
+        ) -> Result<u64, Error> {
             let page = self.0.iter().find(|(u, _)| u == url);
             let (_, body) = page.ok_or(Error::Status(404))?;
             sink(body).map_err(Error::Sink)?;
