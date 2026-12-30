@@ -10,7 +10,6 @@ Order: errors first, then slow spots, then macOS. Nothing with a known way to lo
 - Servers whose clock or time steps differ from this PC: changes within one step.
 - Quality list: column width in the list view, last session with two panes, copying text in the preview, `C:\` in the address bar, icons blank for
   a moment under load, focus after deleting, English names for new files in Bulgarian.
-- Interrupted downloads of updates start again from the beginning.
 - Video previews: stricter lock-down of the helper process.
 - To be tried on real hardware: second internal drive, network folder, OneDrive, drives with 4096-byte sectors, power loss.
 
