@@ -10,7 +10,7 @@ use eframe::egui::{
 };
 use egui_winit::accesskit_winit::WindowEvent as AccessEvent;
 use egui_winit::{ActionRequested, EventResponse, State};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle};
 use std::error::Error;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -463,7 +463,7 @@ impl Drop for Open {
 fn handle(window: &Window) -> Result<HWND, Failure> {
     match window.window_handle()?.as_raw() {
         RawWindowHandle::Win32(h) => Ok(HWND(h.hwnd.get() as *mut _)),
-        other => Err(format!("unexpected window: {other:?}").into()),
+        _ => Err(HandleError::NotSupported.into()),
     }
 }
 

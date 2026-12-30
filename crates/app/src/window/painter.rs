@@ -174,7 +174,7 @@ impl Stream {
 }
 
 impl Painter {
-    /// Takes some 60 ms, nearly all of it in the driver.
+    /// Takes some 80 ms, nearly all of it in the driver.
     pub fn new(processor: Processor) -> Result<Self> {
         let (device, context) = open_device(match processor {
             Processor::Graphics => D3D_DRIVER_TYPE_HARDWARE,
