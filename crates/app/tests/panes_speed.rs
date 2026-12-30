@@ -187,6 +187,11 @@ fn synthetic(count: usize) -> Vec<Entry> {
 fn with_entries(count: usize) -> (T, tempfile::TempDir) {
     let dir = folder(&["a"]);
     let mut t = T::open(dir.path());
+    if cfg!(target_os = "macos") {
+        // The system reports late how the folder was made, which would bring back its real content.
+        let begin = Instant::now();
+        t.wait("quiet", |_| begin.elapsed().as_millis() > 1000);
+    }
     let before = IN_USE.load(Relaxed);
     let begin = Instant::now();
     t.app.pane_mut().entries = Arc::new(synthetic(count));

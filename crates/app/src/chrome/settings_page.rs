@@ -106,7 +106,9 @@ pub(super) fn show(ui: &mut Ui, app: &mut App, t: &Theme, fresh: bool) -> After 
             }
             // Each of these belongs to its own module.
             super::updates::settings_section(ui, app, t);
-            super::explorer_entry::settings_section(ui, app, t);
+            if cfg!(windows) {
+                super::explorer_entry::settings_section(ui, app, t);
+            }
         });
     if app.settings != before {
         settings_changed(app, &before);

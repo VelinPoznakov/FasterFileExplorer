@@ -4,10 +4,8 @@ Order: errors first, then slow spots, then macOS. Nothing with a known way to lo
 
 ## 1. Known errors and gaps
 
-- Move to another drive while another program writes to the file and puts its date back: the change can be lost. Compare the change time as
-  well, without false alarms from virus scanners and the search index.
-- Folders where files may be created but not deleted: a killed copy leaves an incomplete file under its final name.
-- Servers whose clock or time steps differ from this PC: changes within one step.
+- Done, with tests: a file changed and given its old date back while it is moved to another drive; folders where files may be created but not
+  deleted; servers whose clock or time steps differ from this PC; originals kept unless the names of the copies are on the disk.
 - To be tried on real hardware: second internal drive, network folder, OneDrive, drives with 4096-byte sectors, power loss.
 
 ## 2. Slow spots (measure first, keep only what is measurably faster)
@@ -28,11 +26,11 @@ Order: errors first, then slow spots, then macOS. Nothing with a known way to lo
 ## 3. macOS
 
 - Needs a Mac for real use, GitHub's macOS machines for tests, and Apple's paid membership for a start without being blocked.
-- Done: `core` and the reading half of `fs` (listing, watching, searching, text and .zip previews) build and pass their tests on GitHub's Macs.
-- Next: the seams in `shell`, `update` and `app`, then opening files, volumes, icons and pictures, menus and shortcuts, and only then copying and
-  moving (`clonefile` on APFS), trash and updates.
-- First goal: a test version that browses, searches and previews but cannot change files. Writing only after the same safety tests and an
-  independent review as on Windows.
+- Done: the whole program builds there and browses, searches, previews and opens files, with the places, volumes, fonts, language and colours of the
+  system. It cannot change files: everything that would says so, and a test on GitHub's Macs goes through all these actions.
+- Next: an app bundle to start it from the Finder, icons and pictures, the menu bar and the shortcuts of the Mac, files on the clipboard and dragging,
+  and only then copying and moving (`clonefile` on APFS), trash and updates. Writing only after the same safety tests and an independent review as on
+  Windows.
 
 ## Later
 

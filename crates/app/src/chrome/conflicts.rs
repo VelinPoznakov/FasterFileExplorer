@@ -416,16 +416,16 @@ mod tests {
     #[test]
     fn common_folder_of_nested_targets() {
         let list = [
-            conflict("C:\\a\\b\\1", 0, 0, false),
-            conflict("C:\\a\\b\\c\\2", 0, 0, false),
-            conflict("C:\\a\\d\\3", 0, 0, false),
+            conflict("C:/a/b/1", 0, 0, false),
+            conflict("C:/a/b/c/2", 0, 0, false),
+            conflict("C:/a/d/3", 0, 0, false),
         ];
-        assert_eq!(common_folder(&list[..2]), Path::new("C:\\a\\b"));
-        assert_eq!(common_folder(&list), Path::new("C:\\a"));
+        assert_eq!(common_folder(&list[..2]), Path::new("C:/a/b"));
+        assert_eq!(common_folder(&list), Path::new("C:/a"));
         assert_eq!(common_folder(&[]), PathBuf::new());
         let apart = [
-            conflict("C:\\a\\1", 0, 0, false),
-            conflict("D:\\a\\1", 0, 0, false),
+            conflict("C:/a/1", 0, 0, false),
+            conflict("D:/a/1", 0, 0, false),
         ];
         common_folder(&apart);
     }

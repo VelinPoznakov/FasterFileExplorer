@@ -110,6 +110,7 @@ fn total_size(paths: &[PathBuf], cancel: &CancelToken) -> Option<DirSize> {
     Some(sum)
 }
 
+#[cfg(windows)]
 mod disk {
     //! Space really taken by a file: differs from its size for compressed, sparse and cloud files.
     use std::os::windows::ffi::OsStrExt;
@@ -162,6 +163,27 @@ mod disk {
             u64::from(high) << 32 | u64::from(low)
         };
         bytes.div_ceil(cluster) * cluster
+    }
+}
+
+#[cfg(not(windows))]
+mod disk {
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+
+    /// Of APFS.
+    pub fn cluster(_: &Path) -> u64 {
+        4096
+    }
+
+    /// `known` is used when the file cannot be asked.
+    pub fn allocated(file: &Path, known: u64, cluster: u64) -> u64 {
+        // Whatever the volume, the system counts in blocks of this size.
+        const BLOCK: u64 = 512;
+        match std::fs::symlink_metadata(file) {
+            Ok(m) => m.blocks() * BLOCK,
+            Err(_) => known.div_ceil(cluster) * cluster,
+        }
     }
 }
 
@@ -437,20 +459,21 @@ impl Properties {
             let cancel = plain_button(ui, tr("Cancel"), true);
             let apply = primary_button(ui, t, tr("OK"), ok);
             // Security, sharing, previous versions... stay the business of the system.
-            let native = plain_button(ui, tr("Windows properties..."), self.recycled.is_none());
+            let native = cfg!(windows)
+                .then(|| plain_button(ui, tr("Windows properties..."), self.recycled.is_none()));
             (apply, cancel, native)
         });
         if fresh {
             apply.request_focus();
         }
-        if windows.clicked() {
+        if windows.as_ref().is_some_and(egui::Response::clicked) {
             let paths = self.paths.clone();
             app.chrome.fire(ui.ctx(), "windows-properties", move || {
                 fx_shell::launch::properties(&paths)
             });
             return true;
         }
-        self.elsewhere = cancel.has_focus() || windows.has_focus();
+        self.elsewhere = cancel.has_focus() || windows.is_some_and(|w| w.has_focus());
         if ok && (apply.clicked() || enter) {
             if changed {
                 self.apply(ui.ctx(), app);
@@ -648,7 +671,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("sub")).unwrap();
         std::fs::write(dir.path().join("a"), vec![1u8; 10_000]).unwrap();
-        std::fs::write(dir.path().join("sub\\b"), vec![1u8; 5000]).unwrap();
+        std::fs::write(dir.path().join("sub/b"), vec![1u8; 5000]).unwrap();
         let paths = [dir.path().to_path_buf()];
         let cancel = CancelToken::new();
         let size = total_size(&paths, &cancel).unwrap();

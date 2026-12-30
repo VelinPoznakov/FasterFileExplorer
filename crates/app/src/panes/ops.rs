@@ -12,7 +12,7 @@ use fx_core::ops::{OpError, OpHandle, OpOutcome, OpRecord, OpRequest, Wake};
 use fx_core::undo::UndoEntry;
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -164,7 +164,7 @@ fn collect_renames<'a>(request: &'a OpRequest, out: &mut Vec<(&'a Path, OsString
 
 pub fn folder_key(path: &Path) -> OsString {
     let key = merge::key(path.as_os_str());
-    match key.to_str().and_then(|s| s.strip_suffix('\\')) {
+    match key.to_str().and_then(|s| s.strip_suffix(MAIN_SEPARATOR)) {
         Some(s) => s.into(),
         None => key,
     }

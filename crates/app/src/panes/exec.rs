@@ -18,7 +18,7 @@ use fx_core::settings::Settings;
 use fx_core::view::Column;
 use fx_shell::drag::DropAction;
 use fx_shell::{clipboard, launch};
-use std::path::{Path, PathBuf};
+use std::path::{MAIN_SEPARATOR, MAIN_SEPARATOR_STR, Path, PathBuf};
 
 /// Opening more items than this at once is almost certainly a mistake.
 const MAX_OPEN: usize = 15;
@@ -439,7 +439,12 @@ fn copy_path(app: &mut App) {
             let zip = zip.display().to_string();
             archive_selection(app)
                 .iter()
-                .map(|e| format!("{zip}\\{}", e.replace('/', "\\")))
+                .map(|e| {
+                    format!(
+                        "{zip}{MAIN_SEPARATOR}{}",
+                        e.replace('/', MAIN_SEPARATOR_STR)
+                    )
+                })
                 .collect()
         }
         _ => pane

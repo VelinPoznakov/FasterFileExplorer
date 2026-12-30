@@ -394,6 +394,7 @@ fn duplicate_copy_and_move() {
     assert!(dir.path().join("dest").join("a.txt").exists());
 }
 
+#[cfg(windows)]
 #[test]
 fn zip_round_trip() {
     let dir = folder(&["docs/", "docs/deep/", "readme.txt"]);
@@ -447,6 +448,7 @@ fn zip_round_trip() {
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn path_into_a_zip_file_opens_the_archive() {
     let dir = folder(&["docs/", "docs/x.txt"]);
@@ -525,6 +527,7 @@ fn inactive_tabs_catch_up() {
     t.wait("watched again", |a| a.pane().view.order.len() == 3);
 }
 
+#[cfg(windows)]
 #[test]
 fn hidden_attribute() {
     let dir = folder(&["a.txt", "b.txt"]);
@@ -648,6 +651,7 @@ fn a_drive_can_be_released_for_ejecting() {
     t.wait("watched again", |a| a.pane().view.order.len() == 2);
 }
 
+#[cfg(windows)]
 #[test]
 fn files_open_in_their_program() {
     let dir = folder(&["a.txt", "docs/", "docs/x.txt"]);
@@ -681,6 +685,7 @@ fn files_open_in_their_program() {
 }
 
 /// Copying and moving by the real engine (which leaves Windows' own out of it), the rest by the stand-in.
+#[cfg(windows)]
 fn with_real_moves(t: &mut T) {
     use fx_core::ops::OpRequest;
     let fake = panes_common::fake::runner();
@@ -695,6 +700,7 @@ fn with_real_moves(t: &mut T) {
 }
 
 /// Run a request, replacing whatever is in the way.
+#[cfg(windows)]
 fn replacing(t: &mut T, label: &str, request: fx_core::ops::OpRequest) {
     t.act(Action::RunOp {
         label: label.into(),
@@ -723,6 +729,7 @@ fn undo(t: &mut T) {
     t.idle();
 }
 
+#[cfg(windows)]
 #[test]
 fn undo_never_reaches_past_an_operation_that_is_final() {
     use fx_core::ops::OpRequest;
@@ -759,6 +766,7 @@ fn undo_never_reaches_past_an_operation_that_is_final() {
     assert!(at("unrelated.txt").exists() && at("dest/F/2.txt").exists());
 }
 
+#[cfg(windows)]
 #[test]
 fn undo_does_not_take_a_replaced_file_for_the_old_one() {
     use fx_core::ops::OpRequest;

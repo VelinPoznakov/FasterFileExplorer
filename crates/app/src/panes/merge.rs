@@ -221,9 +221,13 @@ mod tests {
         assert_eq!((show(&v), map), (list(&[("A.txt", 2)]), vec![GONE, 0]));
         let mut found = both();
         for e in &mut found {
-            e.parent = Some(std::path::Path::new(r"C:\x").into());
+            e.parent = Some(std::path::Path::new("x").into());
         }
-        let (v, _) = paths(&found, vec![(r"C:\x\A.txt".into(), None)]).unwrap();
+        let (v, _) = paths(
+            &found,
+            vec![(std::path::Path::new("x").join("A.txt"), None)],
+        )
+        .unwrap();
         assert_eq!(show(&v), list(&[("a.txt", 1)]));
     }
 
@@ -251,16 +255,17 @@ mod tests {
     fn search_results_follow_renames_and_deletions() {
         let mut old = [e("a", 1), e("b", 1)];
         for e in &mut old {
-            e.parent = Some(std::path::Path::new(r"C:\x").into());
+            e.parent = Some(std::path::Path::new("x").into());
         }
+        let at = |folder: &str, name: &str| std::path::Path::new(folder).join(name);
         let mut renamed = e("z", 1);
         renamed.parent = old[0].parent.clone();
         let (v, map) = paths(
             &old,
             vec![
-                (r"C:\X\A".into(), Some(renamed)),
-                (r"C:\x\b".into(), None),
-                (r"C:\x\q".into(), None),
+                (at("X", "A"), Some(renamed)),
+                (at("x", "b"), None),
+                (at("x", "q"), None),
             ],
         )
         .unwrap();

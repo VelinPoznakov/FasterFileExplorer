@@ -188,6 +188,8 @@ pub fn before_exit(app: &mut App) {
 mod tests {
     use super::*;
 
+    const ROOT: &str = if cfg!(windows) { "C:\\" } else { "/" };
+
     fn args(list: &[&str]) -> Vec<OsString> {
         list.iter().map(Into::into).collect()
     }
@@ -216,6 +218,7 @@ mod tests {
             initial_locations(&s, &args(&[&format!("/select,{}", file.display())])),
             [folder]
         );
+        #[cfg(windows)]
         assert_eq!(
             initial_locations(&s, &args(&["C:\""])),
             [Location::Folder("C:\\".into())]
@@ -263,7 +266,7 @@ mod tests {
         let of =
             |s: &Settings, a: &[OsString]| initial_second_panes(s, a, &initial_locations(s, a));
         assert_eq!(of(&s, &[]), [right]);
-        assert_eq!(of(&s, &args(&["C:\\"])), []);
+        assert_eq!(of(&s, &args(&[ROOT])), []);
         s.start_with = StartWith::ThisPc;
         assert_eq!(of(&s, &[]), []);
     }
@@ -280,7 +283,7 @@ mod tests {
         s.last_tab = 1;
         assert_eq!(initial_tab(&s, &[], 2), 1);
         assert_eq!(initial_tab(&s, &[], 1), 0, "fewer tabs than remembered");
-        assert_eq!(initial_tab(&s, &args(&["C:\\"]), 1), 0);
+        assert_eq!(initial_tab(&s, &args(&[ROOT]), 1), 0);
         s.start_with = StartWith::ThisPc;
         assert_eq!(initial_locations(&s, &[]), [Location::ThisPc]);
     }

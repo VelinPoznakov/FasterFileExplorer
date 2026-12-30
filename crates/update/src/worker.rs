@@ -1,9 +1,9 @@
 //! The thread that looks for a new version once a day, and what the settings show about it.
 use crate::config::{Config, Inactive};
 use crate::http::Fetch;
-use crate::manifest::Version;
 use crate::network;
-use crate::stage::{self, Look, Obstacle, Outcome, Permission};
+pub use crate::report::{ByHand, Status};
+use crate::stage::{self, Look, Outcome, Permission};
 use crate::state::{Kept, State, now};
 use crate::switch;
 use fx_core::cancel::CancelToken;
@@ -17,25 +17,6 @@ use std::time::Duration;
 const LONG_AGO: u64 = 90 * 24 * 3600;
 /// The waiting is looked after this often, because it does not go on while the PC sleeps.
 const LONGEST_WAIT: Duration = Duration::from_secs(3600);
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Status {
-    /// Nothing known yet.
-    Idle,
-    Checking,
-    Downloading {
-        version: Version,
-        percent: u8,
-    },
-    Done(Outcome),
-}
-
-/// The one message that is worth interrupting the user for.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ByHand {
-    pub version: Version,
-    pub obstacle: Obstacle,
-}
 
 struct Report {
     status: Status,
@@ -370,6 +351,7 @@ impl Thread {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::manifest::Version;
     use crate::stage::tests::World;
     use std::time::Instant;
 

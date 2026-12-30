@@ -10,6 +10,7 @@ pub mod kinds;
 mod links;
 #[cfg(test)]
 mod monkey;
+#[cfg_attr(target_os = "macos", path = "native/macos.rs")]
 mod native;
 pub mod panes;
 pub mod pictures;
@@ -30,13 +31,13 @@ use std::path::PathBuf;
 /// Name of the product.
 pub const NAME: &str = "Faster File Explorer";
 
-/// %APPDATA%\FasterFileExplorer\settings.json
+/// `%APPDATA%\FasterFileExplorer\settings.json`; on macOS in `~/Library/Application Support`.
 pub fn settings_file() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|d| {
-        PathBuf::from(d)
-            .join("FasterFileExplorer")
-            .join("settings.json")
-    })
+    #[cfg(windows)]
+    let folder = std::env::var_os("APPDATA").map(PathBuf::from);
+    #[cfg(not(windows))]
+    let folder = std::env::home_dir().map(|h| h.join("Library/Application Support"));
+    folder.map(|d| d.join("FasterFileExplorer").join("settings.json"))
 }
 
 /// Hidden switches, to compare the ways of drawing and to get around a broken driver.
@@ -71,6 +72,7 @@ impl Opening {
             *started = true;
             let hwnd = match cc.window_handle().map(|h| h.as_raw()) {
                 Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
+                Ok(RawWindowHandle::AppKit(h)) => h.ns_view.as_ptr() as isize,
                 _ => 0,
             };
             Ok(Box::new(self.app(&cc.egui_ctx, hwnd)))

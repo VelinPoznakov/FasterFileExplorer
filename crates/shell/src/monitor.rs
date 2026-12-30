@@ -1,23 +1,30 @@
+#[cfg(target_os = "macos")]
+use crate::mac::monitors;
+#[cfg(windows)]
 use windows::Win32::Foundation::{LPARAM, RECT};
+#[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
 };
+#[cfg(windows)]
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
     SetThreadDpiAwarenessContext,
 };
+#[cfg(windows)]
 use windows::core::BOOL;
 
 /// Work area in physical pixels of the virtual desktop, and pixels per point.
 #[derive(Clone, Copy, Debug)]
-struct Monitor {
-    left: f32,
-    top: f32,
-    right: f32,
-    bottom: f32,
-    scale: f32,
+pub(crate) struct Monitor {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+    pub scale: f32,
 }
 
+#[cfg(windows)]
 extern "system" fn collect(monitor: HMONITOR, _: HDC, _: *mut RECT, list: LPARAM) -> BOOL {
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
@@ -42,6 +49,7 @@ extern "system" fn collect(monitor: HMONITOR, _: HDC, _: *mut RECT, list: LPARAM
     true.into()
 }
 
+#[cfg(windows)]
 fn monitors() -> Vec<Monitor> {
     let mut list: Vec<Monitor> = Vec::new();
     // SAFETY: the callback runs before the call returns. The awareness is switched for this thread only, and back:

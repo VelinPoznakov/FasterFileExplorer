@@ -214,7 +214,7 @@ mod tests {
     fn expands_lazily_and_reloads() {
         let ctx = egui::Context::default();
         let dir = tempfile::tempdir().unwrap();
-        for d in ["b10", "b2\\inner"] {
+        for d in ["b10", "b2/inner"] {
             std::fs::create_dir_all(dir.path().join(d)).unwrap();
         }
         std::fs::write(dir.path().join("file.txt"), "").unwrap();

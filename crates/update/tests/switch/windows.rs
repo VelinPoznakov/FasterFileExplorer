@@ -9,7 +9,7 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-#[path = "../src/testing.rs"]
+#[path = "../../src/testing.rs"]
 mod testing;
 use testing::{DOWNLOADS, Signer};
 use windows::Win32::Foundation::CloseHandle;
@@ -31,7 +31,7 @@ const KILLED: i32 = 77;
 /// For everything that must happen some time. Only reached when a test fails, so it can be very generous.
 const PATIENCE: Duration = Duration::from_secs(180);
 
-fn main() {
+pub fn main() {
     let exe = Config::running_program();
     if let Some((version, behaviour)) = disguise(&exe) {
         pretend(exe, version, &behaviour);

@@ -1,5 +1,6 @@
 use crate::host::Host;
 use crate::lifetime::Running;
+pub use crate::types::{MenuResult, MenuTarget};
 use crate::util::{Items, Pidl, hwnd, message, shell_item, shell_path};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use fx_core::ops::Wake;
@@ -26,24 +27,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR, WM_NULL,
 };
 use windows::core::{Interface, Owned, PCSTR, PCWSTR, PSTR, Result as WinResult};
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum MenuTarget {
-    /// All in the same folder.
-    Items(Vec<PathBuf>),
-    /// Folder background (New, Paste, third-party background entries).
-    Background(PathBuf),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum MenuResult {
-    Dismissed,
-    /// The user chose "Rename": the UI starts its own inline rename.
-    Rename,
-    /// Canonical verb if known ("cut", "copy", "delete", "properties", ...). Already executed by the shell.
-    Invoked(Option<String>),
-    Failed(String),
-}
 
 /// Range of command ids given to the extensions.
 const FIRST: u32 = 1;

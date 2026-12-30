@@ -1,5 +1,6 @@
 //! The entry "Open in Faster File Explorer" in the menu of Windows Explorer: for folders, for the empty space inside a
 //! folder, and for drives. It consists of a few keys of the current user only and never becomes what a double click does.
+pub use crate::types::Entry;
 use crate::util::{from_buf, message};
 use fx_core::location::same_path;
 use std::ffi::OsString;
@@ -26,15 +27,6 @@ const PLACES: [&str; 3] = [
 const OURS: &str = "FasterFileExplorer";
 /// Value of our key: the keys above it that did not exist before, to be removed with it.
 const MADE: &str = "CreatedKeys";
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Entry {
-    Off,
-    /// Starts this program.
-    On,
-    /// Starts another copy of the program, or one that is gone.
-    Other(PathBuf),
-}
 
 /// What the menu of Windows Explorer has now.
 pub fn entry(exe: &Path) -> Entry {

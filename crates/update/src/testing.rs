@@ -1,4 +1,4 @@
-//! Helpers of the tests; also included by `tests/switch.rs`.
+//! Helpers of the tests; also included by `tests/switch`.
 use super::manifest::{self, Envelope, Manifest, PublicKey, Signed};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;

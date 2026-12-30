@@ -12,6 +12,7 @@ const SAME_EVERYWHERE: &[&str] = &[
     "https://github.com/VelinPoznakov/FasterFileExplorer/releases",
     "https://velinpoznakov.github.io/FasterFileExplorer/#download",
     "APPDATA",
+    "Library/Application Support",
     "HOME",
     "USERPROFILE",
     "WINDIR",
@@ -55,7 +56,7 @@ const SAME_EVERYWHERE: &[&str] = &[
 const NO_TEXT: &[&str] = &[
     "natural.rs",
     "settings/shared.rs",
-    "chrome/fonts.rs",
+    "chrome/fonts",
     "chrome/icons.rs",
     "chrome/motion.rs",
     "pictures.rs",
