@@ -6,7 +6,7 @@ use eframe::egui;
 use fx_core::history::History;
 use fx_core::ops::{OpHandle, Wake};
 use fx_core::selection::Selection;
-use fx_core::settings::{FolderView, Settings};
+use fx_core::settings::{FolderView, SecondPane, Settings};
 use fx_core::undo::UndoStack;
 use fx_core::view::ViewModel;
 use fx_core::{Entry, Location};
@@ -294,6 +294,7 @@ pub struct App {
 /// What to open, and the first listing if it is under way already.
 pub struct Startup {
     locations: Vec<Location>,
+    second_panes: Vec<SecondPane>,
     /// Which of them comes to the front.
     active: usize,
     /// To be selected there.
@@ -314,6 +315,7 @@ impl Startup {
         Self {
             active: chrome::initial_tab(settings, args, locations.len()),
             select: chrome::initial_selection(args),
+            second_panes: chrome::initial_second_panes(settings, args, &locations),
             locations,
             first: None,
         }
@@ -366,6 +368,14 @@ impl App {
             let tab = app.make_tab(Location::Home);
             app.tabs.push(tab);
         }
+        for second in startup.second_panes {
+            let pane = app.make_pane(second.location);
+            let tab = &mut app.tabs[second.tab];
+            tab.panes.insert(usize::from(!second.left), pane);
+            tab.active = usize::from(second.left);
+        }
+        let split = app.settings.pane_split;
+        app.panes.set_split(split);
         app.active_tab = startup.active.min(app.tabs.len() - 1);
         if let Some(file) = startup.select {
             app.push(Action::Reveal(file));

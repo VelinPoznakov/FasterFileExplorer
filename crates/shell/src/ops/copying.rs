@@ -30,6 +30,9 @@ use windows::Win32::Storage::FileSystem::{
 
 /// From this size on a file counts as big: at most two of them are copied at the same time.
 const BIG: u64 = 8 << 20;
+/// The same for drives that are to write one larger file at a time (`Volume::one_by_one`). On a USB stick files below that
+/// were faster two at a time, pictures of some megabytes one by one.
+const BIG_ALONE: u64 = 1 << 20;
 /// From this size on a file gets its final name only when it is complete. For smaller ones the extra step takes about as
 /// long as the copy itself (5000 small files: 3.8 s without, 5.9 s with it).
 const LARGE: u64 = 1 << 20;
@@ -713,7 +716,9 @@ impl<'a> Copying<'a> {
         while !waiting.is_empty() && crew.go_on() {
             let failed = Mutex::new(Vec::new());
             let places = self.spread(&mut waiting);
-            let queue = Mutex::new(Queue::new(&self.files, &waiting));
+            let alone = self.volume.one_by_one;
+            let queue = Mutex::new(Queue::new(&self.files, &waiting, alone));
+            let big = queue.lock().from;
             let board = Board::new(&self, waiting.iter().copied());
             crew.run(
                 self.threads.min(places.max(3)).min(waiting.len()),
@@ -742,7 +747,7 @@ impl<'a> Copying<'a> {
                         }
                     }
                     board.release(file.folder);
-                    if file.size >= BIG {
+                    if file.size >= big {
                         queue.lock().big_active -= 1;
                     }
                 },
@@ -1486,20 +1491,32 @@ struct Queue {
     small: Vec<usize>,
     big: Vec<usize>,
     big_active: usize,
+    /// The size from which on a file is big.
+    from: u64,
+    /// Big ones after all the others, and one by one.
+    alone: bool,
 }
 
 impl Queue {
-    fn new(files: &[File], waiting: &[usize]) -> Self {
-        let (big, small) = waiting.iter().rev().partition(|&&i| files[i].size >= BIG);
+    fn new(files: &[File], waiting: &[usize], alone: bool) -> Self {
+        let from = if alone { BIG_ALONE } else { BIG };
+        let (big, small) = waiting.iter().rev().partition(|&&i| files[i].size >= from);
         Self {
             small,
             big,
             big_active: 0,
+            from,
+            alone,
         }
     }
-    /// One big file runs beside the small ones from the start, so that it does not hold everybody up at the end.
+    /// One big file runs beside the small ones from the start, so that it does not hold everybody up at the end. Where it
+    /// would slow them down more than that, it comes last. `None` ends a thread; the one with the big file goes on.
     fn next(&mut self) -> Option<usize> {
-        let limit = if self.small.is_empty() { 2 } else { 1 };
+        let limit = match (self.alone, self.small.is_empty()) {
+            (false, true) => 2,
+            (false, false) | (true, true) => 1,
+            (true, false) => 0,
+        };
         if self.big_active < limit
             && let Some(i) = self.big.pop()
         {
@@ -1548,5 +1565,71 @@ unsafe extern "system" fn progress(
         } else {
             COPYFILE2_PROGRESS_CANCEL
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What is under way together, step by step: two threads, of which the first is always done first.
+    fn order(sizes: &[u64], alone: bool) -> Vec<Vec<usize>> {
+        let file = |&size: &u64| File {
+            folder: 0,
+            name: OsString::new(),
+            new_name: None,
+            root: 0,
+            size,
+            modified: 0,
+            is_link: false,
+            fate: Fate::New,
+            shown: None,
+            done: OnceLock::new(),
+        };
+        let files: Vec<File> = sizes.iter().map(file).collect();
+        let waiting: Vec<usize> = (0..files.len()).collect();
+        let mut queue = Queue::new(&files, &waiting, alone);
+        let (mut threads, mut active, mut steps) = (2, Vec::new(), Vec::new());
+        loop {
+            while active.len() < threads {
+                match queue.next() {
+                    Some(i) => active.push(i),
+                    None => threads -= 1,
+                }
+            }
+            if active.is_empty() {
+                return steps;
+            }
+            steps.push(active.clone());
+            if files[active.remove(0)].size >= queue.from {
+                queue.big_active -= 1;
+            }
+        }
+    }
+
+    #[test]
+    fn a_stick_gets_larger_files_last_and_one_by_one() {
+        let mb = 1 << 20;
+        let sizes = [900 * mb, 5, 3 * mb, 7, 8, 40 * mb];
+        // The last small one may still be under way when the first large one begins.
+        let steps = [
+            vec![1, 3],
+            vec![3, 4],
+            vec![4, 0],
+            vec![0],
+            vec![2],
+            vec![5],
+        ];
+        assert_eq!(order(&sizes, true), steps);
+        // Elsewhere the first large one runs beside the small ones from the start, and later two of them together.
+        let fast = order(&sizes, false);
+        assert_eq!((fast[0].as_slice(), fast.len()), ([0, 1].as_slice(), 6));
+        for alone in [true, false] {
+            let mut all: Vec<usize> = order(&sizes, alone).concat();
+            all.sort_unstable();
+            all.dedup();
+            assert_eq!(all, [0, 1, 2, 3, 4, 5]);
+        }
+        assert!(order(&[], true).is_empty());
     }
 }

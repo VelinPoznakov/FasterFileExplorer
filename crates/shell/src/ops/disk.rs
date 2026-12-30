@@ -754,6 +754,8 @@ pub struct Volume {
     pub max_file: u64,
     /// Number of files to work on at the same time.
     pub threads: usize,
+    /// Nothing else should be written at the same time as a larger file.
+    pub one_by_one: bool,
 }
 
 impl Volume {
@@ -764,6 +766,7 @@ impl Volume {
             streams: true,
             max_file: u64::MAX,
             threads: threads(folder),
+            one_by_one: one_by_one(folder),
         };
         let (mut free, mut flags, mut name) = (0u64, 0u32, [0u16; 64]);
         // SAFETY: pointers to live locals; the buffer is passed with its length.
@@ -820,6 +823,16 @@ pub fn threads(path: &Path) -> usize {
         return 2;
     }
     std::thread::available_parallelism().map_or(4, |n| (n.get() / 2).clamp(2, 6))
+}
+
+/// USB sticks and memory cards become much slower when they have to change between a large file and others, and mechanical
+/// disks have to move their head each time. Small files alone are faster two at a time even there.
+fn one_by_one(path: &Path) -> bool {
+    root_of(path).is_some_and(|volume| {
+        // SAFETY: valid string.
+        let kind = unsafe { GetDriveTypeW(&volume) };
+        kind == DRIVE_REMOVABLE || kind == DRIVE_FIXED && seek_penalty(&volume)
+    })
 }
 
 /// Mechanical disk. Unknown counts as no.

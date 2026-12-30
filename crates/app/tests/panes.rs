@@ -484,3 +484,39 @@ fn escape_in_the_list_ends_the_filter() {
     t.steps(3);
     assert_eq!(t.names(), ["apple", "banana"]);
 }
+
+#[test]
+fn every_column_of_the_list_view_is_as_wide_as_its_own_names() {
+    let long = "a name that needs far more room than all the others";
+    let dir = numbered(60, |i| match i {
+        59 => format!("{i:02} {long}"),
+        _ => format!("{i:02}"),
+    });
+    let mut t = T::open(dir.path());
+    t.act(Action::SetViewMode(ViewMode::List));
+    t.steps(2);
+    let last = format!("59 {long}");
+    let first = t.rect("00").width();
+    // Into view, all of it.
+    t.click("00", NONE);
+    t.key(Key::End, NONE);
+    t.steps(3);
+    let wide = t.rect(&last);
+    assert!(
+        first <= 150.0 && wide.width() > 300.0 && wide.right() <= 1000.0,
+        "{first} {wide:?}"
+    );
+    // Without gaps, and every item is where it is drawn.
+    let right = wide.right() - 20.0;
+    t.act(Action::SelectNone);
+    assert!(t.selected().is_empty());
+    t.steps(25);
+    t.click_at(pos2(right, wide.center().y), PointerButton::Primary, NONE);
+    assert_eq!(t.selected(), std::slice::from_ref(&last));
+    t.key(Key::ArrowLeft, NONE);
+    let before = t.selected();
+    let to = t.rect(&before[0]);
+    assert_eq!((to.right(), to.top()), (wide.left(), wide.top()));
+    t.key(Key::ArrowRight, NONE);
+    assert_eq!(t.selected(), [last]);
+}

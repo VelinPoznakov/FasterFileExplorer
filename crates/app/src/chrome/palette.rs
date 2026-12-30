@@ -144,7 +144,7 @@ fn commands(app: &App) -> Vec<Command> {
         Icon::Document,
         msg("New text document"),
         "",
-        Action::NewFile("New Text Document.txt".into()),
+        Action::NewFile(tr("New Text Document.txt").into()),
     );
     add(
         any,

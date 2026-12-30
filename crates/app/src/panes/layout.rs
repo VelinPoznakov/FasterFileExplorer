@@ -4,6 +4,7 @@
 use eframe::egui::{Pos2, Rect, Vec2, pos2, vec2};
 use fx_core::view::{GroupSpan, ViewMode};
 use std::ops::Range;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Block {
@@ -14,9 +15,11 @@ pub struct Block {
     /// End of the block along the main axis.
     pub end: f64,
     pub collapsed: bool,
+    /// Lines (rows, or columns of the List view) in the blocks before it.
+    first_line: u32,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Metrics {
     /// Visible area.
     pub size: Vec2,
@@ -24,8 +27,10 @@ pub struct Metrics {
     pub row: f32,
     /// Height of one line of text.
     pub text: f32,
-    /// Column width of the List view.
+    /// Room for an item of the Small view.
     pub list_width: f32,
+    /// List view: where every column starts, and where the last one ends. See `list_lines`.
+    pub list_columns: Arc<[f64]>,
     /// Total width of the Details columns.
     pub details_width: f32,
 }
@@ -56,7 +61,9 @@ pub struct Layout {
     pub horizontal: bool,
     pub grouped: bool,
     pub per_line: u32,
+    /// Size of an item. In the List view the width depends on the column.
     pub cell: Vec2,
+    columns: Arc<[f64]>,
     /// Size of a group header: along the main axis for vertical lists, height of the strip above the items for List view.
     pub head: f32,
     pub blocks: Vec<Block>,
@@ -92,6 +99,40 @@ pub fn is_icon_grid(mode: ViewMode) -> bool {
 
 pub const HEADER: f32 = 34.0;
 
+/// Items in a column of the List view.
+pub fn list_rows(size: Vec2, grouped: bool, row: f32) -> u32 {
+    let head = if grouped { HEADER } else { 0.0 };
+    ((size.y - head) / row.max(20.0)).floor().max(1.0) as u32
+}
+
+/// Positions of the items in every column of the List view, as `Layout` numbers them. A collapsed group is an empty one.
+pub fn list_lines(
+    len: usize,
+    groups: &[GroupSpan],
+    collapsed: &dyn Fn(&str) -> bool,
+    rows: u32,
+) -> Vec<Range<u32>> {
+    let mut out = Vec::new();
+    let mut add = |start: u32, len: u32, collapsed: bool| {
+        if collapsed {
+            return out.push(start..start);
+        }
+        let end = start + len;
+        out.extend(
+            (start..end)
+                .step_by(rows as usize)
+                .map(|s| s..(s + rows).min(end)),
+        );
+    };
+    if groups.is_empty() {
+        add(0, len as u32, false);
+    }
+    for g in groups {
+        add(g.start, g.len, collapsed(&g.label));
+    }
+    out
+}
+
 impl Layout {
     pub fn new(
         mode: ViewMode,
@@ -113,39 +154,43 @@ impl Layout {
             ViewMode::Large => vec2(tile + 4.0 * TILE_GAP, high),
             ViewMode::Medium => vec2(tile + 6.0 * TILE_GAP, high),
             ViewMode::Small => vec2(m.list_width.min(240.0), m.row.max(20.0)),
-            ViewMode::List => vec2(m.list_width, m.row.max(20.0)),
+            ViewMode::List => vec2(0.0, m.row.max(20.0)),
             ViewMode::Details => vec2(m.details_width.max(m.size.x), m.row),
             ViewMode::Tiles => vec2(270.0, (m.text * 3.0 + 16.0).max(icon + 20.0)),
             ViewMode::Content => vec2(m.size.x, (two_lines + 18.0).max(icon + 18.0)),
         };
         let (per_line, cell) = match mode {
             ViewMode::Details | ViewMode::Content => (1, wanted),
-            ViewMode::List => {
-                let n = ((m.size.y - head) / wanted.y).floor().max(1.0);
-                (n as u32, wanted)
-            }
+            ViewMode::List => (list_rows(m.size, grouped, m.row), wanted),
             _ => {
                 let n = (m.size.x / wanted.x).floor().max(1.0);
                 (n as u32, vec2((m.size.x / n).max(1.0), wanted.y))
             }
         };
-        let line = f64::from(if horizontal { cell.x } else { cell.y });
-        let head_main = if horizontal { 0.0 } else { f64::from(head) };
         let mut blocks = Vec::with_capacity(groups.len().max(1));
         let mut pos = 0.0;
+        let mut first_line = 0;
+        let columns = m.list_columns;
         let mut add = |start: u32, len: u32, collapsed: bool| {
             let lines = if collapsed { 0 } else { len.div_ceil(per_line) };
             // A collapsed group of the List view still needs room for its header.
             let lines = if collapsed && horizontal { 1 } else { lines };
-            let end = pos + head_main + f64::from(lines) * line;
+            let end = if horizontal {
+                let end = columns.get((first_line + lines) as usize);
+                end.or(columns.last()).copied().unwrap_or(0.0)
+            } else {
+                pos + f64::from(head) + f64::from(lines) * f64::from(cell.y)
+            };
             blocks.push(Block {
                 start,
                 len,
                 pos,
                 end,
                 collapsed,
+                first_line,
             });
             pos = end;
+            first_line += lines;
         };
         if grouped {
             for g in groups {
@@ -164,6 +209,7 @@ impl Layout {
             grouped,
             per_line,
             cell,
+            columns,
             head,
             blocks,
             total: pos,
@@ -171,12 +217,32 @@ impl Layout {
         }
     }
 
-    fn line(&self) -> f64 {
-        f64::from(if self.horizontal {
-            self.cell.x
+    /// Start of a line of a block along the main axis; that of the line behind the last one is the end of the block.
+    fn line_at(&self, b: &Block, line: u32) -> f64 {
+        if self.horizontal {
+            let at = self.columns.get((b.first_line + line) as usize);
+            at.copied().unwrap_or(b.end)
         } else {
-            self.cell.y
-        })
+            self.items_at(b) + f64::from(line) * f64::from(self.cell.y)
+        }
+    }
+    /// The line of a block at a position along the main axis; `None` before the first one.
+    fn line_from(&self, b: &Block, main: f64) -> Option<u32> {
+        if self.horizontal {
+            let columns = self.columns.get(b.first_line as usize..)?;
+            let lines = (b.len.div_ceil(self.per_line) as usize + 1).min(columns.len());
+            let before = columns[..lines].partition_point(|&start| start <= main);
+            before.checked_sub(1).map(|n| n as u32)
+        } else {
+            let line = ((main - self.items_at(b)) / f64::from(self.cell.y)).floor();
+            (line >= 0.0).then_some(line as u32)
+        }
+    }
+    /// Where the line of an item starts and ends along the main axis.
+    pub fn line_span(&self, pos: u32) -> Option<Range<f64>> {
+        let b = &self.blocks[self.block_of(pos)?];
+        let line = (pos - b.start) / self.per_line;
+        (!b.collapsed).then(|| self.line_at(b, line)..self.line_at(b, line + 1))
     }
     fn slot(&self) -> f32 {
         if self.horizontal {
@@ -220,7 +286,7 @@ impl Layout {
             return None;
         }
         let i = pos - b.start;
-        let main = self.items_at(b) + f64::from(i / self.per_line) * self.line();
+        let main = self.line_at(b, i / self.per_line);
         Some((
             main,
             self.cross_start() + (i % self.per_line) as f32 * self.slot(),
@@ -230,10 +296,13 @@ impl Layout {
     /// Screen rectangle of an item. `origin` = top-left of the visible area, `offset` = scroll position.
     pub fn rect(&self, pos: u32, origin: Pos2, offset: (f64, f64)) -> Option<Rect> {
         let (main, cross) = self.place(pos)?;
-        Some(Rect::from_min_size(
-            self.to_screen(main, f64::from(cross), origin, offset),
-            self.cell,
-        ))
+        let mut size = self.cell;
+        if self.horizontal {
+            let line = self.line_span(pos)?;
+            size.x = (line.end - line.start) as f32;
+        }
+        let min = self.to_screen(main, f64::from(cross), origin, offset);
+        Some(Rect::from_min_size(min, size))
     }
 
     pub fn to_screen(&self, main: f64, cross: f64, origin: Pos2, offset: (f64, f64)) -> Pos2 {
@@ -278,15 +347,15 @@ impl Layout {
         if b.collapsed || main.end <= main.start {
             return 0..0;
         }
-        let at = self.items_at(b);
         let lines = b.len.div_ceil(self.per_line);
-        let first = ((main.start - at) / self.line())
-            .floor()
-            .clamp(0.0, f64::from(lines)) as u32;
-        let last = ((main.end - at) / self.line())
-            .ceil()
-            .clamp(0.0, f64::from(lines)) as u32;
-        first..last.max(first)
+        let first = self.line_from(b, main.start).unwrap_or(0).min(lines);
+        let last = match self.line_from(b, main.end) {
+            // A line that only starts there is not reached.
+            Some(line) if self.line_at(b, line) < main.end => line + 1,
+            Some(line) => line,
+            None => 0,
+        };
+        first..last.min(lines).max(first)
     }
 
     /// Items touching the given main range, as contiguous ranges of positions.
@@ -321,12 +390,14 @@ impl Layout {
         if b.collapsed {
             return Hit::Empty;
         }
-        let line = ((main - self.items_at(b)) / self.line()).floor();
+        let Some(line) = self.line_from(b, main) else {
+            return Hit::Empty;
+        };
         let slot = ((cross - f64::from(self.cross_start())) / f64::from(self.slot())).floor();
-        if line < 0.0 || slot < 0.0 || slot >= f64::from(self.per_line) {
+        if slot < 0.0 || slot >= f64::from(self.per_line) {
             return Hit::Empty;
         }
-        let item = line as u64 * u64::from(self.per_line) + slot as u64;
+        let item = u64::from(line) * u64::from(self.per_line) + slot as u64;
         if item < u64::from(b.len) {
             Hit::Item(b.start + item as u32)
         } else {
@@ -343,8 +414,8 @@ impl Layout {
         let mut out = Vec::new();
         for b in &self.blocks[self.visible_blocks(main.clone())] {
             for line in self.lines_in(b, &main) {
-                let top = self.items_at(b) + f64::from(line) * self.line();
-                if top + self.line() - m <= main.start || top + m >= main.end {
+                let (top, bottom) = (self.line_at(b, line), self.line_at(b, line + 1));
+                if bottom - m <= main.start || top + m >= main.end {
                     continue;
                 }
                 let base = line * self.per_line;
@@ -417,6 +488,22 @@ impl Layout {
         }
     }
 
+    /// As far as column and target fit on the screen together, but at least one column.
+    fn page_of_columns(&self, pos: u32, forward: bool, page: f64) -> Option<u32> {
+        let from = self.line_span(pos)?;
+        let mut at = pos;
+        while let Some(next) = self.step_line(at, forward) {
+            let to = self.line_span(next)?;
+            if at != pos && to.end.max(from.end) - to.start.min(from.start) > page {
+                return Some(at);
+            }
+            at = next;
+        }
+        // Less than a page left: go to the very end, like Explorer.
+        let end = if forward { self.last()? } else { self.first()? };
+        (end != pos).then_some(end)
+    }
+
     /// Target of a navigation key. `None` = nowhere to go. `page` = visible extent along the main axis.
     pub fn step(&self, pos: u32, step: Step, page: f32) -> Option<u32> {
         let single = self.per_line == 1 && !self.horizontal;
@@ -432,8 +519,11 @@ impl Layout {
             Step::Left | Step::Right if single => None,
             Step::Left => self.step_one(pos, false),
             Step::Right => self.step_one(pos, true),
+            Step::PageUp | Step::PageDown if self.horizontal => {
+                self.page_of_columns(pos, step == Step::PageDown, f64::from(page))
+            }
             Step::PageUp | Step::PageDown => {
-                let lines = (f64::from(page) / self.line()).floor().max(2.0) as usize - 1;
+                let lines = (page / self.cell.y).floor().max(2.0) as usize - 1;
                 let forward = step == Step::PageDown;
                 let mut at = pos;
                 for _ in 0..lines {
@@ -462,6 +552,8 @@ mod tests {
             row: 26.0,
             text: 16.0,
             list_width: 200.0,
+            // As many as any test here needs.
+            list_columns: (0..=200_000).map(|n| f64::from(n) * 200.0).collect(),
             details_width: 500.0,
         }
     }
@@ -575,6 +667,49 @@ mod tests {
         assert_eq!(l.step(0, Step::Right, 800.0), Some(10));
         assert_eq!(l.step(9, Step::Down, 800.0), Some(10));
         assert_eq!(l.place(10), Some((200.0, 0.0)));
+    }
+
+    /// Every column has its own width, a collapsed group in between is one column.
+    #[test]
+    fn columns_of_different_width() {
+        let groups = [span("a", 0, 25), span("b", 25, 5), span("c", 30, 12)];
+        let closed = |g: &str| g == "b";
+        let m = metrics(400.0, HEADER + 260.0);
+        assert_eq!(list_rows(m.size, true, m.row), 10);
+        let lines = list_lines(42, &groups, &closed, 10);
+        assert_eq!(lines, [0..10, 10..20, 20..25, 25..25, 30..40, 40..42]);
+        let columns = [0.0, 150.0, 400.0, 600.0, 750.0, 1000.0, 1160.0];
+        let m = Metrics {
+            list_columns: columns.into(),
+            ..m
+        };
+        let l = Layout::new(ViewMode::List, 42, &groups, &closed, m);
+        assert_eq!((l.per_line, l.total), (10, 1160.0));
+        for (pos, left, right) in [(9, 0.0, 150.0), (12, 150.0, 400.0), (41, 1000.0, 1160.0)] {
+            let r = l.rect(pos, pos2(0.0, 0.0), (0.0, 0.0)).unwrap();
+            assert_eq!((r.left(), r.right()), (left, right));
+            // Every edge belongs to the column that starts there.
+            let y = f64::from(r.center().y);
+            for x in [left, right - 1.0] {
+                assert_eq!(l.hit(f64::from(x), y), Hit::Item(pos), "{pos} {x}");
+            }
+        }
+        assert_eq!(l.hit(1160.0, 40.0), Hit::Empty);
+        assert_eq!(l.hit(650.0, 40.0), Hit::Empty, "collapsed");
+        assert_eq!(l.hit(650.0, 4.0), Hit::Header(1));
+        let header = l.header_rect(0, pos2(0.0, 0.0), (0.0, 0.0)).unwrap();
+        assert_eq!(header.width(), 600.0);
+        assert_eq!(l.visible_items(150.0..400.0), vec![10..20]);
+        assert_eq!(l.visible_items(149.0..401.0), vec![0..25]);
+        assert_eq!(l.visible_items(500.0..800.0), vec![20..25, 30..40]);
+        let head = f64::from(HEADER);
+        assert_eq!(l.in_rect(390.0..410.0, head..head + 20.0, 0.0), [10, 20]);
+        // 150 + 250 fit into 400, the next one does not; the short last column takes the closest item.
+        assert_eq!(l.step(3, Step::PageDown, 400.0), Some(13));
+        assert_eq!(l.step(13, Step::PageDown, 100.0), Some(23));
+        assert_eq!(l.step(23, Step::PageDown, 5000.0), Some(41));
+        assert_eq!(l.step(33, Step::PageUp, 410.0), Some(23));
+        assert_eq!(l.step(41, Step::PageDown, 400.0), None);
     }
 
     #[test]

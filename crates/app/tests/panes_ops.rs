@@ -902,3 +902,33 @@ fn work_left_in_a_temporary_folder_is_one_click_away() {
     assert_eq!(*t.pane().location(), loc(dir.path()));
     assert_eq!(t.names(), ["report edited.txt"]);
 }
+
+#[test]
+fn after_deleting_the_next_item_has_the_focus() {
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    // (clicked first, then with Shift), and where the arrow keys go on from.
+    for (from, to, next) in [
+        ("c", "c", "d"),
+        ("b", "d", "e"),
+        ("d", "b", "e"),
+        ("f", "h", "e"),
+        ("a", "h", ""),
+    ] {
+        let dir = folder(&names);
+        let mut t = T::open(dir.path());
+        t.click(from, NONE);
+        t.click(to, SHIFT);
+        let doomed = t.selected();
+        t.key(Key::Delete, NONE);
+        t.steps(2);
+        t.idle();
+        t.wait("gone", |a| names_of(a).iter().all(|n| !doomed.contains(n)));
+        let focus = t.focus().unwrap_or_default();
+        assert_eq!(focus, next, "{from} to {to}");
+        assert!(t.selected().is_empty(), "nothing more may be deleted");
+    }
+}
+
+fn names_of(a: &fx_app::App) -> Vec<String> {
+    names(a.pane())
+}
