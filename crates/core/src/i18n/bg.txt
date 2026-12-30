@@ -614,6 +614,17 @@ tr: Друг избран елемент би получил същото име
 en: An item with this name already exists
 tr: Вече има елемент с това име
 
+# ---- Tools for whole folders ----
+
+en: What takes up the space
+tr: Какво заема място
+
+en: Find duplicate files
+tr: Намиране на еднакви файлове
+
+en: Compare folders
+tr: Сравняване на папки
+
 # ---- Buttons ----
 
 en: Cancel

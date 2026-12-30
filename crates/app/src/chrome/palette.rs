@@ -6,6 +6,7 @@ use super::places::Places;
 use super::toolbar::{VIEW_MODES, can};
 use super::widgets;
 use crate::Action;
+use crate::action::ToolKind;
 use crate::state::App;
 use eframe::egui::{
     self, Id, Key, Modal, Modifiers, Sense, TextEdit, Ui, accesskit::Role, pos2, vec2,
@@ -200,6 +201,27 @@ fn commands(app: &App) -> Vec<Command> {
         msg("Bulk rename"),
         "",
         Action::ShowBulkRename,
+    );
+    add(
+        true,
+        Icon::Drive,
+        msg("What takes up the space"),
+        "",
+        Action::ShowTool(ToolKind::DriveMap),
+    );
+    add(
+        true,
+        Icon::Copy,
+        msg("Find duplicate files"),
+        "",
+        Action::ShowTool(ToolKind::Duplicates),
+    );
+    add(
+        true,
+        Icon::DualPane,
+        msg("Compare folders"),
+        "",
+        Action::ShowTool(ToolKind::Compare),
     );
     add(
         c.delete,

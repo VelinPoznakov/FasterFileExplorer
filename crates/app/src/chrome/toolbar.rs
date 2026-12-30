@@ -6,6 +6,7 @@ use super::widgets::{
     segments_width,
 };
 use crate::Action;
+use crate::action::ToolKind;
 use crate::state::{App, LoadState};
 use eframe::egui::{self, Ui};
 use fx_core::Location;
@@ -489,6 +490,22 @@ fn more(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, rest: Vec<Block>, size: f
             c.create,
             Action::OpenTerminal,
         );
+        menu_separator(ui, t);
+        for (icon, text, kind) in [
+            (
+                Icon::Drive,
+                tr("What takes up the space"),
+                ToolKind::DriveMap,
+            ),
+            (
+                Icon::Copy,
+                tr("Find duplicate files"),
+                ToolKind::Duplicates,
+            ),
+            (Icon::DualPane, tr("Compare folders"), ToolKind::Compare),
+        ] {
+            item(ui, icon, text, "", true, Action::ShowTool(kind));
+        }
         menu_separator(ui, t);
         item(
             ui,

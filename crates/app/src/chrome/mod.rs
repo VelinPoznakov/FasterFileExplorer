@@ -8,8 +8,11 @@
 mod address;
 mod bulk;
 mod combos;
+mod compare;
 mod conflicts;
 mod dialogs;
+mod drive_map;
+mod duplicates;
 mod explorer_entry;
 mod fonts;
 mod icons;
@@ -37,6 +40,7 @@ mod text_view;
 mod theme;
 mod toasts;
 mod toolbar;
+mod tools;
 mod tree;
 mod updates;
 mod widgets;
@@ -589,6 +593,11 @@ pub fn handle(ctx: &egui::Context, app: &mut App, action: Action) {
         Action::ShowBulkRename => {
             if let Some(bulk) = bulk::BulkRename::new(app) {
                 app.chrome.dialogs.open(Dialog::Bulk(Box::new(bulk)));
+            }
+        }
+        Action::ShowTool(kind) => {
+            if let Some(tool) = tools::open(app, kind) {
+                app.chrome.dialogs.open(Dialog::Tool(tool));
             }
         }
         Action::ConfirmDelete { paths, permanent } if !paths.is_empty() => {

@@ -132,6 +132,7 @@ pub enum Action {
     ShowSettings,
     ShowShortcuts,
     ShowBulkRename,
+    ShowTool(ToolKind),
     ConfirmDelete {
         paths: Vec<PathBuf>,
         permanent: bool,
@@ -183,4 +184,15 @@ pub enum Action {
         text: String,
         error: bool,
     },
+}
+
+/// Dialogs that work on whole folders (`chrome::tools`). They start with the folder of the active pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolKind {
+    /// What takes up the space, as a picture.
+    DriveMap,
+    /// Files with the same content.
+    Duplicates,
+    /// Differences between two folders, and making them equal.
+    Compare,
 }

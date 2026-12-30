@@ -36,6 +36,7 @@ pub enum Dialog {
     },
     EmptyBin,
     Bulk(Box<BulkRename>),
+    Tool(Box<dyn super::tools::Tool>),
     Settings,
     Shortcuts,
     About,
@@ -121,6 +122,7 @@ pub fn show(ui: &Ui, app: &mut App) {
     let screen = ctx.content_rect().size();
     let wanted = match &open.dialog {
         Dialog::Bulk(_) => 720.0,
+        Dialog::Tool(tool) => tool.width(),
         Dialog::Shortcuts => 640.0,
         Dialog::Settings => 520.0,
         Dialog::Errors { .. } => 560.0,
@@ -153,6 +155,7 @@ pub fn show(ui: &Ui, app: &mut App) {
                 } => undo_changed(ui, app, &t, fresh, label, *redo, changed),
                 Dialog::EmptyBin => empty_bin(ui, app, &t, fresh),
                 Dialog::Bulk(bulk) => close_if(bulk.show(ui, app, &t, fresh)),
+                Dialog::Tool(tool) => close_if(tool.show(ui, app, &t, fresh)),
                 Dialog::Settings => super::settings_page::show(ui, app, &t, fresh),
                 Dialog::Shortcuts => shortcuts(ui, &t, fresh),
                 Dialog::About => about(ui, app, &t, fresh),
