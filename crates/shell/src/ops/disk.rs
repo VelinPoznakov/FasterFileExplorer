@@ -178,9 +178,15 @@ pub fn flush_open(path: &Path) -> std::result::Result<File, Trouble> {
     Ok(result?)
 }
 
-/// Same for a folder and the names in it. Not every drive can do that.
+/// Same for a folder and the names in it. Some drives cannot do that, and FAT only claims to have done it.
 pub fn flush_folder(path: &Path) -> Step {
     Ok(open(path, FILE_ADD_FILE.0, 0)?.sync_all()?)
+}
+
+/// Same for a link, not for what it leads to.
+pub fn flush_link(path: &Path) -> Step {
+    // The same right for files and folders.
+    Ok(open(path, FILE_ADD_FILE.0, FILE_FLAG_OPEN_REPARSE_POINT.0)?.sync_all()?)
 }
 
 /// Plays a drive on which a change of nothing but the case has no effect, below this folder.
@@ -768,6 +774,8 @@ pub struct Volume {
     pub threads: usize,
     /// Nothing else should be written at the same time as a larger file.
     pub one_by_one: bool,
+    /// Has new names and all other changes of that kind on the disk in the order in which they were made.
+    pub in_order: bool,
 }
 
 impl Volume {
@@ -779,6 +787,7 @@ impl Volume {
             max_file: u64::MAX,
             threads: threads(folder),
             one_by_one: one_by_one(folder),
+            in_order: false,
         };
         let (mut free, mut flags, mut name) = (0u64, 0u32, [0u16; 64]);
         // SAFETY: pointers to live locals; the buffer is passed with its length.
@@ -791,6 +800,9 @@ impl Volume {
                     .is_ok()
             {
                 this.streams = flags & FILE_NAMED_STREAMS != 0;
+                // Not a server, which may have anything behind it that calls itself NTFS.
+                this.in_order = from_buf(&name) == "NTFS"
+                    && [DRIVE_FIXED, DRIVE_REMOVABLE].contains(&GetDriveTypeW(&root));
                 if from_buf(&name) == "FAT32" {
                     this.max_file = u64::from(u32::MAX);
                 }

@@ -76,6 +76,10 @@ impl Facts {
     pub fn is_dir(&self) -> bool {
         self.attrs & ATTR_DIRECTORY != 0
     }
+    /// The same item, and nothing at all has happened to it.
+    pub fn is_untouched(&self, before: &Self) -> bool {
+        self.is_still(before) && self.changed == before.changed
+    }
     /// The same item with the same contents, as far as size and date can tell.
     fn is_still(&self, before: &Self) -> bool {
         self.id == before.id
@@ -289,6 +293,22 @@ pub fn before_copying(path: &Path) -> Result<Facts, Trouble> {
         facts.changed = 0;
     }
     Ok(facts)
+}
+
+/// What the copy of a file that was like `before` is like right after it has got its place, to recognise it later on.
+/// `None`: something may have happened to it already, or might happen without showing.
+pub fn after_placing(path: &Path, before: &Facts) -> Option<Facts> {
+    /// Drives round the date that the copy has from the original.
+    const STEP: u64 = 20_000_000;
+    let now = clock::now();
+    let facts = facts(path, false).ok()?;
+    if facts.is_link {
+        return Some(facts);
+    }
+    // Whoever writes to it from now on gives it another date than this one, unless the original is just as new.
+    let is_old = || Clock::of(path, facts.id.volume).wait(facts.modified, now);
+    let is_ours = facts.size == before.size && facts.modified.abs_diff(before.modified) <= STEP;
+    (is_ours && is_old().is_none()).then_some(facts)
 }
 
 /// For names that were taken, but by nothing that could be found. Each time a little later; false = give up.
@@ -594,10 +614,11 @@ pub fn delete(path: &Path, id: &Id) -> Step {
 /// The date alone does not prove that: programs put it back after a change. The time of the last change does, unless a
 /// program goes out of its way to set that as well. But it also moves when a virus scanner or somebody else changes nothing
 /// but attributes, rights or names. Then, and where that time is not known, `is_copied` has to compare the contents. Nobody
-/// can write to the file meanwhile.
+/// can write to the file meanwhile. So it has to if it is not `sure` that the copy is still what it was.
 pub fn delete_unchanged(
     path: &Path,
     before: &Facts,
+    sure: bool,
     is_copied: impl FnOnce() -> Result<bool, Trouble>,
 ) -> Step {
     let file = OpenOptions::new()
@@ -606,7 +627,7 @@ pub fn delete_unchanged(
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
         .open(path)?;
     let now = facts_of(&file)?;
-    let untouched = before.changed != 0 && now.changed == before.changed;
+    let untouched = sure && before.changed != 0 && now.changed == before.changed;
     if !now.is_still(before) || !(untouched || is_copied()?) {
         return Err(Trouble::Other(CHANGED.into()));
     }
@@ -1313,7 +1334,7 @@ mod tests {
         assert_eq!(relocate(&a, &fa.id, &b, None), Err(Trouble::Exists));
         fs::write(&b, "changed").unwrap();
         assert_eq!(relocate(&a, &fa.id, &b, Some(&fb)), Err(Trouble::Exists));
-        assert!(delete_unchanged(&b, &fb, || Ok(true)).is_err() && b.exists());
+        assert!(delete_unchanged(&b, &fb, true, || Ok(true)).is_err() && b.exists());
         // Changed, whatever the date says, if the drive can tell. Not within the same step of the clock.
         let old = facts(&b, false).unwrap();
         std::thread::sleep(Duration::from_millis(50));
@@ -1327,7 +1348,7 @@ mod tests {
         assert_eq!(fb.changed, 0);
         // While somebody writes to it, it is left alone.
         let writer = OpenOptions::new().append(true).open(&a).unwrap();
-        assert!(delete_unchanged(&a, &fa, || Ok(true)).is_err());
+        assert!(delete_unchanged(&a, &fa, true, || Ok(true)).is_err());
         drop(writer);
         relocate(&a, &fa.id, &b, Some(&fb)).unwrap();
         assert_eq!(
@@ -1339,12 +1360,12 @@ mod tests {
             "replaced itself"
         );
         // Its name, rights or attributes have changed: the contents decide.
-        assert!(delete_unchanged(&b, &fa, || Ok(false)).is_err() && b.exists());
-        delete_unchanged(&b, &fa, || Ok(true)).unwrap();
+        assert!(delete_unchanged(&b, &fa, true, || Ok(false)).is_err() && b.exists());
+        delete_unchanged(&b, &fa, true, || Ok(true)).unwrap();
         // Nothing has happened to this one, so nobody needs to read it, if the drive can tell.
         let c = write(&d.join("c"), "c");
         let fc = facts(&c, false).unwrap();
-        delete_unchanged(&c, &fc, || Ok(fc.changed == 0)).unwrap();
+        delete_unchanged(&c, &fc, true, || Ok(fc.changed == 0)).unwrap();
         assert!(names(&d).is_empty());
     }
 

@@ -484,6 +484,90 @@ fn originals_stay_if_the_names_of_the_copies_may_not_last() {
     }
 }
 
+/// The same where nobody knows in which order the drive writes: then every single name counts.
+#[test]
+fn every_name_has_to_last_where_the_order_is_not_known() {
+    if missing(RIGHTS) {
+        return;
+    }
+    let (_t, d) = temp();
+    let (from, into) = (d.join("s"), d.join("t"));
+    fs::create_dir(&from).unwrap();
+    fs::create_dir(&into).unwrap();
+    for name in ["a", "b", "c"] {
+        fs::write(from.join(name), vec![5; 3 << 20]).unwrap();
+    }
+    let sources = ["a", "b", "c"].map(|name| from.join(name));
+    let (arrived, at_the_stop) = channel();
+    let (go_on, wait) = channel();
+    STOPS.lock().push((sources[0].clone(), arrived, wait));
+    let shared = Arc::new(Shared::new(Arc::default(), Arc::default(), quiet()));
+    let out = std::thread::scope(|scope| {
+        let work = scope.spawn(|| {
+            let mut engine = Engine::new(shared.clone(), 0, true);
+            engine.no_order = true;
+            engine.run(mv(&[&sources[0], &sources[1], &sources[2]], &into, false));
+            shared.take_outcome()
+        });
+        at_the_stop.recv_timeout(PATIENCE).unwrap();
+        let path = into.join("b");
+        let path = path.to_str().unwrap();
+        assert!(tool("icacls", &[path, "/deny", "*S-1-1-0:(WD,AD)"]));
+        go_on.send(()).unwrap();
+        let out = work.join().unwrap();
+        tool("icacls", &[path, "/reset"]);
+        out
+    });
+    assert_eq!(names(&from), ["b"], "{out:?}");
+    assert_eq!(names(&into), ["a", "b", "c"], "{out:?}");
+    assert_eq!(out.errors.len(), 1, "{out:?}");
+}
+
+/// A sync tool or another program writes to the copy while other files are still being moved.
+#[test]
+fn an_original_stays_if_its_copy_has_been_changed() {
+    let server = |tells_changes| Server {
+        ahead: 3600,
+        step: 2,
+        tells_changes,
+    };
+    for server in [None, Some(server(true)), Some(server(false))] {
+        for case in ["rewritten", "another file", "date put back", "only touched"] {
+            // A drive that tells nothing about changes cannot tell about this one either.
+            if case == "date put back" && server.is_some_and(|s| !s.tells_changes) {
+                continue;
+            }
+            let hour_ago = clock::now() as i64 - 36_000_000_000;
+            let (out, (_t, d)) = changed_after_copying(
+                server,
+                |file| stamp(file, hour_ago, hour_ago),
+                |file| {
+                    let copy = file.parent().unwrap().with_file_name("t").join("f");
+                    let date = date_of(&copy);
+                    if case == "another file" {
+                        fs::remove_file(&copy).unwrap();
+                    }
+                    let text = if case == "only touched" { "one" } else { "two" };
+                    match server {
+                        Some(server) => server.save(&copy, text, None),
+                        None => fs::write(&copy, text).unwrap(),
+                    }
+                    if case == "date put back" {
+                        stamp(&copy, date, 0);
+                    }
+                    true
+                },
+            )
+            .expect("never at the right moment");
+            let what = format!("{server:?} {case}: {out:?}");
+            let is_moved = case == "only touched";
+            assert_eq!(d.join("s/f").exists(), !is_moved, "{what}");
+            assert_eq!(out.errors.is_empty(), is_moved, "{what}");
+            assert_eq!(read(d.join("t/f")), if is_moved { "one" } else { "two" });
+        }
+    }
+}
+
 /// Where no file can be written to any more, the folder itself serves for that.
 #[test]
 fn names_in_a_folder_can_be_made_to_last() {
