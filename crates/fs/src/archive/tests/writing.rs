@@ -5,6 +5,8 @@ use std::fs::OpenOptions;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+mod damaged;
+
 fn extract(zip: &Path, dest: &Path, entries: Option<&[&str]>) -> OpOutcome {
     let entries = entries.map(|e| e.iter().map(|s| s.to_string()).collect());
     finish(&start_extract(zip.into(), dest.into(), entries, no_wake()))
