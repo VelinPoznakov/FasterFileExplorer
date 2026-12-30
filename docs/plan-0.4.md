@@ -15,9 +15,11 @@ Order: the errors found while 0.3 was reviewed, then speed. Nothing with a known
 
 - Searching a whole drive and adding up folder sizes: done on Windows with an index of our own (`crates/fs/src/index.rs`). It needs no
   administrator rights and no Windows Search, and is checked against the list of changes that NTFS keeps, so it does not show anything outdated.
-  Only NTFS on built-in drives; everything else is read as before.
-- Large copies while the drive is still busy with earlier ones.
-- Pictures in the preview: to be measured.
+  Only NTFS on built-in drives; everything else is read as before. While the app copies, moves or renames, no folder is read for it.
+- Large copies while the drive is still busy with earlier ones: done. As long as Windows has more than 240 MB to write, it copies itself: our
+  way past the cache would only be in each other's way. 2 GB right after another 2 GB: 1.2 instead of 1.4 seconds (on battery).
+- Pictures in the preview: done. Half of the processor cores decode instead of a quarter, together within 400 MB of memory (4 threads: 62 pictures
+  of 12 megapixels a second, 8 threads: 112). For small previews only the first 128 KB of a photo are read, if the camera has put one there.
 
 ## Later
 
