@@ -27,6 +27,7 @@ features = [
     "Foundation",
     "Storage_Streams",
     "Wdk_Storage_FileSystem",
+    "Wdk_System_SystemInformation",
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Dwm",

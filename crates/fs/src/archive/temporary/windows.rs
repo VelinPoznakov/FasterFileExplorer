@@ -103,7 +103,8 @@ impl Drop for Temporary {
 /// also closes it when this process is killed. Unlike a temporary name this costs next to nothing.
 ///
 /// Others can open the file meanwhile if they do not mind that it may be deleted, and whether it goes or stays does not depend
-/// on them. Only `can_keep` tells whether the disk supports this. After a power failure an unfinished file can be left, as with every other way that does not wait for the disk.
+/// on them. Only `can_keep` tells whether the disk supports this. After a power failure an unfinished file can be left, as
+/// with every other way that does not wait for the disk.
 pub(in crate::archive) struct Vanishing {
     path: PathBuf,
     file: File,

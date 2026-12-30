@@ -13,12 +13,14 @@ const DIRECT: Patience = Patience {
     too_slow: 0.0,
     behind: Duration::ZERO,
     or_system: false,
+    unwritten: u64::MAX,
     cut: None,
 };
 const CHANGING: Patience = Patience {
     too_slow: f64::INFINITY,
     behind: Duration::ZERO,
     or_system: false,
+    unwritten: u64::MAX,
     cut: None,
 };
 
@@ -596,6 +598,31 @@ fn a_slow_drive_gets_a_rest() {
     );
     assert!(!d.join("3").exists());
     *SLOW.lock() = None;
+}
+
+/// As long as the system writes out what is in its cache, it copies faster itself.
+#[test]
+fn a_drive_with_much_to_write_is_left_to_the_system() {
+    if !suited() {
+        return;
+    }
+    let (_t, d) = temp();
+    let (from, to) = (d.join("from"), d.join("to"));
+    fs::write(&from, noise(1 << 20)).unwrap();
+    // Just written, so there is something.
+    let left = unwritten();
+    assert!((1 << 20..1 << 40).contains(&left), "{left}");
+    let patience = Patience {
+        unwritten: 0,
+        ..PATIENCE
+    };
+    assert_eq!(attempt(&from, &to, patience, None).result, Ok(false));
+    assert!(!to.exists());
+    let patience = Patience {
+        or_system: true,
+        ..DIRECT
+    };
+    assert_eq!(attempt_suited(&from, &to, patience, None).result, Ok(true));
 }
 
 #[test]

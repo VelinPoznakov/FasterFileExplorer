@@ -5,10 +5,11 @@ Order: the errors found while 0.3 was reviewed, then speed. Nothing with a known
 ## 1. Errors and gaps
 
 - Searches say how many folders they could not read: done.
-- Windows notices when a file changes while it is compressed.
-- Small files are extracted under a temporary name first, so that a crash cannot leave an incomplete one.
-- A cut that is made while an earlier one is still being pasted is not forgotten.
-- The list of licences is complete and checked.
+- Windows notices when a file changes while it is compressed: done.
+- Small files that are being extracted disappear by themselves when the app is killed (Windows; not on FAT and exFAT): done. A temporary name for
+  each would take one and a half times as long.
+- A cut that is made while an earlier one is still being pasted is not forgotten: done.
+- The list of licences is complete and checked on GitHub: done.
 
 ## 2. Speed
 

@@ -14,6 +14,7 @@ use std::io::{BufRead, BufReader, Cursor, Read, Seek};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::time::Duration;
+use zune_core::bytestream::ZCursor;
 
 /// Pictures larger than this are not worth the time and memory (a decoded pixel takes three to eight bytes).
 const MAX_MEMORY: u64 = 400 << 20;
@@ -23,6 +24,11 @@ const MAX_SIDE: u32 = 40_000;
 const MAX_FILE: u64 = 500 << 20;
 /// Up to this size a file is read at once, so that it is open only for a moment.
 const READ_AT_ONCE: u64 = 48 << 20;
+
+/// The previews that cameras store with their pictures are 160 pixels wide, and at the beginning of the file. From a stick or
+/// a server, reading the rest takes much longer than everything else.
+const LARGEST_PREVIEW: u32 = 160;
+const BEGINNING: u64 = 128 << 10;
 
 /// Types that may have a thumbnail on this computer, by extension (any case).
 pub fn is_supported(ext: &str) -> bool {
@@ -79,8 +85,14 @@ fn decode_file(path: &Path, ext: &str, px: u32, stopped: &dyn Fn() -> bool) -> O
         return decode(BufReader::<File>::with_capacity(1 << 20, file), px, stopped);
     }
     let mut data = Vec::with_capacity(size as usize + 1);
+    if px <= LARGEST_PREVIEW && size > 2 * BEGINNING {
+        file.by_ref().take(BEGINNING).read_to_end(&mut data).ok()?;
+        if let Some(image) = from_beginning(&data, px) {
+            return Some(image);
+        }
+    }
     file.by_ref()
-        .take(READ_AT_ONCE + 1)
+        .take(READ_AT_ONCE + 1 - data.len() as u64)
         .read_to_end(&mut data)
         .ok()?;
     drop(file);
@@ -99,6 +111,31 @@ pub(crate) fn from_memory(data: &[u8], px: u32, stopped: &dyn Fn() -> bool) -> O
     }
 }
 
+/// The preview in the first part of a JPEG file, if it is good enough.
+fn from_beginning(data: &[u8], px: u32) -> Option<Image> {
+    let decoder = headers(data)?;
+    let (width, height) = decoder.dimensions()?;
+    let shape = (width as u32, height as u32);
+    let exif = decoder.exif()?;
+    let small = embedded(exif, shape.0, shape.1, px)?;
+    let orientation = Orientation::from_exif_chunk(exif).unwrap_or(Orientation::NoTransforms);
+    Some(finish(small, shape, orientation, px))
+}
+
+/// Everything in front of the picture itself.
+fn headers(data: &[u8]) -> Option<zune_jpeg::JpegDecoder<ZCursor<&[u8]>>> {
+    if !data.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return None;
+    }
+    let options = zune_core::options::DecoderOptions::default()
+        .set_strict_mode(false)
+        .set_max_width(MAX_SIDE as usize)
+        .set_max_height(MAX_SIDE as usize);
+    let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(data), options);
+    decoder.decode_headers().ok()?;
+    Some(decoder)
+}
+
 enum Reduced {
     Picture(Image),
     Stopped,
@@ -109,18 +146,10 @@ enum Reduced {
 /// Large JPEG pictures, decoded at a half, a quarter or an eighth of their size right away: that leaves out most of the
 /// computation.
 fn reduced_jpeg(data: &[u8], px: u32, stopped: &dyn Fn() -> bool) -> Reduced {
-    use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
-    if !data.starts_with(&[0xFF, 0xD8, 0xFF]) {
+    use zune_core::colorspace::ColorSpace;
+    let Some(mut decoder) = headers(data) else {
         return Reduced::NotPossible;
-    }
-    let options = DecoderOptions::default()
-        .set_strict_mode(false)
-        .set_max_width(MAX_SIDE as usize)
-        .set_max_height(MAX_SIDE as usize);
-    let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(data), options);
-    if decoder.decode_headers().is_err() {
-        return Reduced::NotPossible;
-    }
+    };
     let (Some((width, height)), Some(colors)) = (decoder.dimensions(), decoder.input_colorspace())
     else {
         return Reduced::NotPossible;
@@ -595,6 +624,70 @@ mod tests {
                 near(&load(&path, 100, &always()).unwrap(), 5, 5, RED),
                 "letterboxed preview used"
             );
+        }
+    }
+
+    #[test]
+    fn a_preview_does_not_need_the_whole_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let full = jpeg(&photo(2000, 1000));
+        let preview = jpeg(&picture(160, 80));
+        let mut data = with_exif(&full, 1, Some(&preview), false);
+        assert!(data.len() as u64 > 2 * BEGINNING);
+        let good = save(dir.path(), "good.jpg", &data);
+        // Only what is not needed is damaged.
+        data[BEGINNING as usize..].fill(0);
+        let bad = save(dir.path(), "bad.jpg", &data);
+        let expected = load(&good, 100, &always()).unwrap();
+        let image = load(&bad, 100, &always()).unwrap();
+        assert_eq!((image.width, image.height), (100, 50));
+        assert!(near(&image, 5, 5, RED) && near(&image, 95, 5, BLUE));
+        assert!(image.rgba == expected.rgba);
+        // The preview is too small, or there is none: all of the file counts.
+        let large = load(&good, 200, &always()).unwrap();
+        assert!(!near(&large, 5, 5, RED));
+        let plain = save(dir.path(), "plain.jpg", &full);
+        let image = load(&plain, 100, &always()).unwrap();
+        let whole = from_memory(&full, 100, &always()).unwrap();
+        assert!(image.rgba == whole.rgba);
+    }
+
+    /// Icons and small pictures of a folder with photos: how many threads are worth it.
+    #[test]
+    #[ignore = "measurement"]
+    fn speed_of_a_folder() {
+        let photos: Vec<Vec<u8>> = (0..4)
+            .map(|i| {
+                let mut out = Vec::new();
+                JpegEncoder::new_with_quality(&mut out, 92)
+                    .encode_image(&photo(4000 + i, 3000))
+                    .unwrap();
+                out
+            })
+            .collect();
+        for px in [96, 256] {
+            for threads in [1, 2, 4, 6, 8, 12] {
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                let start = std::time::Instant::now();
+                std::thread::scope(|scope| {
+                    for _ in 0..threads {
+                        scope.spawn(|| {
+                            loop {
+                                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if i >= 96 {
+                                    break;
+                                }
+                                from_memory(&photos[i % 4], px, &always()).unwrap();
+                            }
+                        });
+                    }
+                });
+                let time = start.elapsed().as_secs_f64();
+                println!(
+                    "{px} px, {threads:2} threads: {:5.0} pictures/s",
+                    96.0 / time
+                );
+            }
         }
     }
 
