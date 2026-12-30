@@ -1,10 +1,11 @@
 use crate::helper::Outcome;
+pub use crate::types::{Image, ImageKey};
 use crate::util::{Apartment, Items, pump_pending, shell_item};
 use fx_core::ops::Wake;
 use parking_lot::Mutex;
 use std::collections::HashSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, SIZE};
@@ -33,51 +34,6 @@ use windows::core::{Free, HRESULT, HSTRING, Interface, Owned, PCWSTR, implement}
 
 /// Missing from the metadata.
 const E_PENDING: HRESULT = HRESULT(0x8000_000A_u32 as i32);
-
-/// What to draw. Doubles as the cache key on the UI side.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum ImageKey {
-    /// Generic icon of a file type; `ext` lower-case, "" = unknown file. No file access.
-    Ext {
-        ext: String,
-        px: u32,
-    },
-    /// Generic folder.
-    Folder {
-        px: u32,
-    },
-    /// Icon specific to this item (exe, lnk, ico, url, drives, special/customised folders).
-    Item {
-        path: PathBuf,
-        px: u32,
-    },
-    /// Content thumbnail, for the types of `thumbnail::is_supported`; `None` for all others, for files that are only in
-    /// the cloud, and with `cached_only`. `stamp` = modified time, only to invalidate caches.
-    Thumb {
-        path: PathBuf,
-        px: u32,
-        stamp: u64,
-        cached_only: bool,
-    },
-    ThisPc {
-        px: u32,
-    },
-    RecycleBin {
-        px: u32,
-        full: bool,
-    },
-    Network {
-        px: u32,
-    },
-}
-
-/// Premultiplied RGBA, tightly packed, top-down.
-#[derive(Clone, Debug)]
-pub struct Image {
-    pub width: u32,
-    pub height: u32,
-    pub rgba: Vec<u8>,
-}
 
 /// Three pools of worker threads: icons come from the shell, pictures from our own decoder (`thumbnail`), videos and
 /// documents from a helper process. So slow ones never delay the others. LIFO: newest requests first, so what is on screen now wins while scrolling.

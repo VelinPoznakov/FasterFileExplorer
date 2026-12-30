@@ -1,3 +1,4 @@
+pub use crate::types::{Decide, DragResult, DropAction, DropEvent};
 use crate::util::{data_object, data_paths, get_drop_effect, hwnd, message, set_drop_effect};
 use parking_lot::Mutex;
 use std::path::PathBuf;
@@ -26,14 +27,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, HRESULT, Ref, Result as WinResult, implement};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DropAction {
-    None,
-    Copy,
-    Move,
-    Link,
-}
-
 impl DropAction {
     fn effect(self) -> DROPEFFECT {
         match self {
@@ -57,15 +50,6 @@ impl DropAction {
             _ => Self::None,
         }
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DragResult {
-    /// The target performed (or accepted) this action. Never delete the sources afterwards: the target did what was needed.
-    Dropped(DropAction),
-    Cancelled,
-    /// The pointer came back over our own window with the button still down: OLE drag was ended, continue the internal drag.
-    ReturnedToWindow,
 }
 
 /// Documented for the key state of drops, but missing from the metadata.
@@ -216,28 +200,6 @@ fn post_button_up(window: isize, button: u32) {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum DropEvent {
-    /// Files from another program entered. Positions are physical client pixels.
-    Enter {
-        paths: Vec<PathBuf>,
-        x: i32,
-        y: i32,
-    },
-    Over {
-        x: i32,
-        y: i32,
-    },
-    Leave,
-    /// `action` is the action that was displayed when released.
-    Drop {
-        paths: Vec<PathBuf>,
-        x: i32,
-        y: i32,
-        action: DropAction,
-    },
-}
-
 /// Registered OLE drop target; revokes itself on drop. `decide(ctrl, shift, alt)` returns the action for the item
 /// currently under the pointer (the UI updates what it reads every frame); it is called during DragEnter/DragOver.
 /// Events go to `on_event` on the UI thread. Files are described by CF_HDROP only.
@@ -249,7 +211,6 @@ pub struct DropTarget {
     hwnd: isize,
 }
 
-pub type Decide = Arc<dyn Fn(bool, bool, bool) -> DropAction + Send + Sync>;
 type OnEvent = Arc<dyn Fn(DropEvent) + Send + Sync>;
 
 impl DropTarget {
