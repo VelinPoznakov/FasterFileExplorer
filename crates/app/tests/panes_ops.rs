@@ -452,6 +452,41 @@ fn zip_round_trip() {
     );
 }
 
+/// They are looked into like .zip files.
+#[test]
+fn seven_zip_files() {
+    let dir = folder(&["other.txt"]);
+    let archive = include_bytes!("../../fs/tests/data/tar-of-windows.7z");
+    fs::write(dir.path().join("Backup.7Z"), archive).unwrap();
+    let mut t = T::open(dir.path());
+    t.double_click("Backup.7Z");
+    t.wait("inside", |a| {
+        matches!(a.pane().location(), Location::Archive { .. }) && a.pane().load == LoadState::Ready
+    });
+    assert_eq!(t.names(), ["docs"]);
+    t.double_click("docs");
+    t.ready();
+    assert_eq!(t.names(), ["deep", "empty", "text.txt", "zero"]);
+    t.click("text.txt", NONE);
+    t.act(Action::CopyTo(dir.path().to_path_buf()));
+    t.idle();
+    let copy = fs::read_to_string(dir.path().join("text.txt")).unwrap();
+    assert_eq!(copy, "Здравей");
+    // Nothing in it can be changed.
+    t.act(Action::Rename);
+    t.steps(3);
+    t.h.get_by_label("Items inside an archive can't be changed. Extract them first.");
+    t.act(Action::Navigate(loc(dir.path())));
+    t.ready();
+    t.click("Backup.7Z", NONE);
+    t.act(Action::ExtractAll);
+    t.wait("extracted", |a| {
+        names(a.pane()).contains(&"Backup".into()) && a.ops.is_empty()
+    });
+    let copy = fs::read_to_string(dir.path().join("Backup/docs/deep/x.txt")).unwrap();
+    assert_eq!(copy, "content");
+}
+
 #[test]
 fn path_into_a_zip_file_opens_the_archive() {
     let dir = folder(&["docs/", "docs/x.txt"]);

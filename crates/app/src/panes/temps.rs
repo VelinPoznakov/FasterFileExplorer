@@ -1,4 +1,4 @@
-//! Temporary copies of files opened from inside a .zip: `%TEMP%\FasterFileExplorer\<process>-<time>-<number>\<file>`, on
+//! Temporary copies of files opened from inside an archive: `%TEMP%\FasterFileExplorer\<process>-<time>-<number>\<file>`, on
 //! macOS `~/Library/Application Support/FasterFileExplorer/opened/...`.
 //!
 //! Programs offer this folder when the user saves the read-only copy under another name, so it can come to hold work that

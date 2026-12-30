@@ -2076,6 +2076,27 @@ tr: Програмите на Windows не могат да работят с т�
 msg: The item is password-protected
 tr: Елементът е защитен с парола
 
+msg: The archive is password-protected
+tr: Архивът е защитен с парола
+
+msg: The archive is damaged
+tr: Архивът е повреден
+
+msg: The archive is damaged, and the item cannot be reached
+tr: Архивът е повреден и елементът не може да бъде достигнат
+
+msg: The item is damaged
+tr: Елементът е повреден
+
+msg: The item is damaged: its checksum is wrong
+tr: Елементът е повреден: контролната му сума е грешна
+
+msg: Unpacking the archive would need too much memory
+tr: Извличането от архива би изисквало твърде много памет
+
+msg: Skipped: the archive only says that this item is to be deleted
+tr: Пропуснато: архивът само посочва, че този елемент трябва да се изтрие
+
 msg: The compression method is not supported
 tr: Методът на компресиране не се поддържа
 
@@ -2363,8 +2384,8 @@ tr: Първо отворете папка.
 en: Items can't be created here. Open a folder first.
 tr: Тук не могат да се създават елементи. Първо отворете папка.
 
-en: Items inside a .zip can't be changed. Extract them first.
-tr: Елементите в .zip не могат да се променят. Първо ги извлечете.
+en: Items inside an archive can't be changed. Extract them first.
+tr: Елементите в архив не могат да се променят. Първо ги извлечете.
 
 en: A folder can't be copied or moved into itself.
 tr: Папка не може да се копира или премества в самата себе си.
@@ -2378,8 +2399,8 @@ tr: Не може да се отвори копие само за четене �
 en: Opened a read-only copy from {archive}. Extract it to make changes.
 tr: Отворено е копие само за четене от {archive}. Извлечете файла, за да правите промени.
 
-en: Files you saved while looking at something from a .zip are still in a temporary folder. Move them to a safe place.
-tr: Файлове, които сте записали, докато сте разглеждали нещо от .zip, още са във временна папка. Преместете ги на сигурно място.
+en: Files you saved while looking at something from an archive are still in a temporary folder. Move them to a safe place.
+tr: Файлове, които сте записали, докато сте разглеждали нещо от архив, още са във временна папка. Преместете ги на сигурно място.
 
 en: Open folder
 tr: Отваряне на папката

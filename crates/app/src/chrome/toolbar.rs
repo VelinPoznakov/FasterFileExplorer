@@ -11,8 +11,10 @@ use crate::state::{App, LoadState};
 use eframe::egui::{self, Ui};
 use fx_core::Location;
 use fx_core::i18n::{msg, tr, trf};
+use fx_core::location::is_archive;
 use fx_core::settings::{SidePane, ThemeChoice};
 use fx_core::view::{Column, GroupBy, ViewMode};
+use std::path::Path;
 
 /// What can be done right now with the active pane and its selection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -32,7 +34,7 @@ pub struct Can {
     /// Recycle Bin.
     pub bin: bool,
     pub archive: bool,
-    /// Selected zips, or items inside an archive.
+    /// Selected archives, or items inside an archive.
     pub extract: bool,
     /// Letter of the removable drive the pane is on.
     pub eject: bool,
@@ -45,12 +47,12 @@ pub fn can(app: &App) -> Can {
     let any = items > 0;
     let on_disk = matches!(loc, Location::Folder(_) | Location::Search { .. });
     let archive = matches!(loc, Location::Archive { .. });
-    let zips = any
+    let archives = any
         && on_disk
         && pane.selection.iter().all(|i| {
             pane.entries
                 .get(i as usize)
-                .is_some_and(|e| !e.is_dir() && e.ext().eq_ignore_ascii_case("zip"))
+                .is_some_and(|e| !e.is_dir() && is_archive(Path::new(&*e.name)))
         });
     // Nothing can be put into a folder that could not be opened.
     let folder = matches!(loc, Location::Folder(_)) && !matches!(pane.load, LoadState::Failed(_));
@@ -68,7 +70,7 @@ pub fn can(app: &App) -> Can {
         delete: any && (on_disk || bin),
         bin,
         archive,
-        extract: zips || archive,
+        extract: archives || archive,
         eject: loc.folder().is_some_and(|p| ejectable(app, p)),
     }
 }
@@ -497,11 +499,7 @@ fn more(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, rest: Vec<Block>, size: f
                 tr("What takes up the space"),
                 ToolKind::DriveMap,
             ),
-            (
-                Icon::Copy,
-                tr("Find duplicate files"),
-                ToolKind::Duplicates,
-            ),
+            (Icon::Copy, tr("Find duplicate files"), ToolKind::Duplicates),
             (Icon::DualPane, tr("Compare folders"), ToolKind::Compare),
         ] {
             item(ui, icon, text, "", true, Action::ShowTool(kind));

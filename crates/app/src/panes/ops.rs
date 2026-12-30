@@ -32,7 +32,7 @@ type Open = dyn Fn(&Path) -> Result<(), String> + Send + Sync;
 /// The outside world, replaceable so that tests neither touch the Recycle Bin nor start programs.
 #[derive(Clone)]
 pub struct Engine {
-    /// Carries out file operations (except on zip files).
+    /// Carries out file operations (except on archives).
     pub run: Arc<Run>,
     /// Opens a file with its program.
     pub open: Arc<Open>,
