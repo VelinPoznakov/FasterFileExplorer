@@ -27,6 +27,7 @@ const SAME_EVERYWHERE: &[&str] = &[
     "control panel\\",
     "UNC",
     "\\\\?\\UNC\\",
+    "/Volumes",
     // Understood when typed, in any language.
     "Quick access",
     "ThisPC",
@@ -59,6 +60,7 @@ const NO_TEXT: &[&str] = &[
     "chrome/fonts",
     "chrome/icons.rs",
     "chrome/motion.rs",
+    "native/delegate.rs",
     "pictures.rs",
     "window/painter.rs",
 ];

@@ -21,6 +21,60 @@ pub const ATTR_PACKAGE: u32 = 0x8000_0000;
 pub const REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 pub const REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
 
+/// Folders that Finder shows as one file. It asks Launch Services, which also knows the types that installed programs
+/// have declared; these are the usual ones.
+pub fn is_package_name(name: &[u8]) -> bool {
+    const EXTENSIONS: &[&str] = &[
+        "action",
+        "app",
+        "appex",
+        "aplibrary",
+        "band",
+        "bundle",
+        "component",
+        "download",
+        "dsym",
+        "fcpbundle",
+        "idea",
+        "imovielibrary",
+        "kext",
+        "key",
+        "logicx",
+        "mdimporter",
+        "mpkg",
+        "musiclibrary",
+        "numbers",
+        "pages",
+        "photoslibrary",
+        "pkg",
+        "playground",
+        "plugin",
+        "prefpane",
+        "qlgenerator",
+        "rtfd",
+        "saver",
+        "scptd",
+        "sparsebundle",
+        "tvlibrary",
+        "vst",
+        "vst3",
+        "wdgt",
+        "webarchive",
+        "workflow",
+        "xcarchive",
+        "xcdatamodeld",
+        "xcodeproj",
+        "xcworkspace",
+        "xpc",
+    ];
+    match name.iter().rposition(|&b| b == b'.') {
+        None | Some(0) => false,
+        Some(dot) => EXTENSIONS
+            .iter()
+            .any(|e| e.as_bytes().eq_ignore_ascii_case(&name[dot + 1..])),
+    }
+}
+
 /// Extra data for an item shown in the Recycle Bin.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecycleInfo {

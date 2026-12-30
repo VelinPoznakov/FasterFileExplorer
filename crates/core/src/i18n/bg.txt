@@ -2086,6 +2086,12 @@ tr: В архива има няколко елемента с едно и същ
 msg: The item is larger than the archive says
 tr: Елементът е по-голям от посоченото в архива
 
+msg: This is not a regular file
+tr: Това не е обикновен файл
+
+msg: The additional attributes of the item are too large
+tr: Допълнителните атрибути на елемента са твърде големи
+
 msg: The item is incomplete
 tr: Елементът е непълен
 
@@ -2458,6 +2464,12 @@ tr: Последната проверка е неуспешна: {reason}.
 en: Updates are not set up in this build.
 tr: В тази версия обновяването не е настроено.
 
+en: On macOS this program does not look for updates. Download and install new versions by hand.
+tr: Под macOS програмата не проверява за нови версии. Изтегляйте ги и ги инсталирайте ръчно.
+
+en: Open the download page
+tr: Отваряне на страницата за изтегляне
+
 en: Updates are switched off in development builds.
 tr: Във версиите за разработка обновяването е изключено.
 
@@ -2532,22 +2544,75 @@ tr: Без „.{old}“ накрая програмите може вече да
 en: With “.{new}” instead of “.{old}” at the end, programs may not be able to open this file any more. Press Enter again to rename it anyway, or Esc to keep the old name.
 tr: С „.{new}“ вместо „.{old}“ накрая програмите може вече да не могат да отварят този файл. Натиснете отново Enter, за да го преименувате въпреки това, или Esc, за да остане старото име.
 
-# ---- macOS, where files cannot be changed yet ----
+# ---- File operations on macOS ----
 
-en: Changing files is not available on macOS yet.
-tr: Промяната на файлове още не е възможна в macOS.
+en: {name} copy
+tr: {name} копие
+
+msg: This item is locked. Unlock it in the Finder first.
+tr: Този елемент е заключен. Първо го отключете във Finder.
+
+msg: macOS protects this item. It cannot be changed.
+tr: macOS защитава този елемент. Той не може да се променя.
+
+msg: macOS did not allow this. You can give this app access in System Settings, under Privacy & Security.
+tr: macOS не разреши това. Можете да дадете достъп на приложението в „Системни настройки“, раздел „Поверителност и сигурност“.
+
+msg: This disk can only be read, not changed.
+tr: Този диск може само да се чете, но не и да се променя.
+
+msg: This item cannot be moved there. Copy it instead.
+tr: Този елемент не може да се премести там. Вместо това го копирайте.
+
+msg: The disk could not be read or written.
+tr: Дискът не можа да се прочете или запише.
+
+msg: Too many folders inside of each other.
+tr: Твърде много папки една в друга.
+
+msg: This is another drive that is only shown in this folder. It was left alone.
+tr: Това е друго устройство, което само се показва в тази папка. То е оставено непроменено.
+
+msg: This is not a file with contents. It cannot be copied.
+tr: Това не е файл със съдържание. Не може да се копира.
+
+msg: Not everything could be copied, so the original was kept.
+tr: Не всичко можа да се копира, затова оригиналът е запазен.
+
+msg: Not everything in this folder can be moved to another drive, so all of it was left where it is.
+tr: Не всичко в тази папка може да се премести на друго устройство, затова тя е оставена цялата на мястото си.
+
+msg: The destination cannot store all of the additional data, such as tags. The contents are complete.
+tr: Целта не може да съхрани всички допълнителни данни, например етикети. Съдържанието е пълно.
+
+msg: The file kept changing while it was being copied. Close the program that uses it and try again.
+tr: Файлът непрекъснато се променяше, докато се копираше. Затворете програмата, която го използва, и опитайте отново.
+
+msg: macOS could not start another thread.
+tr: macOS не можа да стартира нова нишка.
+
+msg: macOS needs this folder. It cannot be deleted or moved.
+tr: Тази папка е нужна на macOS. Тя не може да се изтрие или премести.
+
+msg: Only the Finder can empty the Recycle Bin. Open it there.
+tr: Само Finder може да изпразни кошчето. Отворете го там.
+
+msg: Names that begin with a dot are always hidden. Rename the item to show it.
+tr: Имената, които започват с точка, са винаги скрити. Преименувайте елемента, за да се вижда.
+
+# ---- macOS, where some things are not possible yet ----
 
 msg: This is not available on macOS yet.
 tr: Това още не е възможно в macOS.
-
-msg: Extracting archives is not supported on macOS yet
-tr: Разархивирането още не се поддържа в macOS
-
-msg: Creating archives is not supported on macOS yet
-tr: Създаването на архиви още не се поддържа в macOS
 
 msg: The clipboard could not be changed.
 tr: Клипбордът не можа да бъде променен.
 
 msg: macOS could not open this: {error}
 tr: macOS не можа да отвори това: {error}
+
+msg: The window cannot take part in dragging.
+tr: Прозорецът не може да участва във влачене.
+
+msg: This name cannot be handed over.
+tr: Това име не може да бъде предадено.

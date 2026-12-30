@@ -1,6 +1,10 @@
 //! Decides, before anything is written, which item of an archive goes where. Nothing in here touches the disk.
-use super::index::{Item, MAX_DEPTH, normalize};
-use fx_core::rename::{unique_name, validate_name};
+use super::index::{Item, MAX_DEPTH, SEPARATORS, normalize};
+#[cfg(target_os = "macos")]
+use fx_core::rename::NameError;
+use fx_core::rename::unique_name;
+#[cfg(windows)]
+use fx_core::rename::validate_name as check_name;
 use fx_core::text::name_key;
 use std::collections::{HashMap, HashSet};
 
@@ -25,6 +29,39 @@ pub(super) struct Plan {
     /// (name in the archive, message)
     pub errors: Vec<(String, String)>,
     pub bytes: u64,
+    /// Items of the archive that hold the attributes of another one: that one -> this one.
+    #[cfg(target_os = "macos")]
+    pub companions: HashMap<usize, usize>,
+}
+
+/// Whether an item can have this name here. Whatever else a file system does not accept, it says itself.
+#[cfg(target_os = "macos")]
+fn check_name(name: &str) -> Result<(), NameError> {
+    if name.contains('\0') {
+        return Err(NameError::IllegalChar('\0'));
+    }
+    Ok(())
+}
+
+fn is_absolute(name: &str) -> bool {
+    // On Windows a colon also stands in front of the name of an alternate stream. Elsewhere it is an ordinary character,
+    // except in a path from Windows.
+    let drive = if cfg!(windows) {
+        name.contains(':')
+    } else {
+        matches!(name.as_bytes(), [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic())
+    };
+    drive || name.starts_with(['/', '\\'])
+}
+
+/// Equal for names that are the same to the file system: neither case nor, on macOS, the way in which letters with marks
+/// are stored makes a difference.
+pub(super) fn key(name: &str) -> String {
+    #[cfg(target_os = "macos")]
+    if let Some(name) = crate::mac::composed(name) {
+        return name_key(&name);
+    }
+    name_key(name)
 }
 
 /// Why this item must not be extracted, if so. Checks the complete decoded name.
@@ -35,7 +72,7 @@ fn refuse(item: &Item) -> Option<String> {
     if item.encrypted {
         return Some("The item is password-protected".into());
     }
-    if item.name.starts_with(['/', '\\']) || item.name.contains(':') {
+    if is_absolute(&item.name) {
         return Some("Refused: the name is an absolute path".into());
     }
     if item.path.is_empty() {
@@ -48,14 +85,14 @@ fn refuse(item: &Item) -> Option<String> {
         if depth >= MAX_DEPTH {
             return Some("Refused: too many nested folders".into());
         }
-        if let Err(e) = validate_name(part) {
+        if let Err(e) = check_name(part) {
             return Some(format!("Refused: \"{part}\" is not a valid name. {e}"));
         }
     }
     None
 }
 
-/// `existing`: `name_key`s of the names already present in the destination folder.
+/// `existing`: `key`s of the names already present in the destination folder.
 pub(super) fn plan(
     items: &[Item],
     wanted: Option<&[String]>,
@@ -63,18 +100,30 @@ pub(super) fn plan(
     cancelled: &dyn Fn() -> bool,
 ) -> Plan {
     let mut planner = Planner {
-        plan: Plan::default(),
+        plan: Plan {
+            #[cfg(target_os = "macos")]
+            companions: companions(items),
+            ..Plan::default()
+        },
+        #[cfg(target_os = "macos")]
+        attached: HashSet::new(),
         used: existing.into_iter().map(|n| (None, n)).collect(),
         dirs: HashMap::new(),
         cancelled,
     };
+    #[cfg(target_os = "macos")]
+    planner
+        .attached
+        .extend(planner.plan.companions.values().copied());
     match wanted {
         None => {
             for (i, item) in items.iter().enumerate() {
                 if cancelled() {
                     break;
                 }
-                planner.add(0, i, item, 0);
+                if !planner.is_attached(i, item) {
+                    planner.add(0, i, items, 0);
+                }
             }
         }
         Some(wanted) => planner.add_wanted(items, wanted),
@@ -82,8 +131,57 @@ pub(super) fn plan(
     planner.plan
 }
 
+/// See `Plan::companions`.
+#[cfg(target_os = "macos")]
+fn companions(items: &[Item]) -> HashMap<usize, usize> {
+    use super::apple_double::MAX;
+    use super::index::split;
+    let described = |item: &Item| {
+        let (parent, leaf) = split(&item.path);
+        let leaf = leaf.strip_prefix("._").filter(|l| !l.is_empty())?;
+        if item.is_dir || refuse(item).is_some() || item.size > MAX {
+            return None;
+        }
+        let parent = match parent.strip_prefix(APART) {
+            Some("") => "",
+            Some(below) => below.strip_prefix('/').unwrap_or(parent),
+            None => parent,
+        };
+        Some(if parent.is_empty() {
+            leaf.to_owned()
+        } else {
+            format!("{parent}/{leaf}")
+        })
+    };
+    let by_path: HashMap<String, usize> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(i, item)| Some((described(item)?, i)))
+        .collect();
+    if by_path.is_empty() {
+        return HashMap::new();
+    }
+    let mut found: HashMap<usize, usize> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| refuse(item).is_none())
+        .filter_map(|(i, item)| Some((i, *by_path.get(&item.path)?)))
+        .collect();
+    // One that describes another companion is an ordinary file: nobody would look for it.
+    let attached: HashSet<usize> = found.values().copied().collect();
+    found.retain(|item, _| !attached.contains(item));
+    found
+}
+
+/// The folder in which the programs of the system collect companions.
+#[cfg(target_os = "macos")]
+const APART: &str = "__MACOSX";
+
 struct Planner<'a> {
     plan: Plan,
+    /// The items in `plan.companions` that describe others.
+    #[cfg(target_os = "macos")]
+    attached: HashSet<usize>,
     /// Folded output names that are taken, by folder.
     used: HashSet<(Option<usize>, String)>,
     /// Folded archive name -> output folder. The first part keeps the wanted entries apart from each other.
@@ -92,12 +190,27 @@ struct Planner<'a> {
 }
 
 impl Planner<'_> {
+    /// Whether the item is not a file of its own but becomes part of another one.
+    #[cfg(target_os = "macos")]
+    fn is_attached(&self, index: usize, item: &Item) -> bool {
+        let is_apart = || {
+            let below = item.path.strip_prefix(APART);
+            below.is_some_and(|b| b.is_empty() || b.starts_with('/'))
+        };
+        self.attached.contains(&index) || item.is_dir && !self.attached.is_empty() && is_apart()
+    }
+
+    #[cfg(windows)]
+    fn is_attached(&self, _: usize, _: &Item) -> bool {
+        false
+    }
+
     fn add_wanted(&mut self, items: &[Item], wanted: &[String]) {
         let mut sorted: Vec<usize> = (0..items.len()).collect();
         sorted.sort_by(|&a, &b| items[a].path.cmp(&items[b].path));
         let mut seen = HashSet::new();
         for (selection, name) in wanted.iter().enumerate() {
-            let path = normalize(name);
+            let path = normalize(name, SEPARATORS);
             if path.is_empty() || !seen.insert(path.clone()) {
                 continue;
             }
@@ -111,13 +224,17 @@ impl Planner<'_> {
             let content = sorted[from(&inside)..]
                 .iter()
                 .take_while(|&&i| items[i].path.starts_with(&inside));
+            // Whoever asks for a companion itself gets it as a file.
+            let as_files = path.starts_with("__MACOSX") || path[skip..].starts_with("._");
             let mut found = false;
             for &i in itself.chain(content) {
                 if (self.cancelled)() {
                     return;
                 }
                 found = true;
-                self.add(selection, i, &items[i], skip);
+                if as_files || !self.is_attached(i, &items[i]) {
+                    self.add(selection, i, items, skip);
+                }
             }
             if !found {
                 self.plan
@@ -127,7 +244,8 @@ impl Planner<'_> {
         }
     }
 
-    fn add(&mut self, selection: usize, index: usize, item: &Item, skip: usize) {
+    fn add(&mut self, selection: usize, index: usize, items: &[Item], skip: usize) {
+        let item = &items[index];
         if let Some(reason) = refuse(item) {
             self.plan.errors.push((item.name.clone(), reason));
             return;
@@ -144,6 +262,7 @@ impl Planner<'_> {
         if item.is_dir {
             let dir = self.dir(selection, parent, leaf);
             self.plan.dirs[dir].item.get_or_insert(index);
+            self.count_companion(items, index);
         } else {
             let name = self.free_name(parent, leaf, false);
             self.plan.files.push(File {
@@ -152,11 +271,22 @@ impl Planner<'_> {
                 item: index,
             });
             self.plan.bytes = self.plan.bytes.saturating_add(item.size);
+            self.count_companion(items, index);
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn count_companion(&mut self, items: &[Item], index: usize) {
+        if let Some(&companion) = self.plan.companions.get(&index) {
+            self.plan.bytes = self.plan.bytes.saturating_add(items[companion].size);
+        }
+    }
+
+    #[cfg(windows)]
+    fn count_companion(&mut self, _: &[Item], _: usize) {}
+
     fn dir(&mut self, selection: usize, parent: Option<usize>, name: &str) -> usize {
-        let key = (selection, parent, name_key(name));
+        let key = (selection, parent, key(name));
         if let Some(&dir) = self.dirs.get(&key) {
             return dir;
         }
@@ -174,13 +304,13 @@ impl Planner<'_> {
     fn free_name(&mut self, parent: Option<usize>, name: &str, is_dir: bool) -> String {
         let used = &self.used;
         // Ends the search early when cancelled; the plan is thrown away then.
-        let taken = |n: &str| used.contains(&(parent, name_key(n))) && !(self.cancelled)();
+        let taken = |n: &str| used.contains(&(parent, key(n))) && !(self.cancelled)();
         let free = if taken(name) {
             unique_name(name, is_dir, &taken)
         } else {
             name.to_owned()
         };
-        self.used.insert((parent, name_key(&free)));
+        self.used.insert((parent, key(&free)));
         free
     }
 }
@@ -192,7 +322,7 @@ mod tests {
     fn item(name: &str) -> Item {
         Item {
             name: name.into(),
-            path: normalize(name),
+            path: normalize(name, &['/', '\\']),
             is_dir: name.ends_with(['/', '\\']),
             is_symlink: false,
             encrypted: false,
@@ -200,6 +330,7 @@ mod tests {
             modified: 0,
             created: 0,
             attrs: 0,
+            mode: None,
         }
     }
 
@@ -246,6 +377,15 @@ mod tests {
             "/etc/passwd",
             "\\\\srv\\share\\x",
             "C:\\x",
+            "a\0b",
+            "",
+            "/",
+            ".",
+        ];
+        let (out, errors) = run(&bad, None, &[]);
+        assert_eq!(out, [""; 0]);
+        assert_eq!(errors, bad);
+        let only_on_windows = [
             "C:x",
             "a:stream",
             "a/b:c/d",
@@ -257,13 +397,15 @@ mod tests {
             "a/?",
             "a|b",
             "a\u{1}b",
-            "",
-            "/",
-            ".",
         ];
-        let (out, errors) = run(&bad, None, &[]);
-        assert_eq!(out, [""; 0]);
-        assert_eq!(errors, bad);
+        let (out, errors) = run(&only_on_windows, None, &[]);
+        #[cfg(windows)]
+        {
+            assert_eq!(out, [""; 0]);
+            assert_eq!(errors, only_on_windows);
+        }
+        #[cfg(target_os = "macos")]
+        assert!(errors.is_empty() && out.contains(&"a|b".to_owned()));
         let deep = "d/".repeat(MAX_DEPTH + 1);
         assert_eq!(run(&[&deep], None, &[]).1.len(), 1);
     }

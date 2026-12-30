@@ -111,7 +111,7 @@ impl Row {
         };
         let on_disk = !src.archive;
         // Folders are always drawn with our pictures, whatever their desktop.ini says.
-        let own = on_disk && !e.is_cloud_only() && !e.is_dir() && kinds::has_own_icon(&ext);
+        let own = on_disk && !e.is_cloud_only() && kinds::brings_icon(e);
         let own = if own {
             path().map(|path| ImageKey::Item { path, px })
         } else {
@@ -210,7 +210,7 @@ impl Row {
                 .as_ref()
                 .map(|r| system::format_time(r.deleted))
                 .unwrap_or_default(),
-            Column::Type => kinds::name(e.ext(), e.is_dir()),
+            Column::Type => kinds::of(e),
             Column::Size if e.is_dir() => String::new(),
             Column::Size => format::size(e.size),
             Column::Folder => match &e.recycle {

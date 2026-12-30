@@ -350,13 +350,30 @@ impl World {
     fn state(&self) -> String {
         fs::read_to_string(self.ours("state.json")).unwrap_or_default()
     }
+    /// Starts until this version is there. Normally that is the first time, but a virus scanner may hold one of the files.
+    fn installs(&mut self, version: &str) {
+        let mut news = Vec::new();
+        while self.version() != version {
+            assert!(news.len() < 20, "{version} does not come: {news:?}");
+            news.push(self.run(""));
+        }
+        if news.len() > 1 {
+            println!("{version} came late: {news:?}");
+        }
+    }
     /// Two more normal starts: only this version, no more messages, nothing left behind.
     fn is_calm(&mut self, version: &str) {
         let mut starts = 0;
         // A virus scanner may hold what is to be removed; then the start after that removes it.
         while starts < 2 || (!self.only_the_program() && starts < 20) {
             let news = self.run("");
-            assert_eq!(news, window_and_close(version, ""), "{}", self.state());
+            let state = self.state().replace(char::is_whitespace, "");
+            // In one line, as only the beginning of a message can be read on GitHub.
+            assert!(
+                news == window_and_close(version, ""),
+                "start {starts} of {version}: {news:?}, files {:?}, {state}",
+                self.files()
+            );
             starts += 1;
         }
         assert_eq!(self.version(), version);
@@ -541,14 +558,14 @@ fn goes_back_when_the_new_version_fails() {
         w.stage(2, NEW, &program(NEW, "ok"));
         if behaviour == "hang" {
             // Perhaps the PC was only busy: tried once more, see `slow_version_gets_a_second_chance`.
-            w.run("");
+            w.installs(NEW);
             w.is_calm(NEW);
             continue;
         }
         // The same version is not tried again, the next one is.
         w.is_calm(OLD);
         w.stage(3, "0.3.1", &program("0.3.1", "ok"));
-        w.run("");
+        w.installs("0.3.1");
         w.is_calm("0.3.1");
     }
     // Not a program at all.

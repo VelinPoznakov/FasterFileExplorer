@@ -1,9 +1,13 @@
 //! What extracting and compressing have in common: new files that never replace others, and errors.
+use super::folder::Folder;
+use crate::list::child;
 use fx_core::rename::unique_name;
 use fx_core::text::name_key;
 use std::ffi::OsStr;
+use std::fs::File;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::mem::ManuallyDrop;
+use std::path::PathBuf;
 use zip::result::ZipError;
 
 /// Error text for users.
@@ -20,24 +24,23 @@ pub(super) fn message(error: &ZipError) -> String {
     }
 }
 
-/// Run `create` with `dir\name`, or with "name (2)" and so on as long as the name is taken. `create` must fail with
-/// `AlreadyExists` instead of overwriting.
+/// Run `create` with `name`, or with "name (2)" and so on as long as the name is taken in `folder`. `create` must fail
+/// with `AlreadyExists` instead of overwriting.
 pub(super) fn create_unique<T>(
-    dir: &Path,
+    folder: &Folder,
     name: &str,
     is_dir: bool,
-    mut create: impl FnMut(&Path) -> io::Result<T>,
+    mut create: impl FnMut(&OsStr) -> io::Result<T>,
 ) -> io::Result<(String, T)> {
     const ATTEMPTS: usize = 100;
     let mut taken = vec![];
     let mut candidate = name.to_owned();
     loop {
-        match create(&crate::list::child(dir, OsStr::new(&candidate))) {
+        match create(OsStr::new(&candidate)) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists && taken.len() < ATTEMPTS => {
                 taken.push(name_key(&candidate));
                 candidate = unique_name(name, is_dir, &|n| {
-                    taken.contains(&name_key(n))
-                        || std::fs::symlink_metadata(crate::list::child(dir, OsStr::new(n))).is_ok()
+                    taken.contains(&name_key(n)) || folder.holds(OsStr::new(n))
                 });
             }
             result => return result.map(|value| (candidate, value)),
@@ -45,25 +48,41 @@ pub(super) fn create_unique<T>(
     }
 }
 
-/// Removes an unfinished file unless told otherwise. Must be dropped after the file has been closed.
-pub(super) struct Unfinished {
-    pub path: PathBuf,
-    pub keep: bool,
+/// A new file under its final name. It is removed when this is dropped, unless it is finished.
+pub(super) struct Unfinished<'a> {
+    folder: &'a Folder,
+    name: String,
+    pub file: ManuallyDrop<File>,
+    finished: bool,
 }
 
-impl Unfinished {
-    pub fn new(path: &Path) -> Self {
+impl<'a> Unfinished<'a> {
+    pub fn new(folder: &'a Folder, name: String, file: File) -> Self {
         Self {
-            path: path.to_path_buf(),
-            keep: false,
+            folder,
+            name,
+            file: ManuallyDrop::new(file),
+            finished: false,
         }
+    }
+
+    pub fn path(&self) -> PathBuf {
+        child(self.folder.path(), OsStr::new(&self.name))
+    }
+
+    /// Returns the name.
+    pub fn finish(mut self) -> String {
+        self.finished = true;
+        std::mem::take(&mut self.name)
     }
 }
 
-impl Drop for Unfinished {
+impl Drop for Unfinished<'_> {
     fn drop(&mut self) {
-        if !self.keep {
-            let _ = std::fs::remove_file(&self.path);
+        // SAFETY: it is taken only here, and nothing can use it afterwards.
+        let file = unsafe { ManuallyDrop::take(&mut self.file) };
+        if !self.finished {
+            self.folder.discard(OsStr::new(&self.name), file);
         }
     }
 }

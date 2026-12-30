@@ -42,6 +42,8 @@ pub enum DragResult {
     Cancelled,
     /// The pointer came back over our own window with the button still down: OLE drag was ended, continue the internal drag.
     ReturnedToWindow,
+    /// macOS: the system goes on with the drag, and `DropEvent::Ended` tells how it ended.
+    HandedOver,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -62,6 +64,11 @@ pub enum DropEvent {
         paths: Vec<PathBuf>,
         x: i32,
         y: i32,
+        action: DropAction,
+    },
+    /// macOS: a drag that was handed over ended in another program, which did this.
+    Ended {
+        paths: Vec<PathBuf>,
         action: DropAction,
     },
 }

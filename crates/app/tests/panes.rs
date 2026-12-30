@@ -159,11 +159,14 @@ fn keyboard_navigation() {
     t.key(Key::ArrowDown, SHIFT);
     t.key(Key::ArrowDown, SHIFT);
     assert_eq!(t.selected(), ["file 001", "file 002", "file 003"]);
-    t.key(Key::ArrowDown, CTRL);
-    assert_eq!(t.focus().unwrap(), "file 004");
-    assert_eq!(t.selected().len(), 3);
-    t.key(Key::Space, CTRL);
-    assert_eq!(t.selected().len(), 4);
+    // With Command the arrow opens, as in the Finder.
+    if !cfg!(target_os = "macos") {
+        t.key(Key::ArrowDown, CTRL);
+        assert_eq!(t.focus().unwrap(), "file 004");
+        assert_eq!(t.selected().len(), 3);
+        t.key(Key::Space, CTRL);
+        assert_eq!(t.selected().len(), 4);
+    }
     t.key(Key::End, NONE);
     t.steps(2);
     assert_eq!(t.selected(), ["file 199"]);

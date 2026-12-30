@@ -1,4 +1,5 @@
 //! Small building blocks shared by all parts of the chrome.
+use super::combos;
 use super::icons::{self, Icon};
 use super::theme::Theme;
 use crate::pictures::{Pic, outline_width};
@@ -340,7 +341,7 @@ pub fn tooltip(resp: Response, label: &str, shortcut: &str) -> Response {
     let text = if shortcut.is_empty() {
         label.to_owned()
     } else {
-        format!("{label} ({shortcut})")
+        format!("{label} ({})", combos::shown(shortcut))
     };
     resp.clone()
         .on_disabled_hover_text(&text)
@@ -499,11 +500,12 @@ impl<'a> MenuItem<'a> {
     }
     pub fn show(self, ui: &mut Ui, t: &Theme) -> Response {
         let font = body(ui);
+        let shortcut = combos::shown(self.shortcut);
         let text_w = text_width(ui, self.text, font.clone());
-        let hint_w = if self.shortcut.is_empty() {
+        let hint_w = if shortcut.is_empty() {
             0.0
         } else {
-            text_width(ui, self.shortcut, small(ui)) + 24.0
+            text_width(ui, &shortcut, small(ui)) + 24.0
         };
         let arrow_w = if self.arrow { 20.0 } else { 0.0 };
         let wanted = (36.0 + text_w + hint_w + arrow_w + 14.0).min(440.0);
@@ -547,10 +549,10 @@ impl<'a> MenuItem<'a> {
                     room,
                 );
                 let faint = pick(t.text_faint);
-                if !self.shortcut.is_empty() {
+                if !shortcut.is_empty() {
                     let right = pos2(rect.right() - 12.0, y);
                     ui.painter()
-                        .text(right, Align2::RIGHT_CENTER, self.shortcut, small(ui), faint);
+                        .text(right, Align2::RIGHT_CENTER, &*shortcut, small(ui), faint);
                 }
                 if self.arrow {
                     let at = pos2(rect.right() - 13.0, y);

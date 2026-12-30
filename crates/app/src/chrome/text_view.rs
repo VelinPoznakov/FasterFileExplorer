@@ -9,6 +9,7 @@ use eframe::egui::{
     Sense, TextStyle, Ui, pos2, vec2,
 };
 use fx_core::i18n::tr;
+use fx_core::text::LINE_END;
 use std::sync::Arc;
 
 /// Very long lines are shown cut: laying them out would stall the UI and nobody reads them here. They are copied whole.
@@ -40,7 +41,7 @@ impl Marked {
         (self.anchor.min(self.head), self.anchor.max(self.head))
     }
 
-    /// The marked text as it is in the file, with the line ends of Windows.
+    /// The marked text as it is in the file, with the line ends of the system.
     pub fn text(&self, lines: &[String]) -> String {
         let (from, to) = self.range();
         let mut out = String::new();
@@ -54,7 +55,7 @@ impl Marked {
             let stop = if n == to.0 { at(to.1) } else { line.len() };
             out.push_str(&line[start..stop.max(start)]);
             if n < to.0 && n + 1 < lines.len() {
-                out.push_str("\r\n");
+                out.push_str(LINE_END);
             }
         }
         out
@@ -295,9 +296,12 @@ mod tests {
         let text = |anchor, head| Marked { anchor, head }.text(&lines);
         assert_eq!(text((0, 4), (0, 9)), "naïve");
         assert_eq!(text((0, 9), (0, 4)), "naïve", "backwards");
-        assert_eq!(text((0, 12), (2, 5)), "1;\r\n\r\n\tЮжен");
+        assert_eq!(
+            text((0, 12), (2, 5)),
+            format!("1;{LINE_END}{LINE_END}\tЮжен")
+        );
         assert_eq!(text((1, 0), (1, 0)), "");
-        assert_eq!(Marked::all(&lines).text(&lines), lines.join("\r\n"));
+        assert_eq!(Marked::all(&lines).text(&lines), lines.join(LINE_END));
         assert_eq!(Marked::all(&[]).text(&[]), "");
         // Never beyond the end, whatever is asked for.
         assert_eq!(text((2, 90), (7, 90)), "");
@@ -312,7 +316,10 @@ mod tests {
         assert_eq!(of((0, 99)), ";");
         assert_eq!(of((1, 0)), "");
         assert_eq!(of((2, 2)), "Южен");
-        assert_eq!(whole_line(&lines, 0).text(&lines), "let naïve = 1;\r\n");
+        assert_eq!(
+            whole_line(&lines, 0).text(&lines),
+            format!("let naïve = 1;{LINE_END}")
+        );
         assert_eq!(whole_line(&lines, 2).text(&lines), "\tЮжен вятър");
     }
 }

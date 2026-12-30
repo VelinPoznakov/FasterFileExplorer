@@ -50,12 +50,15 @@ pub struct UndoStack {
     changes: u64,
 }
 
-/// Items that this request recycles or moves away from where they are.
+/// Items that this request recycles or moves away from where they are. Also those in the Trash of a Mac: once that has been
+/// emptied, something else can get the same name there.
 pub fn at_risk(request: &OpRequest) -> Vec<PathBuf> {
     let mut out = Vec::new();
     visit(request, &mut |step| match step {
         OpRequest::Delete { paths, .. } => out.extend(paths.iter().cloned()),
         OpRequest::MoveExact { pairs } => out.extend(pairs.iter().map(|(from, _)| from.clone())),
+        #[cfg(not(windows))]
+        OpRequest::Restore { items } => out.extend(items.iter().map(|(from, _)| from.clone())),
         _ => {}
     });
     out
@@ -790,6 +793,16 @@ mod tests {
         stack.bin_emptied("Empty Recycle Bin".into());
         assert!(stack.pop_undo().unwrap().barrier);
         assert_eq!(stack.undo_label(), Some("Rename"));
+    }
+
+    /// Unlike on Windows, names in the Trash are used again.
+    #[cfg(not(windows))]
+    #[test]
+    fn what_is_restored_is_looked_at_first() {
+        let restore = OpRequest::Restore {
+            items: vec![(p("trash/a"), p("a"))],
+        };
+        assert_eq!(at_risk(&restore), [p("trash/a")]);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! What the first version for macOS can do, and that it changes nothing. The file operations are the real ones here.
+//! What the version for macOS can do, and what it cannot yet. The file operations are the real ones here.
 #![cfg(target_os = "macos")]
 mod panes_common;
 
@@ -118,59 +118,90 @@ fn browsing_searching_and_previews() {
     assert_eq!(state(dir.path()), before);
 }
 
+/// Not the Trash: these folders are on the volume of the system, so things would end up in that of the person whose Mac
+/// this is. The tests of the file operations use one on a disk image.
 #[test]
-fn nothing_can_be_changed() {
+fn files_can_be_changed_and_changed_back() {
     let dir = sample();
     let at = |name: &str| dir.path().join(name);
-    let before = state(dir.path());
-    let actions = [
-        Action::NewFolder,
-        Action::NewFile("new.txt".into()),
-        Action::Duplicate,
-        Action::CopyTo(at("docs")),
-        Action::MoveTo(at("docs")),
-        Action::Cut,
-        Action::Paste,
-        Action::Copy,
-        Action::Paste,
-        Action::CreateShortcut,
-        Action::CompressToZip,
-        Action::ToggleHiddenAttribute,
-        Action::RunOp {
-            label: "Rename".into(),
-            request: OpRequest::Rename {
-                renames: vec![(at("note.txt"), "other.txt".into())],
-            },
-        },
-        Action::DeleteConfirmed {
-            paths: vec![at("note.txt")],
-            permanent: false,
-        },
-        Action::DeleteConfirmed {
-            paths: vec![at("note.txt")],
-            permanent: true,
-        },
-    ];
-    for action in actions {
+    let before = names_and_contents(dir.path());
+    let rename = OpRequest::Rename {
+        renames: vec![(at("note.txt"), "other.txt".into())],
+    };
+    let run = |label: &str, request| Action::RunOp {
+        label: label.into(),
+        request,
+    };
+    for (action, gone, new) in [
+        (Action::NewFile("new.txt".into()), None, "new.txt"),
+        (Action::Duplicate, None, "note copy.txt"),
+        (Action::CopyTo(at("docs")), None, "docs/note.txt"),
+        (
+            Action::MoveTo(at("docs")),
+            Some("note.txt"),
+            "docs/note.txt",
+        ),
+        (Action::CreateShortcut, None, "note - Shortcut.txt"),
+        (run("Rename", rename), Some("note.txt"), "other.txt"),
+    ] {
         let name = format!("{action:?}");
+        let undone_by_recycling = gone.is_none();
         let mut t = open(dir.path());
         t.click("note.txt", Modifiers::NONE);
         t.act(action);
         t.idle();
-        t.steps(5);
-        assert_eq!(state(dir.path()), before, "{name}");
-        assert!(t.app().undo.undo_id().is_none(), "{name}");
-        if name != "Paste" {
-            let message = t.h.query_all_by_label_contains("macOS yet").next();
-            assert!(message.is_some(), "{name} says nothing");
+        let exists = |name: &str| at(name).symlink_metadata().is_ok();
+        assert!(exists(new), "{name}: {:?}", state(dir.path()));
+        assert_eq!(exists("note.txt"), gone.is_none(), "{name}");
+        t.wait("undo", |a| a.undo.undo_id().is_some());
+        if undone_by_recycling {
+            std::fs::remove_file(at(new)).unwrap();
+        } else {
+            t.act(Action::Undo);
+            t.wait("undone", |a| {
+                a.undo.redo_label().is_some() && fx_app::panes::working(a) == 0
+            });
         }
+        assert_eq!(names_and_contents(dir.path()), before, "{name}");
     }
+
     let mut t = open(dir.path());
-    t.click("docs.zip", Modifiers::NONE);
-    t.act(Action::ExtractAll);
+    t.act(Action::NewFolder);
     t.idle();
-    assert_eq!(state(dir.path()), before);
-    // A file inside of an archive would have to be written somewhere to be opened.
+    let new: Vec<_> = names_and_contents(dir.path())
+        .into_iter()
+        .filter(|item| !before.contains(item))
+        .collect();
+    assert_eq!(new.len(), 1);
+    assert!(new[0].0.is_dir());
+
+    let mut t = open(dir.path());
+    t.click("note.txt", Modifiers::NONE);
+    t.act(Action::ToggleHiddenAttribute);
+    t.idle();
+    use std::os::macos::fs::MetadataExt;
+    const UF_HIDDEN: u32 = 0x8000;
+    let flags = std::fs::metadata(at("note.txt")).unwrap().st_flags();
+    assert_eq!(flags & UF_HIDDEN, UF_HIDDEN);
+
+    let mut t = open(dir.path());
+    t.act(Action::DeleteConfirmed {
+        paths: vec![at("docs")],
+        permanent: true,
+    });
+    t.idle();
+    assert!(!at("docs").exists() && at("docs.zip").exists() && at("note.txt").exists());
+}
+
+fn names_and_contents(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let all = state(dir).into_iter();
+    all.map(|(path, content, _)| (path, content)).collect()
+}
+
+#[test]
+fn files_in_archives_can_be_opened() {
+    let dir = sample();
+    let before = state(dir.path());
     let mut t = open(dir.path());
     t.double_click("docs.zip");
     t.wait("archive", |a| {
@@ -179,6 +210,23 @@ fn nothing_can_be_changed() {
     t.double_click("docs");
     t.ready();
     t.double_click("inside.txt");
+    let opened = t.h.state().opened.clone();
+    t.wait("opened", |_| !opened.lock().unwrap().is_empty());
+    let copy = opened.lock().unwrap()[0].clone();
+    // Changes to it would not get back into the archive.
+    assert!(!copy.starts_with(dir.path()) && copy.ends_with("inside.txt"));
+    assert!(copy.metadata().unwrap().permissions().readonly());
+    assert_eq!(state(dir.path()), before);
+}
+
+#[test]
+fn what_does_not_work_yet_says_so() {
+    let dir = sample();
+    let before = state(dir.path());
+    let mut t = open(dir.path());
+    t.click("note.txt", Modifiers::NONE);
+    t.act(Action::OpenWith);
+    t.idle();
     t.steps(20);
     assert!(t.h.query_all_by_label_contains(NOT_YET).next().is_some());
     assert_eq!(state(dir.path()), before);

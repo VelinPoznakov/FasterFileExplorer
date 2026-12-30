@@ -1,29 +1,22 @@
 //! Browsing, extracting and creating .zip files.
-#[cfg(windows)]
+#[cfg(target_os = "macos")]
+mod apple_double;
 mod compress;
-#[cfg(windows)]
 mod extract;
-// Parts of these two are only needed for writing.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg_attr(windows, path = "archive/folder/windows.rs")]
+#[cfg_attr(target_os = "macos", path = "archive/folder/macos.rs")]
+mod folder;
 mod index;
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 mod job;
-#[cfg(windows)]
 mod output;
-#[cfg(windows)]
 mod plan;
-#[cfg(windows)]
 mod temporary;
 mod time;
-#[cfg(target_os = "macos")]
-mod unsupported;
 
 use fx_core::Entry;
 use fx_core::ops::{OpHandle, Wake};
 use std::io;
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "macos")]
-use unsupported::{compress, extract};
 
 /// Items directly inside `inner` ("" = root). Folders that exist only implicitly are synthesised.
 /// Paths inside the archive are '/' separated. Names that are not UTF-8 are read in the system's OEM code page.
@@ -43,7 +36,10 @@ pub fn list(zip: &Path, inner: &str) -> io::Result<Vec<Entry>> {
 /// A missing `dest_dir` is created; then the topmost created folder is the only record, as it contains all the rest.
 /// Symbolic links are not created but reported. The "downloaded from the internet" mark of the archive is passed on.
 ///
-/// On macOS neither this nor `start_compress` does anything yet but report that.
+/// On macOS only names that lead elsewhere are refused, as all others are possible there. The rights of files are kept, but
+/// never the bits that lend the rights of their owner. What is stored next to files as `__MACOSX/._name` (resource forks
+/// and extended attributes) becomes part of them again, except what would decide whether they are trusted. If that is not
+/// possible, it stays a file of its own.
 pub fn start_extract(
     zip: PathBuf,
     dest_dir: PathBuf,
@@ -58,6 +54,8 @@ pub fn start_extract(
 /// Start compressing files/folders (recursive, links not followed, empty folders kept, timestamps kept, zip64 when needed)
 /// into a new .zip. Written to a temp name and renamed when complete; an existing target gets a "(2)" name instead.
 /// Unreadable items and links are reported as errors while the rest is still compressed.
+/// On macOS, resource forks and extended attributes are stored the way the programs of the system do it.
+///
 /// Both operations first remove the temporary files that a killed process of ours has left in the target folder.
 /// Those in a folder that was itself being extracted go when something is next extracted or compressed into that one.
 pub fn start_compress(sources: Vec<PathBuf>, zip: PathBuf, wake: Wake) -> OpHandle {

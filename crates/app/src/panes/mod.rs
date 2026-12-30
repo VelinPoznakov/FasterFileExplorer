@@ -19,7 +19,6 @@ mod rename;
 mod rows;
 mod sizes;
 mod sync;
-#[cfg_attr(not(windows), path = "temps/unsupported.rs")]
 mod temps;
 mod transfer;
 mod undoing;

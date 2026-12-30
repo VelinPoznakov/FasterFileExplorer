@@ -6,8 +6,8 @@ use crate::Action;
 use crate::chrome::Theme;
 use crate::state::{App, wake};
 use eframe::egui::{
-    self, Align2, CursorIcon, Id, LayerId, Order, Painter, Pos2, Rect, Stroke, StrokeKind, Ui,
-    pos2, vec2,
+    self, Align2, CursorIcon, Id, LayerId, Modifiers, Order, Painter, Pos2, Rect, Stroke,
+    StrokeKind, Ui, pos2, vec2,
 };
 use fx_core::Location;
 use fx_core::i18n::{msg, tr_msg, trf, trn};
@@ -41,8 +41,15 @@ fn judge(paths: &[PathBuf], dest: &Path) -> Verdict {
     }
 }
 
-/// Same drive letter or share.
+/// Same drive letter or share; on macOS the same folder in /Volumes, or neither in one of them.
 pub fn same_volume(a: &Path, b: &Path) -> bool {
+    if cfg!(target_os = "macos") {
+        let volume = |p: &Path| {
+            let rest = p.strip_prefix("/Volumes").ok()?;
+            Some(rest.components().next()?.as_os_str().to_owned())
+        };
+        return volume(a) == volume(b);
+    }
     let prefix = |p: &Path| match p.components().next() {
         Some(Component::Prefix(p)) => Some(match p.kind() {
             Prefix::Disk(d) | Prefix::VerbatimDisk(d) => {
@@ -57,6 +64,14 @@ pub fn same_volume(a: &Path, b: &Path) -> bool {
         _ => None,
     };
     prefix(a) == prefix(b)
+}
+
+/// State of Control, Shift and Alt, or of the keys that do the same in the Finder.
+fn keys(mods: Modifiers) -> (bool, bool, bool) {
+    #[cfg(target_os = "macos")]
+    return fx_shell::drag::keys(mods.alt, mods.command);
+    #[cfg(not(target_os = "macos"))]
+    (mods.command, mods.shift, mods.alt)
 }
 
 fn action_for(v: Verdict, ctrl: bool, shift: bool, alt: bool) -> DropAction {
@@ -207,7 +222,8 @@ impl Dnd {
             since,
         });
         let mods = ctx.input(|i| i.modifiers);
-        action_for(verdict, mods.command, mods.shift, mods.alt) != DropAction::None
+        let (ctrl, shift, alt) = keys(mods);
+        action_for(verdict, ctrl, shift, alt) != DropAction::None
     }
 }
 
@@ -286,6 +302,7 @@ pub fn begin_frame(ctx: &egui::Context, app: &mut App) {
     if std::mem::take(&mut app.panes.dnd.outside) {
         hand_over(app);
     }
+    let mut ended = Vec::new();
     let dnd = &mut app.panes.dnd;
     let ppp = ctx.pixels_per_point();
     let at = |x: i32, y: i32| pos2(x as f32 / ppp, y as f32 / ppp);
@@ -323,6 +340,7 @@ pub fn begin_frame(ctx: &egui::Context, app: &mut App) {
                 });
                 dnd.dropped = Some(action);
             }
+            DropEvent::Ended { paths, action } => ended.push((paths, action)),
         }
     }
     if let Some(d) = dnd.drag.as_mut().filter(|d| !d.external)
@@ -331,9 +349,26 @@ pub fn begin_frame(ctx: &egui::Context, app: &mut App) {
         d.pos = p;
     }
     dnd.last = dnd.target.take();
+    for (paths, action) in ended {
+        left_window(app, &paths, action);
+    }
 }
 
-/// Continue our drag as an OLE drag, which can end in any other program.
+/// Another program has done this with our files.
+fn left_window(app: &mut App, paths: &[PathBuf], action: DropAction) {
+    if action == DropAction::Move {
+        // It alone can take that back.
+        app.undo.barrier(super::transfer::label_for(
+            paths,
+            "Move {name} to another program",
+            "Move {n} item to another program",
+            "Move {n} items to another program",
+        ));
+    }
+    ops::touch_paths(app, paths.iter());
+}
+
+/// Continue our drag as one of the system, which can end in any other program.
 fn hand_over(app: &mut App) {
     let Some(paths) = app
         .panes
@@ -350,19 +385,8 @@ fn hand_over(app: &mut App) {
     app.panes.dnd.events.lock().clear();
     match result {
         Ok(DragResult::ReturnedToWindow) => return,
-        Ok(DragResult::Dropped(action)) => {
-            if action == DropAction::Move {
-                // Done by another program, which alone can take it back.
-                app.undo.barrier(super::transfer::label_for(
-                    &paths,
-                    "Move {name} to another program",
-                    "Move {n} item to another program",
-                    "Move {n} items to another program",
-                ));
-            }
-            ops::touch_paths(app, paths.iter());
-        }
-        Ok(DragResult::Cancelled) => {}
+        Ok(DragResult::Dropped(action)) => left_window(app, &paths, action),
+        Ok(DragResult::Cancelled | DragResult::HandedOver) => {}
         Err(e) => app.push(Action::Toast {
             text: trf("Dragging failed: {error}", &[("error", &tr_msg(&e))]),
             error: true,
@@ -391,7 +415,10 @@ pub fn overlay(ui: &mut Ui, app: &mut App) {
     let action = match &target {
         None => DropAction::None,
         Some(_) if drag.external => app.panes.dnd.current.lock().1,
-        Some(t) => action_for(t.verdict, mods.command, mods.shift, mods.alt),
+        Some(t) => {
+            let (ctrl, shift, alt) = keys(mods);
+            action_for(t.verdict, ctrl, shift, alt)
+        }
     };
     let finished = if drag.external {
         app.panes.dnd.dropped.take()
@@ -617,6 +644,17 @@ mod tests {
         );
         assert_eq!(act(&[r"C:\ab"], r"C:\a", false, false, false), Move);
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn volumes_of_a_mac() {
+    let same = |a: &str, b: &str| same_volume(Path::new(a), Path::new(b));
+    assert!(same("/Users/x/a", "/tmp"));
+    assert!(same("/Volumes/Stick/a", "/Volumes/Stick"));
+    assert!(!same("/Volumes/Stick/a", "/Volumes/Disk"));
+    assert!(!same("/Users/x/a", "/Volumes/Stick/a"));
+    assert!(same("/Volumes", "/Users"));
 }
 
 #[cfg(test)]
