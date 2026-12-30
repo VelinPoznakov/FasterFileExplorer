@@ -425,6 +425,18 @@ fn background(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, pos: Pos2) {
         "F5",
         Action::Refresh,
     );
+    if matches!(app.pane().location(), Location::Search { .. }) {
+        menu_separator(ui, t);
+        entry(
+            ui,
+            app,
+            t,
+            Icon::Search,
+            tr("Save this search"),
+            "",
+            Action::SaveSearch,
+        );
+    }
     if !c.create {
         return;
     }

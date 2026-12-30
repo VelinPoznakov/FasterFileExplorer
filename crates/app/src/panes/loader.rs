@@ -384,6 +384,15 @@ pub fn start(req: Request, wake: Wake) -> Load {
             interval: Duration::from_millis(80),
         };
         if let Location::Search { root, query } = &req.loc {
+            // A drive that is not connected is no "nothing found".
+            let missing = root.as_ref().filter(|dir| !is_server(dir)).and_then(|dir| {
+                let e = fx_fs::list::stat(dir).err()?;
+                Some(Failure::from_io(dir, &e))
+            });
+            if let Some(failure) = missing {
+                c.finish(Err(failure), Found::default());
+                return;
+            }
             let found = search(root.as_deref(), query, &req.spec, &cancel, &scanned, &mut c);
             c.finish(Ok(()), found);
         } else {

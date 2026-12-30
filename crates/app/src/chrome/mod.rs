@@ -27,6 +27,7 @@ mod palette;
 mod places;
 mod properties;
 mod remember;
+mod saved;
 mod search;
 mod settings_page;
 mod sidebar;
@@ -633,6 +634,9 @@ pub fn handle(ctx: &egui::Context, app: &mut App, action: Action) {
             extended,
         } => menu::native(ctx, app, pos, background, extended),
         Action::TogglePin(path) => toggle_pin(app, path),
+        Action::SaveSearch => saved::ask(app),
+        Action::RenameSavedSearch(search) => saved::ask_new_name(app, search),
+        Action::RemoveSavedSearch(search) => saved::remove(app, &search),
         Action::MapNetworkDrive => {
             let hwnd = app.hwnd;
             app.chrome.fire(ctx, "map-drive", move || {

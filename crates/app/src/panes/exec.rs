@@ -1089,6 +1089,9 @@ impl PanesState {
         let from = match pane.location() {
             Location::Folder(dir) => dir.clone(),
             Location::Archive { zip, .. } => zip.clone(),
+            Location::Search {
+                root: Some(dir), ..
+            } => dir.clone(),
             _ => return,
         };
         pane.load = LoadState::Loading;

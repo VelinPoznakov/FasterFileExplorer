@@ -1,4 +1,4 @@
-//! Navigation pane with the sections Favorites (home, pinned folders), Cloud and Locations (drives as a folder tree, network,
+//! Navigation pane with the sections Favorites (home, pinned folders), Saved searches, Cloud and Locations (drives as a folder tree, network,
 //! Recycle Bin). In narrow windows it is hidden and slides over the file list when asked for.
 use super::fonts::medium;
 use super::icons::{self, Icon};
@@ -13,6 +13,7 @@ use eframe::egui::{self, Id, Rect, Response, Sense, Stroke, Ui, accesskit::Role,
 use fx_core::Location;
 use fx_core::i18n::{msg, tr, trf, trn};
 use fx_core::location::same_path;
+use fx_core::settings::SavedSearch;
 use fx_shell::places::DriveKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -68,6 +69,7 @@ impl Sidebar {
 enum Kind {
     Virtual(Location),
     Pin(usize),
+    Search(SavedSearch),
     Cloud,
     Drive(usize),
     Folder,
@@ -99,6 +101,7 @@ impl Row {
     fn location(&self) -> Option<Location> {
         match &self.kind {
             Kind::Virtual(l) => Some(l.clone()),
+            Kind::Search(s) => Some(s.location()),
             _ => self
                 .path
                 .as_deref()
@@ -134,6 +137,12 @@ fn rows(app: &App) -> Vec<Row> {
         let known = places.folders.known.iter().find(|k| same_path(&k.path, p));
         let label = known.map_or_else(|| folder_label(p), |k| k.name.clone());
         v.push(Row::new(Kind::Pin(i), 0, label, Some(p.as_path().into())));
+    }
+    if !app.settings.saved_searches.is_empty() {
+        v.push(section(tr("Saved searches")));
+    }
+    for s in &app.settings.saved_searches {
+        v.push(Row::new(Kind::Search(s.clone()), 0, s.name.as_str(), None));
     }
     if !places.settled() {
         return v;
@@ -342,6 +351,7 @@ fn content(ui: &mut Ui, app: &mut App, t: &Theme) {
 fn is_current(row: &Row, here: &Location) -> bool {
     match (&row.kind, here) {
         (Kind::Virtual(l), h) => l == h,
+        (Kind::Search(s), h) => s.location() == *h,
         (_, Location::Folder(h)) => row.path.as_deref().is_some_and(|p| same_path(p, h)),
         _ => false,
     }
@@ -373,6 +383,7 @@ fn show_row(ui: &mut Ui, app: &mut App, t: &Theme, row: &Row, rect: Rect, here: 
     }
     let id = match (&row.kind, &row.path) {
         (Kind::Pin(_), Some(p)) => Id::unique(("side-pin", p.as_os_str())),
+        (Kind::Search(s), _) => Id::unique(("side-search", &s.query, s.root.as_deref())),
         (kind, path) => Id::unique((
             "side",
             std::mem::discriminant(kind),
@@ -431,6 +442,12 @@ fn show_row(ui: &mut Ui, app: &mut App, t: &Theme, row: &Row, rect: Rect, here: 
 }
 
 fn row_icon(ui: &Ui, app: &mut App, row: &Row, rect: Rect, current: bool) {
+    if matches!(row.kind, Kind::Search(_)) {
+        let t = app.chrome.theme;
+        let color = if current { t.on_accent } else { t.accent_text };
+        icons::paint(ui.painter(), rect.center(), Icon::Search, 15.0, color);
+        return;
+    }
     let pic = match (&row.kind, &row.path) {
         (Kind::Virtual(l), _) => super::tabs::location_pic(app, l),
         (Kind::NetPlace, _) => Some(Pic::Server),
@@ -532,6 +549,15 @@ fn clicks(ui: &Ui, app: &mut App, row: &Row, resp: &Response) {
         && let Some(open) = row.expanded
     {
         set_expanded(app, row, !open);
+    }
+    if let (true, Kind::Search(s)) = (focus, &row.kind) {
+        let key = |k| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, k));
+        if key(egui::Key::F2) {
+            app.push(Action::RenameSavedSearch(s.clone()));
+        }
+        if key(egui::Key::Delete) {
+            app.push(Action::RemoveSavedSearch(s.clone()));
+        }
     }
     match row.expanded {
         Some(true) if left => set_expanded(app, row, false),
@@ -723,6 +749,23 @@ fn row_menu(app: &mut App, t: &Theme, row: &Row, resp: &Response) {
         if let Location::Folder(p) = &loc {
             folder_entries(ui, app, t, p, &row.kind);
         }
+        if let Kind::Search(s) = &row.kind {
+            menu_separator(ui, t);
+            if MenuItem::new(Icon::Rename, tr("Rename"))
+                .shortcut("F2")
+                .show(ui, t)
+                .clicked()
+            {
+                app.push(Action::RenameSavedSearch(s.clone()));
+            }
+            if MenuItem::new(Icon::Close, tr("Remove"))
+                .shortcut("Delete")
+                .show(ui, t)
+                .clicked()
+            {
+                app.push(Action::RemoveSavedSearch(s.clone()));
+            }
+        }
         if loc == Location::RecycleBin {
             menu_separator(ui, t);
             let full = app.chrome.places.bin.0 > 0;
@@ -813,6 +856,13 @@ fn tooltip(app: &App, row: &Row, resp: Response) {
                     &[("size", &fx_core::format::size(bytes))],
                 )
             })
+        }
+        Kind::Search(s) => {
+            let place = match &s.root {
+                Some(root) => root.display().to_string(),
+                None => tr("All drives").into(),
+            };
+            Some(format!("{}\n{place}", s.query))
         }
         _ => row.path.as_deref().map(|p| p.display().to_string()),
     };

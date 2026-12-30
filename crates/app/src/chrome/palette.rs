@@ -369,6 +369,13 @@ fn commands(app: &App) -> Vec<Command> {
         "Ctrl+F",
         Action::FocusSearch,
     );
+    add(
+        matches!(app.pane().location(), Location::Search { .. }),
+        Icon::Search,
+        msg("Save this search"),
+        "",
+        Action::SaveSearch,
+    );
     for (n, (mode, label, icon)) in VIEW_MODES.into_iter().enumerate() {
         add(
             c.list,

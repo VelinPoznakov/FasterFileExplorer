@@ -1831,3 +1831,110 @@ fn the_address_bar_has_the_names_of_the_drives() {
     let field = ui.get_by_role(Role::TextInput).value().unwrap_or_default();
     assert!(field.starts_with(&format!("{letter}\\")), "{field}");
 }
+
+/// Opens the menu of a row of the sidebar.
+fn side_menu(ui: &mut Ui, row: &str) {
+    ui.get_by_role_and_label(Role::TreeItem, row)
+        .click_secondary();
+    ui.run_steps(4);
+}
+
+fn saved(ui: &Ui) -> Vec<(String, String)> {
+    let all = app(ui).settings.saved_searches.iter();
+    all.map(|s| (s.name.clone(), s.query.clone())).collect()
+}
+
+#[test]
+fn a_search_is_saved_opened_renamed_and_removed() {
+    let dir = temp();
+    let mut ui = open_with(settings(), &[dir.path()], vec2(1300.0, 700.0));
+    assert!(ui.query_by_label("Save this search").is_none());
+    assert!(ui.query_by_label("Saved searches").is_none());
+    push(&mut ui, Action::Search("ext:log".into()));
+    loaded(&mut ui, 1);
+
+    click(&mut ui, "Save this search");
+    // The proposal is selected, so that typing replaces it.
+    let field = ui.get_by_role_and_label(Role::TextInput, "Name");
+    assert_eq!(field.value().unwrap(), "ext:log");
+    type_text(&mut ui, "Logs");
+    press(&mut ui, Modifiers::NONE, Key::Enter);
+    assert!(!fx_app::chrome::dialog_open(app(&ui)));
+    assert_eq!(saved(&ui), [("Logs".into(), "ext:log".into())]);
+
+    push(&mut ui, Action::Navigate(folder(dir.path())));
+    loaded(&mut ui, 1);
+    ui.get_by_role_and_label(Role::TreeItem, "Logs").click();
+    wait(&mut ui, "search", |a| {
+        let wanted = Location::Search {
+            root: Some(dir.path().to_path_buf()),
+            query: "ext:log".into(),
+        };
+        *a.pane().location() == wanted && a.pane().view.order.len() == 1
+    });
+
+    side_menu(&mut ui, "Logs");
+    ui.get_by_role_and_label(Role::MenuItem, "Rename").click();
+    ui.run_steps(3);
+    type_text(&mut ui, "Protocols");
+    press(&mut ui, Modifiers::NONE, Key::Escape);
+    assert_eq!(saved(&ui)[0].0, "Logs", "given up");
+
+    // The keyboard does the same.
+    ui.get_by_role_and_label(Role::TreeItem, "Logs").focus();
+    ui.run_steps(2);
+    press(&mut ui, Modifiers::NONE, Key::F2);
+    ui.run_steps(2);
+    type_text(&mut ui, "Protocols");
+    press(&mut ui, Modifiers::NONE, Key::Enter);
+    assert_eq!(saved(&ui), [("Protocols".into(), "ext:log".into())]);
+
+    side_menu(&mut ui, "Protocols");
+    ui.get_by_role_and_label(Role::MenuItem, "Remove").click();
+    ui.run_steps(3);
+    assert!(saved(&ui).is_empty());
+    assert!(ui.query_by_label("Saved searches").is_none());
+}
+
+#[test]
+fn delete_on_a_saved_search_removes_it_and_no_file() {
+    let dir = temp();
+    let mut settings = settings();
+    settings.save_search(fx_core::settings::SavedSearch {
+        name: "Logs".into(),
+        root: None,
+        query: "ext:log".into(),
+    });
+    let mut ui = open(&[dir.path()]);
+    ui.state_mut().as_mut().unwrap().settings = settings;
+    press(&mut ui, CTRL, Key::A);
+    ui.get_by_role_and_label(Role::TreeItem, "Logs").focus();
+    ui.run_steps(2);
+    press(&mut ui, Modifiers::NONE, Key::Delete);
+    ui.run_steps(5);
+    assert!(saved(&ui).is_empty());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 5);
+}
+
+#[test]
+fn a_saved_search_on_a_missing_drive_says_so_and_runs_when_it_is_back() {
+    let dir = temp();
+    let root = dir.path().join("stick");
+    let mut ui = open(&[dir.path()]);
+    push(
+        &mut ui,
+        Action::Navigate(Location::Search {
+            root: Some(root.clone()),
+            query: "*.txt".into(),
+        }),
+    );
+    wait(&mut ui, "message", |a| {
+        matches!(a.pane().load, LoadState::Failed(_))
+    });
+    assert!(ui.query_by_label("Folder not found").is_some());
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("back.txt"), "x").unwrap();
+    wait(&mut ui, "drive", |a| {
+        a.pane().load == LoadState::Ready && a.pane().view.order.len() == 1
+    });
+}

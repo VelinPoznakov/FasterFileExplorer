@@ -263,6 +263,14 @@ impl Default for Look {
     }
 }
 
+/// The folder that has to be there to show this location.
+fn searched_or_shown(loc: &Location) -> Option<&Path> {
+    match loc {
+        Location::Search { root, .. } => root.as_deref(),
+        _ => loc.folder(),
+    }
+}
+
 struct Pump<'a> {
     ctx: &'a egui::Context,
     settings: &'a mut Settings,
@@ -333,7 +341,7 @@ impl Pump<'_> {
         if !visible || !missing || !failed {
             return;
         }
-        let Some(dir) = self.pane.location().folder().map(Path::to_path_buf) else {
+        let Some(dir) = searched_or_shown(self.pane.location()).map(Path::to_path_buf) else {
             return;
         };
         match self.pane.inner.look {
@@ -365,7 +373,8 @@ impl Pump<'_> {
         pool::run(move || {
             let found = fx_fs::list::stat(&dir).is_ok_and(|e| e.is_dir());
             let then: Then = Box::new(move |_, app| {
-                let pane = nav::find(app, id).filter(|p| p.location().folder() == Some(&dir));
+                let pane = nav::find(app, id)
+                    .filter(|p| searched_or_shown(p.location()) == Some(dir.as_path()));
                 // Another attempt may have begun in the meantime.
                 if let Some(pane) = pane.filter(|p| p.inner.look == Look::Running) {
                     pane.inner.look = if found {

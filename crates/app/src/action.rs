@@ -1,6 +1,6 @@
 use fx_core::Location;
 use fx_core::ops::{OpOutcome, OpRequest};
-use fx_core::settings::{SidePane, ThemeChoice};
+use fx_core::settings::{SavedSearch, SidePane, ThemeChoice};
 use fx_core::view::{Column, GroupBy, ViewMode};
 use fx_shell::drag::DropAction;
 use std::path::PathBuf;
@@ -168,6 +168,11 @@ pub enum Action {
         extended: bool,
     },
     TogglePin(PathBuf),
+    /// Asks for a name and keeps the search on display in the sidebar.
+    SaveSearch,
+    /// Asks for the new name.
+    RenameSavedSearch(SavedSearch),
+    RemoveSavedSearch(SavedSearch),
     SetSidePane(SidePane),
     ToggleSidebar,
     SetTheme(ThemeChoice),
