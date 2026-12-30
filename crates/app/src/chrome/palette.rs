@@ -161,14 +161,14 @@ fn commands(app: &App) -> Vec<Command> {
         Action::OpenSelectionNewTab,
     );
     add(
-        c.disk && c.items == 1,
+        cfg!(windows) && c.disk && c.items == 1,
         Icon::OpenWith,
         msg("Open with..."),
         "",
         Action::OpenWith,
     );
     add(
-        c.disk && c.items == 1,
+        cfg!(windows) && c.disk && c.items == 1,
         Icon::Shield,
         msg("Run as administrator"),
         "",
@@ -464,7 +464,7 @@ fn commands(app: &App) -> Vec<Command> {
         add(true, Icon::Color, label, "", Action::SetTheme(theme));
     }
     add(
-        true,
+        cfg!(windows),
         Icon::MapDrive,
         msg("Map network drive"),
         "",

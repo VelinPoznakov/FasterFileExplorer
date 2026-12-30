@@ -470,7 +470,7 @@ fn the_keyboard_opens_menus_at_the_selected_item() {
     let row = t.rect("b");
     t.key(Key::Menu, Modifiers::NONE);
     t.steps(3);
-    let menu = t.h.get_by_label("Open with...").rect();
+    let menu = t.h.get_by_label("Copy as path").rect();
     assert!(
         menu.top() > row.top() && menu.left() < row.left() + 100.0,
         "{menu:?}"
