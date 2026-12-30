@@ -1622,7 +1622,12 @@ fn every_entry_of_a_menu_can_be_reached_in_a_small_window() {
     press(&mut ui, Modifiers::NONE, Key::ArrowDown);
     press(&mut ui, Modifiers::NONE, Key::ArrowUp);
     ui.run_steps(5);
-    let last = ui.get_by_label("Show more options");
+    let properties = ui.get_by_label("Properties");
+    let last = if cfg!(windows) {
+        ui.get_by_label("Show more options")
+    } else {
+        properties
+    };
     assert!(last.is_focused());
     let r = last.rect();
     assert!(r.top() >= 0.0 && r.bottom() <= size.y, "{r:?}");
