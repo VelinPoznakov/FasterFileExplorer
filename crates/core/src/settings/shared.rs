@@ -45,7 +45,7 @@ impl PartialEq for Origin {
 }
 
 /// `None`: there is no such file.
-pub(super) fn read(file: &Path) -> io::Result<Option<Vec<u8>>> {
+pub(crate) fn read(file: &Path) -> io::Result<Option<Vec<u8>>> {
     let begin = Instant::now();
     loop {
         match std::fs::read(file) {
@@ -59,7 +59,7 @@ pub(super) fn read(file: &Path) -> io::Result<Option<Vec<u8>>> {
 
 /// Keeps other windows from saving between our reading and writing. Without it after a while: saving matters more. Too early
 /// would be a loss, though, since the other window then writes over what we have saved.
-pub(super) fn take_turn(file: &Path) -> Option<Turn> {
+pub(crate) fn take_turn(file: &Path) -> Option<Turn> {
     let lock = with_suffix(file, ".lock");
     let begin = Instant::now();
     // While a lock is being removed the system says "denied" for a moment, so only that alone for a while counts.
@@ -87,7 +87,7 @@ fn is_taken(e: &io::Error) -> bool {
 
 /// The lock file, which the system deletes when it is closed.
 #[cfg(windows)]
-pub(super) type Turn = File;
+pub(crate) type Turn = File;
 
 #[cfg(windows)]
 fn exclusive(lock: &Path) -> io::Result<File> {
@@ -279,7 +279,7 @@ fn recent(base: &[PathBuf], mine: &[PathBuf], theirs: &[PathBuf]) -> Vec<PathBuf
 }
 
 /// Fields of a settings file; `None` if it is damaged.
-pub(super) fn parse(bytes: &[u8]) -> Option<Map<String, Value>> {
+pub(crate) fn parse(bytes: &[u8]) -> Option<Map<String, Value>> {
     let json = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     match serde_json::from_slice(json) {
         Ok(Value::Object(fields)) => Some(fields),

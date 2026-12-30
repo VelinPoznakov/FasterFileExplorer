@@ -1,6 +1,7 @@
 mod shared;
 
 pub use shared::Origin;
+pub(crate) use shared::{parse, read, take_turn};
 
 use crate::Location;
 use crate::location::{same_path, storage_key};
@@ -441,13 +442,13 @@ fn salvage(field: &str, value: Value) -> Option<Value> {
     accepts(rest.clone()).then_some(rest)
 }
 
-fn with_suffix(file: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn with_suffix(file: &Path, suffix: &str) -> PathBuf {
     let mut name = file.as_os_str().to_owned();
     name.push(suffix);
     name.into()
 }
 
-fn write(file: &Path, json: &[u8]) -> io::Result<()> {
+pub(crate) fn write(file: &Path, json: &[u8]) -> io::Result<()> {
     static COUNTER: AtomicU32 = AtomicU32::new(0);
     let count = COUNTER.fetch_add(1, Ordering::Relaxed);
     let temp = with_suffix(file, &format!(".{}-{count}.tmp", std::process::id()));

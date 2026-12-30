@@ -1,3 +1,4 @@
+use crate::tags::{Tag, TagSet};
 use crate::text::{contains_folded, fold_search, search_key};
 use crate::view::wildcard_match;
 use crate::{Entry, FileKind, date};
@@ -5,7 +6,8 @@ use crate::{Entry, FileKind, date};
 /// Parsed search box input. Terms are ANDed. Syntax:
 /// `foo bar` (both substrings), `"exact phrase"`, `*.txt` (wildcard on whole name), `ext:rs,toml`, `kind:image`,
 /// `size:>10mb`, `size:<1kb`, `size:1mb..5mb`, `date:today|yesterday|week|month|year`, `date:>2024-01-31`,
-/// `date:2024-01-01..2024-02-01`, `content:needle` (file text), `is:folder|file|hidden`, and a leading `-` negates any term.
+/// `date:2024-01-01..2024-02-01`, `content:needle` (file text), `is:folder|file|hidden`,
+/// `tag:red`, `tag:red,blue` (one of them; also `етикет:`), and a leading `-` negates any term.
 /// Malformed filters fall back to being plain name terms; parsing never fails.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Query {
@@ -13,6 +15,10 @@ pub struct Query {
     /// Lower-cased `content:` needles (all must occur). Kept apart because matching them needs file I/O.
     /// They cannot be negated: `-content:x` is treated as a name term.
     pub content: Vec<String>,
+    /// `tag:` terms: the item must have one tag of each. Kept apart because an entry does not know its tags.
+    pub tags: Vec<TagSet>,
+    /// None of these.
+    pub without_tags: TagSet,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -41,6 +47,15 @@ pub enum Matcher {
 
 impl Query {
     pub fn parse(input: &str, now: u64, utc_offset_secs: i32) -> Self {
+        Self::parse_with(input, now, utc_offset_secs, &Tag::of_word)
+    }
+    /// `tag` knows the names of the tags.
+    pub fn parse_with(
+        input: &str,
+        now: u64,
+        utc_offset_secs: i32,
+        tag: &dyn Fn(&str) -> Option<Tag>,
+    ) -> Self {
         let mut query = Self::default();
         let calendar = Calendar {
             today: date::local_day(now, utc_offset_secs),
@@ -51,6 +66,17 @@ impl Query {
                 Some(("content", needle)) if !needle.is_empty() && !token.negate => {
                     query.content.push(search_key(needle));
                     continue;
+                }
+                Some(("tag", value)) => {
+                    if let Some(tags) = parse_tags(value, tag) {
+                        if token.negate {
+                            query.without_tags = query.without_tags.or(tags);
+                        } else {
+                            query.tags.push(tags);
+                        }
+                        continue;
+                    }
+                    None
                 }
                 Some((key, value)) => parse_filter(key, value, &calendar),
                 None => None,
@@ -64,7 +90,14 @@ impl Query {
         query
     }
     pub fn is_empty(&self) -> bool {
-        self.terms.is_empty() && self.content.is_empty()
+        self.terms.is_empty()
+            && self.content.is_empty()
+            && self.tags.is_empty()
+            && self.without_tags.is_empty()
+    }
+    /// The `tag:` terms, for an item with these tags.
+    pub fn matches_tags(&self, tags: TagSet) -> bool {
+        !tags.overlaps(self.without_tags) && self.tags.iter().all(|t| tags.overlaps(*t))
     }
     /// Everything except `content`. Hot path: called for millions of entries, must not allocate for ASCII names.
     pub fn matches_meta(&self, entry: &Entry) -> bool {
@@ -111,6 +144,21 @@ impl Matcher {
     }
 }
 
+/// Understood like `tag`, whatever the language of the program is.
+pub const TAG_IN_BULGARIAN: &str = "етикет";
+
+/// One or several with commas between them. All must be known.
+fn parse_tags(value: &str, tag: &dyn Fn(&str) -> Option<Tag>) -> Option<TagSet> {
+    if let Some(one) = tag(value) {
+        return Some(one.into());
+    }
+    let mut all = TagSet::NONE;
+    for word in value.split(',').filter(|w| !w.trim().is_empty()) {
+        all = all.or(tag(word)?.into());
+    }
+    (!all.is_empty()).then_some(all)
+}
+
 #[derive(Debug, PartialEq)]
 struct Token {
     negate: bool,
@@ -127,9 +175,10 @@ impl Token {
     fn filter(&self) -> Option<(&'static str, &str)> {
         let colon = self.colon?;
         let name = &self.text[..colon];
-        let known = ["ext", "kind", "size", "date", "content", "is"]
+        let known = ["ext", "kind", "size", "date", "content", "is", "tag"]
             .into_iter()
-            .find(|k| k.eq_ignore_ascii_case(name))?;
+            .find(|k| k.eq_ignore_ascii_case(name))
+            .or_else(|| (search_key(name) == TAG_IN_BULGARIAN).then_some("tag"))?;
         Some((known, &self.text[colon + 1..]))
     }
 
@@ -449,6 +498,35 @@ mod tests {
         assert_eq!(single("content:"), contains("content:"));
         let q = parse("-content:x");
         assert!(q.content.is_empty() && q.terms[0].negate);
+    }
+
+    #[test]
+    fn tags_are_kept_apart() {
+        let set = |tags: &[Tag]| tags.iter().fold(TagSet::NONE, |s, t| s.or((*t).into()));
+        let q = parse("tag:red report -TAG:blue етикет:жълт,Зелено");
+        assert_eq!(q.tags, [set(&[Tag::Red]), set(&[Tag::Yellow, Tag::Green])]);
+        assert_eq!(q.without_tags, set(&[Tag::Blue]));
+        assert_eq!(q.terms.len(), 1);
+        assert!(q.matches_tags(set(&[Tag::Red, Tag::Green])));
+        assert!(!q.matches_tags(set(&[Tag::Red])));
+        assert!(!q.matches_tags(set(&[Tag::Red, Tag::Green, Tag::Blue])));
+        assert!(!parse("tag:red").is_empty() && !parse("-tag:red").is_empty());
+        for (input, tag) in [
+            ("Етикет:червен", Tag::Red),
+            ("ЕТИКЕТ:Синьо", Tag::Blue),
+            ("tag:gray", Tag::Grey),
+            ("tag:лилаво", Tag::Purple),
+            ("tag:\"red\"", Tag::Red),
+        ] {
+            assert_eq!(parse(input).tags, [set(&[tag])], "{input}");
+        }
+        // Unknown ones are plain text.
+        for input in ["tag:", "tag:nothing", "tag:,", "tag:red,nothing", "етикет:"] {
+            assert_eq!(single(input), contains(input));
+        }
+        let named = |word: &str| (word == "Very urgent").then_some(Tag::Orange);
+        let q = Query::parse_with("tag:\"Very urgent\"", NOW, OFFSET, &named);
+        assert_eq!(q.tags, [set(&[Tag::Orange])]);
     }
 
     #[test]
