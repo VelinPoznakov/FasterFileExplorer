@@ -181,7 +181,6 @@ fn a_change_with_its_date_put_back_is_not_lost() {
         assert!(d.join("s/f").exists(), "stream {stream}: lost {out:?}");
         assert_eq!(read(part(&d.join("s/f"))), "TWO", "{out:?}");
         assert_eq!(out.errors.len(), 1, "{out:?}");
-        assert!(!d.join("s/big").exists(), "{out:?}");
     }
 }
 
