@@ -1714,6 +1714,7 @@ version = "0.2.0"
 dependencies = [
  "crossbeam-channel",
  "eframe",
+ "egui-winit",
  "egui_kittest",
  "fx_core",
  "fx_fs",
@@ -1725,6 +1726,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "windows 0.101.0",
+ "winit",
  "winresource",
 ]
 

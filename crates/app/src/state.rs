@@ -225,6 +225,12 @@ impl ImageCache {
         self.loader.request(key.clone());
         None
     }
+    /// The graphics device is gone, and all textures with it: load and prepare them again when they are drawn.
+    pub fn forget_textures(&mut self) {
+        self.pictures.forget();
+        self.map.clear();
+        self.bytes = 0;
+    }
     pub fn clear_pending(&self) {
         self.loader.clear_pending();
     }
