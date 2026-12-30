@@ -261,6 +261,9 @@ pub struct Volume {
     pub attributes: bool,
     /// Whether the number of a file stays the same. FAT derives it from the place on the disk.
     pub lasting_ids: bool,
+    /// Whether `How::New` and `How::Swap` can be relied on. FAT32 reports success for the latter, and replaces the item.
+    pub exclusive_renames: bool,
+    pub swaps: bool,
 }
 
 /// How a name is changed.
@@ -490,6 +493,8 @@ impl Dir {
             free: info.f_bavail.saturating_mul(info.f_bsize.into()),
             attributes: has(1, libc::VOL_CAP_INT_EXTENDED_ATTR),
             lasting_ids: has(0, libc::VOL_CAP_FMT_PERSISTENTOBJECTIDS),
+            exclusive_renames: has(1, libc::VOL_CAP_INT_RENAME_EXCL),
+            swaps: has(1, libc::VOL_CAP_INT_RENAME_SWAP),
         })
     }
 

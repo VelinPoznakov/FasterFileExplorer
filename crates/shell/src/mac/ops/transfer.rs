@@ -4,13 +4,14 @@
 //! gets its name only when it is complete; until then it has a temporary one. Only names are changed to move an item within
 //! its volume. To another one, it is copied, and the original deleted once the copy is certain to be on the disk.
 use super::copying::Buffer;
-use super::disk::{CHANGED, Dir, Facts, Kind, Result, Trouble, Volume};
+use super::disk::{CHANGED, Dir, Facts, Kind, Result, Time, Trouble, Volume};
 use super::names::{NameSet, copy_name, free_name, temporary};
 use super::tree::{Node, Scan, children, is_finder_settings};
 use super::{Engine, Moment, Replaced, Selected, copying, disk};
 use fx_core::entry::is_package_name;
 use fx_core::format;
 use fx_core::ops::{Conflict, ConflictSide, OpRecord, Resolution};
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::os::unix::ffi::OsStrExt;
@@ -125,6 +126,8 @@ pub struct Transfer<'a> {
     /// Not everything copied is certain to be on the disk.
     unsafe_copy: bool,
     pub(super) last_file: Option<File>,
+    /// Originals of which one name has been deleted, with their time of change when copied and since then.
+    touched: HashMap<(i32, u64), (Time, Time)>,
     /// First item whose additional data did not get along.
     pub(super) incomplete: Option<PathBuf>,
 }
@@ -159,6 +162,7 @@ pub fn run(
         lasting: true,
         unsafe_copy: false,
         last_file: None,
+        touched: HashMap::new(),
         incomplete: None,
     };
     let mut tops = Vec::new();
@@ -852,7 +856,7 @@ impl Transfer<'_> {
             Act::Settings => self
                 .engine
                 .remove_exactly(from, &item.name, &item.facts, self.lasting)
-                .map(|()| item.plan.gone = true),
+                .map(|_| item.plan.gone = true),
             _ => {
                 let (name, facts) = (item.name.clone(), item.facts);
                 self.give_name((from, &name), &facts, item, path, to)
@@ -969,7 +973,7 @@ impl Transfer<'_> {
             return self
                 .engine
                 .remove_exactly(from, name, facts, self.lasting)
-                .map(|()| true);
+                .map(|_| true);
         }
         let (Some(read), Some((name, made))) = (item.plan.read, item.plan.made.clone()) else {
             return Ok(false);
@@ -979,8 +983,18 @@ impl Transfer<'_> {
             if !there.is_some_and(|t| t.has_same_content(&made, self.to.lasting_ids)) {
                 return Err("The copy has disappeared. The original was kept.".into());
             }
-            self.engine
-                .remove_exactly(from, &item.name, &read, self.lasting)?;
+            let mut seen = read;
+            if let Some((before, now)) = self.touched.get(&read.id())
+                && *before == read.touched
+            {
+                seen.touched = *now;
+            }
+            let left = self
+                .engine
+                .remove_exactly(from, &item.name, &seen, self.lasting)?;
+            if let Some(left) = left {
+                self.touched.insert(read.id(), (read.touched, left.touched));
+            }
             return Ok(true);
         }
         let source = from.known_child(&item.name, &item.facts)?;

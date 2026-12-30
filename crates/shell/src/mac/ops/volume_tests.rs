@@ -123,6 +123,8 @@ fn there_and_back_on_every_kind_of_volume() {
         fs::write(d.join("tree/large"), vec![7u8; 5 << 20]).unwrap();
         if has_links {
             std::os::unix::fs::symlink("a.txt", d.join("tree/link")).unwrap();
+            // Two names of one file, of which each has to arrive and to go.
+            fs::hard_link(d.join("tree/a.txt"), d.join("tree/same")).unwrap();
         }
         set_attribute(&d.join("tree/a.txt"), "org.example.note", b"note");
         age(&d.join("tree/sub/b.txt"));
@@ -183,6 +185,13 @@ fn there_and_back_on_every_kind_of_volume() {
         let outcome = answered(request, Knobs::default(), |_| Resolution::Replace);
         assert!(outcome.errors.is_empty(), "{kind}: {outcome:?}");
         assert_eq!(text(&image.at("file")), "new", "{kind}");
+        // The same within the volume, where the original itself takes the place.
+        write(&image.at("y/file"), "newer");
+        let request = moving(&[&image.at("y/file")], &image.mounted);
+        let outcome = answered(request, Knobs::default(), |_| Resolution::Replace);
+        assert!(outcome.errors.is_empty(), "{kind}: {outcome:?}");
+        assert_eq!(text(&image.at("file")), "newer", "{kind}");
+        assert!(names(&image.at("y")).is_empty(), "{kind}");
 
         // Back again, as a real move to another volume, and undone.
         fs::create_dir(d.join("back")).unwrap();
@@ -216,7 +225,7 @@ fn there_and_back_on_every_kind_of_volume() {
 fn random_transfers_between_volumes() {
     for (number, kind) in KINDS.into_iter().enumerate() {
         let image = Image::new(kind, 60);
-        for seed in 0..12 {
+        for seed in 0..24 {
             let (_t, d) = temp();
             let (here, there) = (d.join("here"), image.at(&format!("{seed}")));
             fs::create_dir(&there).unwrap();
@@ -227,6 +236,33 @@ fn random_transfers_between_volumes() {
                 _ => super::model_tests::round(seed, &there.join("src"), &there.join("dst")),
             }
         }
+    }
+}
+
+/// What the volumes say about themselves is what the engine relies on.
+#[test]
+fn only_apples_own_volumes_exchange_names() {
+    for kind in KINDS {
+        let image = Image::new(kind, 60);
+        let dir = Dir::open(&image.mounted).unwrap();
+        let volume = dir.volume().unwrap();
+        println!("{kind}: {volume:?}");
+        if volume.swaps {
+            write(&image.at("a"), "a");
+            write(&image.at("b"), "b");
+            let names: [&OsStr; 2] = ["a".as_ref(), "b".as_ref()];
+            dir.rename(names[0], &dir, names[1], How::Swap).unwrap();
+            assert_eq!(text(&image.at("a")), "b", "{kind}");
+            assert_eq!(text(&image.at("b")), "a", "{kind}");
+        }
+        if volume.exclusive_renames {
+            write(&image.at("c"), "c");
+            write(&image.at("d"), "d");
+            let result = dir.rename("c".as_ref(), &dir, "d".as_ref(), How::New);
+            assert_eq!(result, Err(Trouble::Exists), "{kind}");
+            assert_eq!(text(&image.at("d")), "d", "{kind}");
+        }
+        assert!(!kind.contains("APFS") || volume.swaps && volume.exclusive_renames);
     }
 }
 

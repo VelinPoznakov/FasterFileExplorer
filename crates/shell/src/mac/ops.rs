@@ -347,7 +347,7 @@ impl Engine {
         (to, new): (&Dir, &OsStr),
         is_dir: bool,
     ) -> disk::Result<()> {
-        if !self.knobs.simple_renames {
+        if !self.knobs.simple_renames && to.volume()?.exclusive_renames {
             match from.rename(name, to, new, How::New) {
                 Err(e) if e.is_unsupported() => {}
                 result => return result,
@@ -396,7 +396,7 @@ impl Engine {
         }
         self.moment(Moment::Replacing, new)?;
         let swap = || from.rename(name, to, new, How::Swap);
-        let swapped = if self.knobs.simple_renames {
+        let swapped = if self.knobs.simple_renames || !to.volume()?.swaps {
             Err(Trouble::Os(libc::ENOTSUP))
         } else {
             swap()
@@ -416,13 +416,14 @@ impl Engine {
             swapped => swapped?,
         }
         // Now it has our name, and nobody else looks for it there.
-        let is_shown = from
-            .stat(name)
-            .is_ok_and(|old| old.has_same_content(there, true));
-        let result = if is_shown {
-            from.unlink(name, false).map(|()| Replaced::Done)
-        } else {
-            Ok(Replaced::Changed)
+        let result = match from.look(name) {
+            // Gone already, whoever has done that.
+            Ok(None) => Ok(Replaced::Done),
+            Ok(Some(old)) if old.has_same_content(there, true) => {
+                from.unlink(name, false).map(|()| Replaced::Done)
+            }
+            Ok(Some(_)) => Ok(Replaced::Changed),
+            Err(e) => Err(e),
         };
         if matches!(result, Ok(Replaced::Done)) {
             return result;
@@ -436,16 +437,17 @@ impl Engine {
         }
     }
 
-    /// Deletes an original for good, if it is exactly what was seen.
+    /// Deletes an original for good, if it is exactly what was seen. Returns what is known about the file afterwards, in case
+    /// it has other names: their time of change is a new one now.
     fn remove_exactly(
         &self,
         dir: &Dir,
         name: &OsStr,
         seen: &Facts,
         lasting: bool,
-    ) -> disk::Result<()> {
+    ) -> disk::Result<Option<Facts>> {
         let Some(now) = dir.look(name)? else {
-            return Ok(());
+            return Ok(None);
         };
         if !now.is_unchanged(seen, lasting) {
             return Err(disk::CHANGED.into());
@@ -457,6 +459,7 @@ impl Engine {
         let is_seen = dir
             .stat(&aside)
             .is_ok_and(|now| now.has_same_content(seen, lasting));
+        let file = (seen.links > 1).then(|| dir.item(&aside).ok()).flatten();
         let result = if is_seen {
             dir.unlink(&aside, false)
         } else {
@@ -468,7 +471,7 @@ impl Engine {
             self.shared.unrecorded();
             return Err(kept_name(&aside, &e));
         }
-        result
+        result.map(|()| file.and_then(|file| disk::facts(&file).ok()))
     }
 
     // ---- Requests ----
