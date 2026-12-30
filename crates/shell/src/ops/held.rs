@@ -790,7 +790,19 @@ pub struct Temporary {
 impl Temporary {
     /// Takes charge of a file just copied to `path`.
     pub fn adopt(path: PathBuf) -> Result<Self, Trouble> {
-        match open_to_place(&path) {
+        let file = open_to_place(&path);
+        Self::with(path, file)
+    }
+
+    /// Same for a file with lent rights, which end when it gets its place.
+    pub fn adopt_lent(path: PathBuf) -> Result<Self, Trouble> {
+        let access = DELETE.0 | WRITE_DAC.0 | FILE_READ_ATTRIBUTES.0 | FILE_WRITE_ATTRIBUTES.0;
+        let file = open(&path, access, FILE_FLAG_OPEN_REPARSE_POINT.0);
+        Self::with(path, file)
+    }
+
+    fn with(path: PathBuf, file: std::io::Result<File>) -> Result<Self, Trouble> {
+        match file {
             Ok(file) => Ok(Self {
                 path,
                 file,
@@ -814,13 +826,12 @@ impl Temporary {
         Ok(())
     }
 
-    /// Same for a file created with `lent` rights, which end with this. At every moment it either can be deleted or is complete.
-    pub fn place_lent(self, to: &Path, lent: &Lent) -> Step {
-        let file = open(&self.path, WRITE_DAC.0, FILE_FLAG_OPEN_REPARSE_POINT.0)?;
-        lent.more.put_on(&file)?;
-        self.place_new(to)?;
+    /// Same with `lent` rights. At every moment the file either can be deleted or is complete.
+    pub fn place_lent(mut self, to: &Path, lent: &Lent) -> Step {
+        rename_new(&self.file, to)?;
+        self.placed = true;
         // If only this fails, its owner may do more with the file than others, which is no reason to make a fuss.
-        let _ = lent.usual.put_on(&file);
+        let _ = lent.usual.put_on(&self.file);
         Ok(())
     }
 
@@ -1052,7 +1063,7 @@ impl Lent {
 
     /// Creates the empty file `path`.
     pub fn create(&self, path: &Path) -> Result<File, Trouble> {
-        disk::create_for_owner(path, DELETE.0)
+        disk::create_with(path, DELETE.0, &self.more)
     }
 }
 

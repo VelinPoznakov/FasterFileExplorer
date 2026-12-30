@@ -1107,7 +1107,10 @@ impl<'a> Copying<'a> {
                 let _ = std::fs::remove_file(&temporary);
             })?;
         let place = || {
-            let temporary = Temporary::adopt(temporary.clone())?;
+            let temporary = match lent {
+                Some(_) => Temporary::adopt_lent(temporary.clone())?,
+                None => Temporary::adopt(temporary.clone())?,
+            };
             if self.moving {
                 disk::flush(temporary.path())?;
             }

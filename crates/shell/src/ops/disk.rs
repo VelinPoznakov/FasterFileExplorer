@@ -478,9 +478,13 @@ impl StoredRights {
 /// Full access for the owner.
 const OWNER: &str = "(A;;FA;;;OW)";
 
-/// New empty file that only its owner may use, with full rights and whatever the folder says about that.
-pub fn create_for_owner(path: &Path, access: u32) -> std::result::Result<File, Trouble> {
-    let mut rights = StoredRights::from_text(&format!("D:P{OWNER}").into())?;
+/// New empty file with these rights instead of those that the folder passes on.
+pub fn create_with(
+    path: &Path,
+    access: u32,
+    rights: &StoredRights,
+) -> std::result::Result<File, Trouble> {
+    let mut rights = rights.clone();
     let attributes = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: rights.0.as_mut_ptr().cast(),
