@@ -411,6 +411,57 @@ fn a_file_that_is_too_large_for_the_volume() {
     assert!(d.join("large").exists() && !image.at("large").exists());
 }
 
+/// Where the system keeps tags and resource forks in a file `._name`, that file is part of the other one. People who have
+/// hidden files shown select both.
+#[test]
+fn additional_data_on_volumes_that_cannot_store_it() {
+    const NOTE: &str = "org.example.note";
+    for kind in ["ExFAT", "MS-DOS FAT32"] {
+        let image = Image::new(kind, 60);
+        let (_t, d) = temp();
+        let file = image.at("src/a.txt");
+        write(&file, "a");
+        set_attribute(&file, NOTE, b"note");
+        let hidden = image.at("src/._a.txt");
+        assert!(hidden.exists(), "{kind}");
+        let data = fs::read(&hidden).unwrap();
+        fs::create_dir(image.at("dst")).unwrap();
+        let outcome = run(moving(&[&hidden, &file], &image.at("dst")));
+        assert!(outcome.errors.is_empty(), "{kind}: {outcome:?}");
+        let note = attribute(&image.at("dst/a.txt"), NOTE);
+        assert_eq!(note.as_deref(), Some(&b"note"[..]), "{kind}: moved");
+
+        // Such a file on a Mac's own volume is one like any other, for example from an archive.
+        write(&d.join("tree/a.txt"), "a");
+        fs::write(d.join("tree/._a.txt"), &data).unwrap();
+        age(&d.join("tree/._a.txt"));
+        let request = copy(&[&d.join("tree")], &image.mounted);
+        let outcome = answered(request, Knobs::default(), |_| Resolution::Replace);
+        assert!(outcome.errors.is_empty(), "{kind}: {outcome:?}");
+        let there = names(&image.at("tree"));
+        assert!(there.contains(&"._a.txt".into()), "{kind}: {there:?}");
+        let note = attribute(&image.at("tree/a.txt"), NOTE);
+        assert_eq!(note.as_deref(), Some(&b"note"[..]), "{kind}: copied");
+        let request = moving(&[&d.join("tree")], &image.at("dst"));
+        let outcome = answered(request, Knobs::default(), |_| Resolution::Replace);
+        assert!(outcome.errors.is_empty(), "{kind}: {outcome:?}");
+        assert!(!d.join("tree").exists());
+    }
+}
+
+/// Whether what arrives there is on the disk for certain is not known, because only the destination itself is asked.
+#[test]
+fn another_volume_in_the_folder_that_is_merged_into() {
+    let image = Image::new("APFS", 40);
+    let dst = image.dir.path().canonicalize().unwrap();
+    let (_t, d) = temp();
+    write(&d.join("volume/a.txt"), "a");
+    let outcome = run_with(moving(&[&d.join("volume")], &dst), far());
+    assert!(failed(&outcome, "another drive"), "{outcome:?}");
+    assert_eq!(text(&d.join("volume/a.txt")), "a");
+    assert!(!image.at("a.txt").exists());
+}
+
 /// The Trash of such a volume is on the volume. Should the system decide otherwise, what we have put there is taken out of
 /// it again before the test fails.
 #[test]
@@ -419,7 +470,15 @@ fn to_the_trash_and_back() {
         let image = Image::new(kind, 60);
         write(&image.at("fx test.txt"), "a");
         write(&image.at("fx test dir/b.txt"), "b");
-        let paths = vec![image.at("fx test.txt"), image.at("fx test dir")];
+        let mut paths = vec![image.at("fx test.txt"), image.at("fx test dir")];
+        // Of a link, only the link itself goes.
+        write(&image.at("kept/c.txt"), "c");
+        if kind != "ExFAT" {
+            for (link, target) in [("fx to dir", "kept"), ("fx to file", "kept/c.txt")] {
+                std::os::unix::fs::symlink(image.at(target), image.at(link)).unwrap();
+                paths.push(image.at(link));
+            }
+        }
         let request = OpRequest::Delete {
             paths: paths.clone(),
             permanent: false,
@@ -437,13 +496,15 @@ fn to_the_trash_and_back() {
         // Something is either in the Trash or still where it was.
         for path in &paths {
             let trashed = items.iter().any(|(_, original)| original == path);
-            assert_ne!(trashed, path.exists(), "{kind}: {outcome:?}");
+            let is_there = fs::symlink_metadata(path).is_ok();
+            assert_ne!(trashed, is_there, "{kind}: {outcome:?}");
         }
+        assert_eq!(text(&image.at("kept/c.txt")), "c", "{kind}");
         let back = run(OpRequest::Restore { items });
         assert!(back.errors.is_empty(), "{kind}: {back:?}");
         assert_eq!(text(&image.at("fx test.txt")), "a", "{kind}");
         assert_eq!(text(&image.at("fx test dir/b.txt")), "b", "{kind}");
         assert!(!elsewhere, "{kind}: in another Trash: {outcome:?}");
-        assert_eq!(outcome.records.len(), 2, "{kind}: {outcome:?}");
+        assert_eq!(outcome.records.len(), paths.len(), "{kind}: {outcome:?}");
     }
 }
