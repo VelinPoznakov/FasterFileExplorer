@@ -59,7 +59,7 @@ pub(super) fn read(file: &Path) -> io::Result<Option<Vec<u8>>> {
 
 /// Keeps other windows from saving between our reading and writing. Without it after a while: saving matters more. Too early
 /// would be a loss, though, since the other window then writes over what we have saved.
-pub(super) fn take_turn(file: &Path) -> Option<File> {
+pub(super) fn take_turn(file: &Path) -> Option<Turn> {
     let lock = with_suffix(file, ".lock");
     let begin = Instant::now();
     // While a lock is being removed the system says "denied" for a moment, so only that alone for a while counts.
@@ -81,8 +81,13 @@ pub(super) fn take_turn(file: &Path) -> Option<File> {
 /// Another window has the lock.
 fn is_taken(e: &io::Error) -> bool {
     const ERROR_SHARING_VIOLATION: i32 = 32;
-    cfg!(windows) && e.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
+    e.kind() == io::ErrorKind::WouldBlock
+        || cfg!(windows) && e.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
 }
+
+/// The lock file, which the system deletes when it is closed.
+#[cfg(windows)]
+type Turn = File;
 
 #[cfg(windows)]
 fn exclusive(lock: &Path) -> io::Result<File> {
@@ -97,13 +102,42 @@ fn exclusive(lock: &Path) -> io::Result<File> {
         .open(lock)
 }
 
-#[cfg(not(windows))]
-fn exclusive(lock: &Path) -> io::Result<File> {
-    OpenOptions::new()
+/// The lock file; it goes when this is dropped.
+#[cfg(unix)]
+pub(super) struct Turn {
+    path: PathBuf,
+    _file: File,
+}
+
+#[cfg(unix)]
+impl Drop for Turn {
+    fn drop(&mut self) {
+        // Still locked, so it is ours that is removed.
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(unix)]
+fn exclusive(lock: &Path) -> io::Result<Turn> {
+    use std::os::unix::fs::MetadataExt;
+    let file = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
-        .open(lock)
+        .open(lock)?;
+    file.try_lock()?;
+    // The one who had it before has removed it; by now somebody else may have created and locked a new one.
+    let is_current = std::fs::metadata(lock).is_ok_and(|now| {
+        file.metadata()
+            .is_ok_and(|ours| (ours.dev(), ours.ino()) == (now.dev(), now.ino()))
+    });
+    if !is_current {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    Ok(Turn {
+        path: lock.to_path_buf(),
+        _file: file,
+    })
 }
 
 /// The file's content with the changes that `mine` has made since `base`.
@@ -360,7 +394,6 @@ mod tests {
     }
 
     /// The drive is slow or busy: it takes the other window seconds to save.
-    #[cfg(windows)]
     #[test]
     fn a_slow_window_is_waited_for() {
         let (_dir, file) = start(Settings::default());

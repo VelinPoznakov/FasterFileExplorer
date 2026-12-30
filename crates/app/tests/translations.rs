@@ -12,6 +12,7 @@ const SAME_EVERYWHERE: &[&str] = &[
     "https://github.com/VelinPoznakov/FasterFileExplorer/releases",
     "https://velinpoznakov.github.io/FasterFileExplorer/#download",
     "APPDATA",
+    "HOME",
     "USERPROFILE",
     "WINDIR",
     "Fonts",
@@ -58,6 +59,7 @@ const NO_TEXT: &[&str] = &[
     "chrome/icons.rs",
     "chrome/motion.rs",
     "pictures.rs",
+    "window/painter.rs",
 ];
 
 /// Not translated yet.
@@ -137,10 +139,15 @@ fn literals(file: &str, source: &str) -> Vec<Literal> {
             }
             continue;
         }
-        if starts(i, "#[cfg(test)]") && skip_from.is_none() {
+        let test = ["#[cfg(test)]", "#[cfg(all(test, windows))]"]
+            .into_iter()
+            .find(|t| starts(i, t));
+        if let Some(attribute) = test
+            && skip_from.is_none()
+        {
             // The item behind it: up to the end of its block, or to the semicolon.
             skip_from = Some(stack.len());
-            i += "#[cfg(test)]".len();
+            i += attribute.len();
             continue;
         }
         let raw = c == 'r'
@@ -251,7 +258,7 @@ fn sources(krate: &str) -> Vec<Literal> {
             .to_string_lossy()
             .replace('\\', "/");
         // Test modules in files of their own.
-        if ["tests", "races", "i18n.rs", "testutil"]
+        if ["tests", "races", "monkey", "i18n.rs", "testutil"]
             .iter()
             .any(|t| name.contains(t))
         {

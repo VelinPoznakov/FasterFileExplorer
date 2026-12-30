@@ -496,7 +496,7 @@ fn temporary_name(slots: &[Slot], step: usize) -> String {
 mod tests {
     use super::*;
     use crate::format::filetime_from_unix;
-    use crate::testutil::Rng;
+    use crate::testutil::{self, Rng};
 
     #[test]
     fn names_are_validated() {
@@ -596,7 +596,7 @@ mod tests {
 
     fn item(path: &str) -> BulkItem {
         BulkItem {
-            path: path.into(),
+            path: testutil::path(path),
             is_dir: false,
             modified: filetime_from_unix(1_709_164_799),
         }
@@ -739,8 +739,9 @@ mod tests {
             [true, true, false]
         );
         // Files outside the batch.
-        let taken =
-            |dir: &Path, name: &str| dir == Path::new(r"C:\d") && name.eq_ignore_ascii_case("B");
+        let taken = |dir: &Path, name: &str| {
+            dir == testutil::path(r"C:\d") && name.eq_ignore_ascii_case("B")
+        };
         assert_eq!(
             problems(
                 &[r"C:\d\a", r"C:\e\a"],
@@ -792,13 +793,13 @@ mod tests {
         ];
         assert_eq!(
             sequence(&chain),
-            [(PathBuf::from(r"C:\d\z"), "y".to_owned())]
+            [(testutil::path(r"C:\d\z"), "y".to_owned())]
         );
     }
 
     fn preview(old: &str, new: &str, bad: bool) -> BulkPreview {
         BulkPreview {
-            path: Path::new(r"C:\d").join(old),
+            path: testutil::path(r"C:\d").join(old),
             new_name: new.into(),
             problem: bad.then(|| "bad".into()),
         }
@@ -836,7 +837,7 @@ mod tests {
             ["d", "c", "b"]
         );
         let steps = sequence(&[preview("a", "A", false), preview("same", "same", false)]);
-        assert_eq!(steps, [(PathBuf::from(r"C:\d\a"), "A".to_owned())]);
+        assert_eq!(steps, [(testutil::path(r"C:\d\a"), "A".to_owned())]);
         let steps = sequence(&[preview("a", "B", false), preview("b", "a", false)]);
         assert_eq!(steps.len(), 3);
         let disk = simulate(&["a", "b"], &steps);
@@ -860,7 +861,7 @@ mod tests {
     #[test]
     fn contents_are_renamed_before_their_folder() {
         let at = |p: &str, new: &str| BulkPreview {
-            path: p.into(),
+            path: testutil::path(p),
             new_name: new.into(),
             problem: None,
         };

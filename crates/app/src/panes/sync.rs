@@ -222,6 +222,7 @@ pub fn pump(ctx: &egui::Context, app: &mut App, hold: bool) {
             if was_visible && t != active_tab {
                 panes.sizes.forget_requests();
             }
+            p.look_again(t == active_tab, focused);
             p.watch_events();
             if !hold {
                 p.load();
@@ -243,6 +244,21 @@ impl PaneInner {
 fn replace_newest(newest: &mut Option<Snapshot>, s: Snapshot) {
     if let Some(old) = newest.replace(s) {
         drop_entries(old.entries);
+    }
+}
+
+/// Whether a missing folder has come back.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Look {
+    /// Time of the next check.
+    At(Option<Instant>),
+    Running,
+    Found,
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Self::At(None)
     }
 }
 
@@ -302,6 +318,65 @@ impl Pump<'_> {
         {
             inner.pending.relist = true;
         }
+    }
+
+    /// Show a folder that could not be found as soon as it is there: its drive was plugged in again, or a program has
+    /// replaced it.
+    fn look_again(&mut self, visible: bool, window_focused: bool) {
+        const PAUSE: Duration = Duration::from_secs(2);
+        let missing = self.pane.inner.fail.as_ref().is_some_and(|f| {
+            use loader::FailKind::{Disconnected, NotFound};
+            matches!(f.kind, NotFound | Disconnected)
+        });
+        let failed = matches!(self.pane.load, LoadState::Failed(_));
+        if !visible || !missing || !failed {
+            return;
+        }
+        let Some(dir) = self.pane.location().folder().map(Path::to_path_buf) else {
+            return;
+        };
+        match self.pane.inner.look {
+            Look::Running => return,
+            Look::Found => {
+                start_load(self.ctx, self.settings, self.pane);
+                return;
+            }
+            Look::At(None) => self.pane.inner.look = Look::At(Some(Instant::now() + PAUSE)),
+            Look::At(_) => {}
+        }
+        // Not in the background: a sleeping drive or a server far away would be kept busy for nothing.
+        if !window_focused && !self.ctx.input(|i| i.focused) {
+            return;
+        }
+        if let Look::At(Some(at)) = self.pane.inner.look
+            && let Some(left) = at.checked_duration_since(Instant::now())
+            && !window_focused
+        {
+            self.ctx.request_repaint_after(left);
+            return;
+        }
+        self.pane.inner.look = Look::Running;
+        let (tx, id, wake) = (
+            self.tx.clone(),
+            self.pane.id,
+            pane_wake(self.ctx, &self.pane.inner.hidden),
+        );
+        pool::run(move || {
+            let found = fx_fs::list::stat(&dir).is_ok_and(|e| e.is_dir());
+            let then: Then = Box::new(move |_, app| {
+                let pane = nav::find(app, id).filter(|p| p.location().folder() == Some(&dir));
+                // Another attempt may have begun in the meantime.
+                if let Some(pane) = pane.filter(|p| p.inner.look == Look::Running) {
+                    pane.inner.look = if found {
+                        Look::Found
+                    } else {
+                        Look::At(Some(Instant::now() + PAUSE))
+                    };
+                }
+            });
+            let _ = tx.send(then);
+            wake();
+        });
     }
 
     fn watch_events(&mut self) {

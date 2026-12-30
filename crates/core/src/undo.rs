@@ -393,10 +393,10 @@ fn push_bounded(stack: &mut Vec<UndoEntry>, entry: UndoEntry) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::Rng;
+    use crate::testutil::{self, Rng};
 
     fn p(s: &str) -> PathBuf {
-        Path::new(r"C:\t").join(s)
+        testutil::path(&format!(r"C:\t\{s}"))
     }
     fn outcome(records: Vec<OpRecord>) -> OpOutcome {
         OpOutcome {

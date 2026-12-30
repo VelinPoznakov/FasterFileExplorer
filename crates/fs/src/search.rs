@@ -5,7 +5,7 @@ use fx_core::query::Query;
 use fx_core::text::name_key;
 use fx_core::{CancelToken, Entry};
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -82,7 +82,7 @@ fn path_key(path: &Path) -> String {
     name_key(
         list::verbatim(path)
             .to_string_lossy()
-            .trim_end_matches('\\'),
+            .trim_end_matches(MAIN_SEPARATOR),
     )
 }
 
@@ -147,7 +147,7 @@ impl Searcher<'_> {
                         tasks.push(Task::Folder(path.into()));
                     }
                 }
-                if !self.query.matches_meta(&entry) {
+                if !self.matches(&entry) {
                     continue;
                 }
                 if self.needles.is_empty() {
@@ -172,6 +172,17 @@ impl Searcher<'_> {
         if result.is_err() {
             self.inaccessible.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    fn matches(&self, entry: &Entry) -> bool {
+        #[cfg(target_os = "macos")]
+        if let Some(name) = crate::mac::composed(&entry.name) {
+            return self.query.matches_meta(&Entry {
+                name: name.into(),
+                ..entry.clone()
+            });
+        }
+        self.query.matches_meta(entry)
     }
 
     fn hit(&self, entry: Entry, hits: &mut Vec<Entry>) {

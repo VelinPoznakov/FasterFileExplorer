@@ -401,6 +401,7 @@ fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::path;
     use tempfile::{TempDir, tempdir};
 
     fn load_text(text: &str) -> (Settings, TempDir) {
@@ -580,19 +581,19 @@ mod tests {
     fn folder_views_are_case_insensitive_and_bounded() {
         let mut s = Settings::default();
         assert_eq!(s.view_for(Path::new(r"C:\x")), s.default_view);
-        s.remember_view(Path::new(r"C:\Users\Ме"), view(ViewMode::Tiles));
-        assert_eq!(s.view_for(Path::new(r"c:\users\МЕ\")).mode, ViewMode::Tiles);
+        s.remember_view(&path(r"C:\Users\Ме"), view(ViewMode::Tiles));
+        assert_eq!(s.view_for(&path(r"c:\users\МЕ\")).mode, ViewMode::Tiles);
         for i in 0..MAX_FOLDER_VIEWS - 1 {
             s.remember_view(Path::new(&format!(r"C:\{i}")), view(ViewMode::List));
         }
         // Remembering again makes it the youngest.
-        s.remember_view(Path::new(r"C:\Users\Ме"), view(ViewMode::Small));
+        s.remember_view(&path(r"C:\Users\Ме"), view(ViewMode::Small));
         s.remember_view(Path::new(r"C:\new"), view(ViewMode::Large));
         assert_eq!(s.folder_views.len(), MAX_FOLDER_VIEWS);
         assert_eq!(s.folder_view_order.len(), MAX_FOLDER_VIEWS);
         assert_eq!(s.view_for(Path::new(r"C:\0")), s.default_view);
         assert_eq!(s.view_for(Path::new(r"C:\1")).mode, ViewMode::List);
-        assert_eq!(s.view_for(Path::new(r"C:\Users\Ме")).mode, ViewMode::Small);
+        assert_eq!(s.view_for(&path(r"C:\Users\Ме")).mode, ViewMode::Small);
     }
 
     #[test]
@@ -620,15 +621,15 @@ mod tests {
     fn recent_folders() {
         let mut s = Settings::default();
         for i in 0..60 {
-            s.note_recent(Path::new(&format!(r"C:\{i}")));
+            s.note_recent(&path(&format!(r"C:\{i}")));
         }
-        s.note_recent(Path::new(r"C:\Dir"));
-        s.note_recent(Path::new(r"C:\59"));
-        s.note_recent(Path::new(r"c:\DIR\"));
+        s.note_recent(&path(r"C:\Dir"));
+        s.note_recent(&path(r"C:\59"));
+        s.note_recent(&path(r"c:\DIR\"));
         assert_eq!(s.recent_folders.len(), MAX_RECENT);
         assert_eq!(
             s.recent_folders[..3],
-            [r"c:\DIR\", r"C:\59", r"C:\58"].map(PathBuf::from)
+            [r"c:\DIR\", r"C:\59", r"C:\58"].map(path)
         );
     }
 }

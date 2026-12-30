@@ -30,6 +30,7 @@ mod start;
 mod startup;
 mod statusbar;
 mod tabs;
+pub mod taskbar;
 mod text_view;
 mod theme;
 mod toasts;
@@ -96,6 +97,7 @@ pub struct ChromeState {
     palette: Option<palette::Palette>,
     toasts: toasts::Toasts,
     ops_panel: ops_panel::OpsPanel,
+    taskbar: taskbar::Taskbar,
     keys: keys::Keys,
     geometry: startup::Geometry,
     updates: updates::Updates,
@@ -158,6 +160,7 @@ impl ChromeState {
             palette: None,
             toasts: Default::default(),
             ops_panel: Default::default(),
+            taskbar: Default::default(),
             keys: Default::default(),
             geometry: startup::Geometry::from_settings(settings),
             updates: Default::default(),
@@ -282,6 +285,7 @@ pub fn pump(ctx: &egui::Context, app: &mut App) {
         app.chrome.palette = Some(palette::Palette::new(app, true));
     }
     conflicts::pump(app);
+    taskbar::pump(app);
     note_location(app);
     save_when_dirty(ctx, app);
     close_request(ctx, app);

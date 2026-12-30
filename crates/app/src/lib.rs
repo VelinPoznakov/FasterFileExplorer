@@ -8,17 +8,23 @@ pub mod action;
 pub mod chrome;
 pub mod kinds;
 mod links;
+#[cfg(test)]
+mod monkey;
 mod native;
 pub mod panes;
 pub mod pictures;
 pub mod state;
+#[cfg(windows)]
+mod window;
 
 pub use action::Action;
 pub use state::App;
 
 use eframe::egui;
 use fx_core::i18n::trf;
+use fx_core::settings::Settings;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 /// Name of the product.
@@ -33,7 +39,46 @@ pub fn settings_file() -> Option<PathBuf> {
     })
 }
 
-pub fn run(args: Vec<std::ffi::OsString>) {
+/// Hidden switches, to compare the ways of drawing and to get around a broken driver.
+const OPENGL: &str = "--opengl";
+const SOFTWARE: &str = "--software";
+
+/// Everything the program needs for its state once there is a window.
+struct Opening {
+    settings: Settings,
+    file: Option<PathBuf>,
+    args: Vec<OsString>,
+    startup: Option<state::Startup>,
+    notice: Option<fx_update::Notice>,
+}
+
+impl Opening {
+    /// Called again only if the first window could not be used.
+    fn app(&mut self, ctx: &egui::Context, hwnd: isize) -> App {
+        let startup = self
+            .startup
+            .take()
+            .unwrap_or_else(|| state::Startup::begin(&self.settings, &self.args));
+        let (settings, file) = (self.settings.clone(), self.file.clone());
+        let mut app = App::start(ctx, settings, file, hwnd, startup);
+        app.update_notice = self.notice.clone();
+        app
+    }
+
+    /// The same for eframe; `started` tells whether it got so far.
+    fn creator<'a>(&'a mut self, started: &'a mut bool) -> eframe::AppCreator<'a> {
+        Box::new(move |cc| {
+            *started = true;
+            let hwnd = match cc.window_handle().map(|h| h.as_raw()) {
+                Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
+                _ => 0,
+            };
+            Ok(Box::new(self.app(&cc.egui_ctx, hwnd)))
+        })
+    }
+}
+
+pub fn run(mut args: Vec<OsString>) {
     if let Some(code) = fx_shell::helper::run_if_requested(&args) {
         std::process::exit(code);
     }
@@ -42,52 +87,37 @@ pub fn run(args: Vec<std::ffi::OsString>) {
         fx_update::Start::Continue(notice) => notice,
         fx_update::Start::Exit => return,
     };
+    let mut switch = |name: &str| {
+        let before = args.len();
+        args.retain(|a| a != name);
+        args.len() < before
+    };
+    let (opengl, software) = (switch(OPENGL), switch(SOFTWARE));
+    #[cfg(windows)]
+    let painter = (!opengl).then(|| window::Pending::begin(software));
+    #[cfg(not(windows))]
+    let _ = (opengl, software);
     if let Err(e) = fx_shell::init_ui_thread() {
         eprintln!("OLE initialisation failed: {e}");
     }
     let file = settings_file();
-    let settings = file
-        .as_deref()
-        .map(fx_core::settings::Settings::load)
-        .unwrap_or_default();
+    let settings = file.as_deref().map(Settings::load).unwrap_or_default();
     chrome::set_language(&settings);
-    let startup = state::Startup::begin(&settings, &args);
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_title(NAME)
-        .with_min_inner_size([560.0, 360.0])
-        .with_inner_size([1180.0, 740.0])
-        .with_drag_and_drop(false);
-    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
-        viewport = viewport.with_icon(icon);
-    }
-    if let Some((x, y, w, h, max)) = settings.window {
-        // The monitor it was on may be gone.
-        viewport = match fx_shell::system::visible_window_rect(x, y, w, h) {
-            Some((x, y, w, h)) => viewport.with_position([x, y]).with_inner_size([w, h]),
-            None => viewport,
-        }
-        .with_maximized(max);
-    }
-    let options = eframe::NativeOptions {
-        viewport,
-        renderer: eframe::Renderer::Glow,
-        // egui-winit swallows Ctrl+V when the clipboard holds only files; `chrome::shortcuts` handles these keys itself.
-        clipboard_shortcuts: false,
-        ..Default::default()
+    let mut opening = Opening {
+        startup: Some(state::Startup::begin(&settings, &args)),
+        settings,
+        file,
+        args,
+        notice,
     };
-    let result = eframe::run_native(
-        NAME,
-        options,
-        Box::new(move |cc| {
-            let hwnd = match cc.window_handle().map(|h| h.as_raw()) {
-                Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
-                _ => 0,
-            };
-            let mut app = App::start(&cc.egui_ctx, settings, file, hwnd, startup);
-            app.update_notice = notice;
-            Ok(Box::new(app))
-        }),
-    );
+    let viewport = viewport(&opening.settings);
+    #[cfg(windows)]
+    let result = match painter {
+        Some(painter) => window::run(viewport, opening, painter),
+        None => run_opengl(viewport, &mut opening),
+    };
+    #[cfg(not(windows))]
+    let result = run_opengl(viewport, &mut opening);
     if let Err(e) = result {
         fx_shell::system::fatal_message(&trf(
             "{name} could not start:\n{error}",
@@ -96,9 +126,55 @@ pub fn run(args: Vec<std::ffi::OsString>) {
     }
 }
 
+/// Size and place of the window.
+fn viewport(settings: &Settings) -> egui::ViewportBuilder {
+    let viewport = egui::ViewportBuilder::default()
+        .with_title(NAME)
+        .with_min_inner_size([560.0, 360.0])
+        .with_inner_size([1180.0, 740.0])
+        .with_drag_and_drop(false);
+    let Some((x, y, w, h, max)) = settings.window else {
+        return viewport;
+    };
+    // The monitor it was on may be gone.
+    match fx_shell::system::visible_window_rect(x, y, w, h) {
+        Some((x, y, w, h)) => viewport.with_position([x, y]).with_inner_size([w, h]),
+        None => viewport,
+    }
+    .with_maximized(max)
+}
+
+fn opengl_options(mut viewport: egui::ViewportBuilder) -> eframe::NativeOptions {
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
+        viewport = viewport.with_icon(icon);
+    }
+    eframe::NativeOptions {
+        viewport,
+        renderer: eframe::Renderer::Glow,
+        // egui-winit swallows Ctrl+V when the clipboard holds only files; `chrome::shortcuts` handles these keys itself.
+        clipboard_shortcuts: false,
+        ..Default::default()
+    }
+}
+
+/// The window of eframe: on other systems, and on Windows where Direct3D cannot be used.
+fn run_opengl(
+    viewport: egui::ViewportBuilder,
+    opening: &mut Opening,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut started = false;
+    let creator = opening.creator(&mut started);
+    Ok(eframe::run_native(NAME, opengl_options(viewport), creator)?)
+}
+
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.frame(ui);
+    }
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if ctx.input(|i| i.viewport().minimized) == Some(true) {
+            self.frame_unseen(ctx);
+        }
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.shutdown();
@@ -126,6 +202,13 @@ impl App {
         self.dispatch(ui.ctx());
     }
 
+    /// What goes on while the window is minimised: operations are completed, and those that wait for them begin. Messages are
+    /// shown when it is back.
+    pub fn frame_unseen(&mut self, ctx: &egui::Context) {
+        panes::pump_operations(ctx, self);
+        chrome::taskbar::pump(self);
+    }
+
     /// Collect results of background work.
     fn pump(&mut self, ctx: &egui::Context) {
         self.images.pump(ctx);
@@ -140,6 +223,10 @@ impl App {
                 return;
             }
             for action in std::mem::take(&mut self.actions) {
+                #[cfg(test)]
+                if !monkey::allows(self, &action) {
+                    continue;
+                }
                 if let Some(action) = panes::handle(ctx, self, action) {
                     chrome::handle(ctx, self, action);
                 }

@@ -181,4 +181,26 @@ mod tests {
         assert_eq!(find_folded("да", "да!"), None);
         assert!(!contains_folded("abc", "д"));
     }
+
+    #[test]
+    fn what_is_found_can_be_cut_out() {
+        use crate::testutil::Rng;
+        let alphabet = [
+            'a', 'A', 'ß', 'İ', 'ı', 'Ж', 'ж', 'ς', 'Σ', '\u{301}', 'ﬁ', '👍', 'K', 'k', ' ',
+        ];
+        let mut rng = Rng::new(3);
+        for _ in 0..50_000 {
+            let (text, part) = (rng.string(&alphabet, 12), rng.string(&alphabet, 3));
+            let found = find_folded(&text, &part);
+            assert_eq!(
+                found.is_some(),
+                contains_folded(&text, &part),
+                "{text:?} {part:?}"
+            );
+            if let Some(range) = found {
+                let cut = text.get(range).expect("whole characters");
+                assert_eq!(search_key(cut), search_key(&part), "{text:?} {part:?}");
+            }
+        }
+    }
 }

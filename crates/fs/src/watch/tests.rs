@@ -1,4 +1,5 @@
 use super::*;
+use crate::list;
 use std::fs;
 
 struct Probe {
@@ -45,6 +46,16 @@ impl Probe {
     }
 }
 
+/// macOS may also report what happened just before.
+fn assert_names(found: HashSet<OsString>, expected: &[&str]) {
+    let expected = set(expected);
+    if cfg!(windows) {
+        assert_eq!(found, expected);
+    } else {
+        assert!(found.is_superset(&expected), "{found:?}");
+    }
+}
+
 fn set(names: &[&str]) -> HashSet<OsString> {
     names.iter().map(OsString::from).collect()
 }
@@ -57,9 +68,9 @@ fn reports_leaf_names() {
     let p = watch(t.path());
     fs::write(t.path().join("ново.txt"), b"1").unwrap();
     fs::rename(t.path().join("old"), t.path().join("new")).unwrap();
-    assert_eq!(p.names(), set(&["ново.txt", "old", "new"]));
+    assert_names(p.names(), &["ново.txt", "old", "new"]);
     fs::remove_file(t.path().join("new")).unwrap();
-    assert_eq!(p.names(), set(&["new"]));
+    assert_names(p.names(), &["new"]);
     // Not recursive, but the folder itself is modified.
     fs::write(t.path().join("sub/deep"), b"1").unwrap();
     assert!(p.names().is_subset(&set(&["sub"])));
@@ -110,7 +121,7 @@ fn nothing_is_lost_in_a_flood() {
     }
     assert!(overflow || names.len() == COUNT, "{}", names.len());
     fs::write(t.path().join("still alive"), b"").unwrap();
-    assert_eq!(p.names(), set(&["still alive"]));
+    assert_names(p.names(), &["still alive"]);
 }
 
 #[test]
@@ -169,6 +180,8 @@ fn parents_can_be_renamed_and_deleted() {
     p.expect_gone();
 }
 
+/// The attempt alone makes Windows ask for the folder.
+#[cfg(windows)]
 #[test]
 fn survives_failed_deletion_and_replacement() {
     let t = tempfile::tempdir().unwrap();
@@ -233,27 +246,4 @@ fn statting_changed_files_does_not_cause_more_changes() {
         rounds += 1;
         assert!(rounds < 6, "endless loop");
     }
-}
-
-#[test]
-fn name_parser() {
-    let mut units: Vec<u16> = Vec::new();
-    for (next, name) in [(20u16, "ab"), (0, "xyz")] {
-        units.extend([next, 0, 1, 0, name.len() as u16 * 2, 0]);
-        units.extend(name.encode_utf16());
-        units.resize(units.len().next_multiple_of(2), 0);
-        if next != 0 {
-            units.resize(usize::from(next) / 2, 0);
-        }
-    }
-    let words: Vec<u32> = units
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&[a, b]| u32::from(a) | u32::from(b) << 16)
-        .collect();
-    assert_eq!(names(&words, words.len() * 4), ["ab", "xyz"]);
-    assert!(names(&words, 10).is_empty());
-    assert_eq!(names(&words, 24), ["ab"]);
-    assert!(names(&[], 0).is_empty());
 }

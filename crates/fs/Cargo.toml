@@ -12,7 +12,12 @@ memchr.workspace = true
 crossbeam-channel.workspace = true
 parking_lot.workspace = true
 zip = { version = "9.10", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.dependencies]
 windows = { version = "0.101", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Memory", "Win32_System_IO", "Win32_System_Ioctl", "Win32_Security", "Win32_System_Threading", "Win32_System_Time", "Win32_Globalization"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tempfile.workspace = true

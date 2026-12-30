@@ -1,5 +1,5 @@
 use std::ffi::{OsStr, OsString};
-use std::path::{Path, PathBuf};
+use std::path::{MAIN_SEPARATOR_STR, Path, PathBuf};
 use std::sync::Arc;
 
 pub const ATTR_READONLY: u32 = 0x1;
@@ -15,6 +15,8 @@ pub const ATTR_PINNED: u32 = 0x8_0000;
 pub const ATTR_UNPINNED: u32 = 0x10_0000;
 pub const ATTR_RECALL_ON_OPEN: u32 = 0x4_0000;
 pub const ATTR_RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
+/// Not an attribute of Windows, which has no use for this bit: a folder that macOS shows as one file, such as a program.
+pub const ATTR_PACKAGE: u32 = 0x8000_0000;
 
 pub const REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 pub const REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
@@ -75,6 +77,10 @@ impl Entry {
     pub fn is_dir(&self) -> bool {
         self.attrs & ATTR_DIRECTORY != 0
     }
+    /// A folder that is meant to be opened with a program instead of being looked into (macOS).
+    pub fn is_package(&self) -> bool {
+        self.attrs & ATTR_PACKAGE != 0
+    }
     #[inline]
     pub fn is_hidden(&self) -> bool {
         self.attrs & ATTR_HIDDEN != 0
@@ -111,9 +117,9 @@ impl Entry {
         }
         let base = self.parent.as_deref().unwrap_or(dir);
         let mut s = OsString::from(base);
-        let ends_sep = matches!(s.as_encoded_bytes().last(), Some(b'\\' | b'/'));
-        if !s.is_empty() && !ends_sep {
-            s.push("\\");
+        let last = s.as_encoded_bytes().last();
+        if last.is_some_and(|&b| !std::path::is_separator(b.into())) {
+            s.push(MAIN_SEPARATOR_STR);
         }
         s.push(self.os_name());
         PathBuf::from(s)
@@ -138,19 +144,32 @@ mod tests {
     #[test]
     fn paths() {
         let e = Entry::new("a.txt".as_ref(), 0, 0, 0, 0);
-        for (dir, path) in [
+        #[cfg(windows)]
+        let cases = [
             (r"C:\", r"C:\a.txt"),
             (r"C:\d", r"C:\d\a.txt"),
             (r"\\s\d", r"\\s\d\a.txt"),
+            ("C:/d/", "C:/d/a.txt"),
             ("", "a.txt"),
-        ] {
+        ];
+        #[cfg(not(windows))]
+        let cases = [
+            ("/", "/a.txt"),
+            ("/d", "/d/a.txt"),
+            (r"/d\", r"/d\/a.txt"),
+            ("", "a.txt"),
+        ];
+        for (dir, path) in cases {
             assert_eq!(e.path(Path::new(dir)).as_os_str(), path);
         }
         let found = Entry {
             parent: Some(Path::new(r"D:\x").into()),
             ..e.clone()
         };
-        assert_eq!(found.path(Path::new(r"C:\")).as_os_str(), r"D:\x\a.txt");
+        assert_eq!(
+            found.path(Path::new(r"C:\")),
+            Path::new(r"D:\x").join("a.txt")
+        );
         let info = RecycleInfo {
             physical: r"C:\bin\$R1.txt".into(),
             original_dir: r"C:\d".into(),
