@@ -1,7 +1,7 @@
 //! Events of the window and when to paint. Follows the event loop of eframe 0.38 for a program with a single window.
-use super::painter::MAX_TEXTURE_SIDE;
+use super::painter::{MAX_TEXTURE_SIDE, Painter, Processor};
 use super::screen::{Picture, Screen};
-use super::{Pending, create_painter};
+use super::{Creating, Pending, create_beside, create_painter};
 use crate::{App, Opening};
 use eframe::UserEvent;
 use eframe::egui::{
@@ -12,6 +12,7 @@ use egui_winit::accesskit_winit::WindowEvent as AccessEvent;
 use egui_winit::{ActionRequested, EventResponse, State};
 use raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle};
 use std::error::Error;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -30,6 +31,8 @@ use winit::window::{Window, WindowId};
 const UNSEEN_INTERVAL: Duration = Duration::from_millis(100);
 /// How often to look whether the window can be seen again, and whether there is a device again.
 const LOOK_AGAIN: Duration = Duration::from_millis(500);
+/// How often to look whether the graphics card is ready.
+const LOOK_FOR_SUCCESSOR: Duration = Duration::from_millis(5);
 /// A device that is lost so often within `LOSSES_WITHIN` is not used any more.
 const MAX_LOSSES: usize = 3;
 const LOSSES_WITHIN: Duration = Duration::from_secs(60);
@@ -64,10 +67,54 @@ struct Open {
     requested: Vec<ActionRequested>,
     /// Until the first picture.
     first: Option<Pending>,
+    /// While the main processor draws in place of the graphics card.
+    successor: Option<Successor>,
     paint_at: Option<Instant>,
     /// The last picture was not seen, or there is no device to paint it with.
     look_at: Option<Instant>,
     losses: Vec<Instant>,
+}
+
+/// The painter that takes over as soon as it is ready.
+pub(super) struct Successor {
+    /// `None` until the first picture is there.
+    painter: Option<Creating>,
+    /// All textures that its predecessor has got.
+    textures: TexturesDelta,
+}
+
+impl Successor {
+    pub(super) fn new() -> Self {
+        Self {
+            painter: None,
+            textures: TexturesDelta::default(),
+        }
+    }
+    pub(super) fn begin(&mut self, painter: Option<Creating>) {
+        self.painter = painter;
+    }
+    fn is_ready(&self) -> bool {
+        self.painter.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+    /// These are about to be handed to the predecessor.
+    pub(super) fn note(&mut self, changes: &TexturesDelta) {
+        self.textures.append(changes.clone());
+    }
+    /// The painter and what it needs before its first picture, or `None` if there is no usable graphics card.
+    pub(super) fn finish(mut self) -> Option<(Painter, TexturesDelta)> {
+        let painter = self.painter.take()?.join().ok()?.ok()?;
+        Some((painter, std::mem::take(&mut self.textures)))
+    }
+}
+
+impl Drop for Successor {
+    fn drop(&mut self) {
+        self.textures.clear();
+        // The process must not end in the middle of the start of a driver.
+        if let Some(painter) = self.painter.take() {
+            let _ = painter.join();
+        }
+    }
 }
 
 #[derive(PartialEq)]
@@ -282,6 +329,7 @@ impl Open {
             info,
             requested: Vec::new(),
             first: Some(begin.painter),
+            successor: None,
             paint_at: None,
             look_at: None,
             losses: Vec::new(),
@@ -336,6 +384,12 @@ impl Open {
                 self.paint_at = Some(now);
             }
         }
+        // It takes over within the next picture, so that the window is never without one.
+        let successor = self.successor.as_ref().filter(|_| !self.is_minimized());
+        let look_for_it = successor.map(|_| now + LOOK_FOR_SUCCESSOR);
+        if successor.is_some_and(Successor::is_ready) {
+            self.paint_at = Some(now);
+        }
         if self.paint_at.is_some_and(|at| at <= now) {
             self.paint_at = None;
             if self.is_minimized() {
@@ -344,7 +398,10 @@ impl Open {
                 self.window.request_redraw();
             }
         }
-        [self.paint_at, self.look_at].into_iter().flatten().min()
+        [self.paint_at, self.look_at, look_for_it]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     fn paint(&mut self, event_loop: &ActiveEventLoop) -> Result<After, Failure> {
@@ -392,6 +449,10 @@ impl Open {
     ) -> Result<(), Failure> {
         let size: [u32; 2] = self.window.inner_size().into();
         let first = self.first.is_some();
+        let mut is_temporary = false;
+        if let Some(successor) = self.successor.take_if(|s| s.is_ready()) {
+            self.change_painter(successor, size)?;
+        }
         if self.screen.as_ref().is_some_and(Screen::is_outdated) {
             self.lose_screen();
         }
@@ -400,7 +461,10 @@ impl Open {
                 return Ok(());
             }
             let painter = match self.first.take() {
-                Some(pending) => pending.finish(),
+                Some(pending) => {
+                    is_temporary = pending.is_temporary;
+                    pending.finish()
+                }
                 None => create_painter(self.losses.len() >= MAX_LOSSES),
             };
             let window = handle(&self.window)?;
@@ -425,6 +489,12 @@ impl Open {
             around: self.ctx.global_style().visuals.panel_fill,
             primitives,
         };
+        if is_temporary && screen.is_drawn_by(Processor::Software) {
+            self.successor = Some(Successor::new());
+        }
+        if let Some(successor) = &mut self.successor {
+            successor.note(&self.textures);
+        }
         match screen.show(&picture, &mut self.textures) {
             Ok(true) => self.look_at = None,
             Ok(false) => self.look_at = Some(Instant::now() + LOOK_AGAIN),
@@ -437,6 +507,31 @@ impl Open {
         }
         if first {
             self.window.set_visible(true);
+            // Not earlier: starting a driver holds up everything else in the process.
+            if let Some(successor) = &mut self.successor {
+                successor.begin(create_beside(Processor::Graphics));
+            }
+        }
+        Ok(())
+    }
+
+    /// From the main processor to the graphics card.
+    fn change_painter(&mut self, successor: Successor, size: [u32; 2]) -> Result<(), Failure> {
+        let Some((painter, mut textures)) = successor.finish() else {
+            return Ok(());
+        };
+        // The old one first: a window has only one at a time.
+        self.screen = None;
+        match Screen::new(painter, handle(&self.window)?, size) {
+            Ok(screen) => {
+                self.screen = Some(screen);
+                textures.append(std::mem::take(&mut self.textures));
+                self.textures = textures;
+            }
+            Err(_) => {
+                textures.clear();
+                self.lose_screen();
+            }
         }
         Ok(())
     }
@@ -444,6 +539,7 @@ impl Open {
     /// The textures are gone with the device. No copies of them are kept, so everybody has to hand theirs in again.
     fn lose_screen(&mut self) {
         self.screen = None;
+        self.successor = None;
         self.losses.retain(|at| at.elapsed() < LOSSES_WITHIN);
         self.losses.push(Instant::now());
         self.textures.clear();

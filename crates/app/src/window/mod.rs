@@ -1,5 +1,6 @@
 //! The window on Windows. Does what eframe does, for the one window this program has, but draws with Direct3D 11: starting OpenGL
-//! takes longer than everything else at the start together. The device is created by a thread meanwhile.
+//! takes longer than everything else at the start together. As even the driver
+//! for that takes a while, the main processor draws the first pictures, and the graphics card takes over when it is ready.
 mod painter;
 mod runner;
 mod screen;
@@ -15,27 +16,35 @@ use std::thread::JoinHandle;
 use winit::event_loop::EventLoop;
 use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
 
-/// A painter that is being created.
+type Creating = JoinHandle<windows::core::Result<Painter>>;
+
+/// The painter for the first picture, being created. It needs neither the graphics card nor its driver, which would take several
+/// times as long.
 pub struct Pending {
-    thread: Option<JoinHandle<windows::core::Result<Painter>>>,
-    software: bool,
+    painter: Option<Creating>,
+    /// The graphics card is to take over.
+    is_temporary: bool,
 }
 
 impl Pending {
     pub fn begin(software: bool) -> Self {
-        let work = move || create_painter(software);
-        let thread = std::thread::Builder::new().name("direct3d".into());
         Self {
-            thread: thread.spawn(work).ok(),
-            software,
+            painter: create_beside(Processor::Software),
+            is_temporary: !software,
         }
     }
+
     fn finish(self) -> windows::core::Result<Painter> {
-        match self.thread.map(JoinHandle::join) {
-            Some(Ok(done)) => done,
-            _ => create_painter(self.software),
+        match self.painter.map(JoinHandle::join) {
+            Some(Ok(Ok(painter))) => Ok(painter),
+            _ => create_painter(!self.is_temporary),
         }
     }
+}
+
+fn create_beside(processor: Processor) -> Option<Creating> {
+    let thread = std::thread::Builder::new().name("direct3d".into());
+    thread.spawn(move || Painter::new(processor)).ok()
 }
 
 /// Without a usable graphics card, the main processor draws.

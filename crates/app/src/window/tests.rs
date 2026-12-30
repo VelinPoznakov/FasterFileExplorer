@@ -1,5 +1,7 @@
 //! Pictures are painted into a texture and read back; the main processor draws, so that no graphics card is needed.
+use super::create_beside;
 use super::painter::{MAX_TEXTURE_SIDE, Painter, Processor};
+use super::runner::Successor;
 use super::screen::{Picture, Screen};
 use crate::App;
 use eframe::egui::epaint::{ClippedPrimitive, ImageDelta, Primitive, Vertex};
@@ -463,6 +465,75 @@ fn a_window_can_have_any_size() {
         assert!(changes.is_empty() || waits, "{size:?}");
     }
     screen.can_be_seen().unwrap();
+}
+
+/// The graphics card takes over with everything that was changed and removed until then.
+#[test]
+fn the_second_painter_goes_on_where_the_first_one_was() {
+    const OTHER: TextureId = TextureId::Managed(8);
+    let start = || create_beside(Processor::Software);
+    let mut successor = Successor::new();
+    let mut first = Canvas::new(Processor::Software, [2, 1]);
+    let pixel = |color| ColorImage::new([1, 1], vec![color]);
+    let part = |x, color| ImageDelta::partial([x, 0], pixel(color), TextureOptions::NEAREST);
+    let shapes = [mesh(
+        ALL.scale_from_center(9.0),
+        quad(rect(0.0, 0.0, 2.0, 1.0), ALL, WHITE),
+    )];
+
+    let mut changes = whole([2, 1], vec![RED, RED], TextureOptions::NEAREST);
+    changes.push(OTHER, ImageDelta::full(pixel(RED), TextureOptions::NEAREST));
+    successor.note(&changes);
+    first.paint(1.0, &shapes, &mut changes);
+    changes.push(ID, part(0, GREEN));
+    changes.free(OTHER);
+    successor.note(&changes);
+    first.paint(1.0, &shapes, &mut changes);
+
+    successor.begin(start());
+    let (_, mut textures) = successor.finish().unwrap();
+    assert!(!textures.set.contains_key(&OTHER));
+    let mut second = Canvas::new(Processor::Software, [2, 1]);
+    let mut changes = TexturesDelta::default();
+    changes.push(ID, part(1, BLUE));
+    textures.append(changes.clone());
+    first.paint(1.0, &shapes, &mut changes);
+    second.paint(1.0, &shapes, &mut textures);
+    assert_eq!(first.read().pixels(), [GREEN, BLUE]);
+    assert_eq!(second.read().pixels(), [GREEN, BLUE]);
+
+    // Without a usable card everything stays as it is, and one that is not wanted any more is waited for.
+    let fails = std::thread::spawn(|| Err(windows::core::Error::empty()));
+    let mut successor = Successor::new();
+    successor.begin(Some(fails));
+    assert!(successor.finish().is_none());
+    let mut unused = Successor::new();
+    unused.begin(start());
+    let mut changes = whole([1, 1], vec![RED], TextureOptions::NEAREST);
+    unused.note(&changes);
+    changes.clear();
+    drop(unused);
+}
+
+#[test]
+fn a_window_can_change_its_painter() {
+    let window = hidden_window();
+    for _ in 0..3 {
+        let painter = Painter::new(Processor::Software).unwrap();
+        let mut screen = Screen::new(painter, window, [300, 200]).unwrap();
+        let picture = Picture {
+            size: [300, 200],
+            pixels_per_point: 1.0,
+            background: BLACK,
+            around: WHITE,
+            primitives: &[],
+        };
+        for _ in 0..2 {
+            screen
+                .show(&picture, &mut TexturesDelta::default())
+                .unwrap();
+        }
+    }
 }
 
 /// OpenGL without eframe, for a comparison with its painter.

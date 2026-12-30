@@ -72,11 +72,14 @@ impl Screen {
         })
     }
 
+    pub fn is_drawn_by(&self, processor: Processor) -> bool {
+        self.painter.processor == processor
+    }
+
     /// Draws without the graphics card, although one may have appeared since.
     pub fn is_outdated(&self) -> bool {
         // SAFETY: no preconditions.
-        self.painter.processor == Processor::Software
-            && !unsafe { self.factory.IsCurrent() }.as_bool()
+        self.is_drawn_by(Processor::Software) && !unsafe { self.factory.IsCurrent() }.as_bool()
     }
 
     /// Paints and shows a picture; waits if the previous one is not on the monitor yet. `false` = nothing of the window can be
