@@ -16,6 +16,7 @@ Not released yet. Measured on one laptop (Ryzen 7 8845HS, NVMe drive, Windows 11
 - Previews of recordings from cameras (.m2ts and others) are no longer missing at times.
 - A folder that was missing (stick pulled out, network gone) is shown as soon as it is back.
 - While the window is minimised, operations are completed and the next ones begin.
+- Safer previews: all videos are decoded in the strict container, without access to files or the network.
 - After deleting, the next item has the focus. Columns of the List view are as wide as their own names.
 - An interrupted download of an update goes on where it stopped.
 - Several windows no longer lose each other's settings when saving takes long.
