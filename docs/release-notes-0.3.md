@@ -16,6 +16,9 @@ Not released yet. Measured on one laptop (Ryzen 7 8845HS, NVMe drive, Windows 11
 - Previews of recordings from cameras (.m2ts and others) are no longer missing at times.
 - A folder that was missing (stick pulled out, network gone) is shown as soon as it is back.
 - While the window is minimised, operations are completed and the next ones begin.
+- Moving to another drive is safer: the originals stay unless the copies are complete under their final names, also after a power failure, and
+  changes that other programs make meanwhile are noticed even if the date stays the same.
+- Files that a virus scanner or another program uses for a moment are waited for, instead of "Access was denied".
 - Safer previews: all videos are decoded in the strict container, without access to files or the network.
 - After deleting, the next item has the focus. Columns of the List view are as wide as their own names.
 - An interrupted download of an update goes on where it stopped.
@@ -30,4 +33,5 @@ Not released yet. Measured on one laptop (Ryzen 7 8845HS, NVMe drive, Windows 11
 
 ## macOS
 
-There is no version for macOS yet. The parts that list, watch and search folders and preview text and .zip files run and are tested on it.
+There is no version for macOS yet. The program builds there and can browse, search, preview and open files; it cannot
+change files yet. This is tested on GitHub's Macs only.
