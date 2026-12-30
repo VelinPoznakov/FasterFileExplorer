@@ -224,7 +224,7 @@ the text of their license; for them it is the usual one, with the authors that t
 ~~~~text
 Parts are derived from Chromium's accessibility abstraction.
 
-Copyright 2018, 2021 The Chromium Authors. All rights reserved.
+Copyright 2015, 2018, 2021 The Chromium Authors. All rights reserved.
 
 Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following
 conditions are met:

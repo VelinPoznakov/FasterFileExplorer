@@ -55,7 +55,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE."""
 # Named in the sources of these packages, but not contained in them.
 CHROMIUM = """Parts are derived from Chromium's accessibility abstraction.
 
-Copyright 2018, 2021 The Chromium Authors. All rights reserved.
+Copyright 2015, 2018, 2021 The Chromium Authors. All rights reserved.
 
 Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following
 conditions are met:
