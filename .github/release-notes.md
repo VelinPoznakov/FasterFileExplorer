@@ -6,8 +6,9 @@ Faster File Explorer is a native desktop file manager for Windows 11 and, new in
 
 ## Faster
 - **The window appears four times as fast**, after about 0.06 instead of 0.23 seconds, and the app needs half the memory (about 50 MB)
-- **Very large files copy faster.** A 5 GB file took 1.2 instead of 1.6 seconds on our test PC, a 2 GB file 0.50 instead of 0.75
-- **Copying to USB sticks is faster:** 381 MB took 29 instead of 38 seconds
+- **Very large files copy faster.** On our test PC a 5 GB file took 1.3 seconds (version 0.2: 2.7, File Explorer: 1.7) and a 2 GB file 0.55 (0.91 and 0.75). These are middle values. Single runs vary, as the drive sets the pace
+- **Copying to USB sticks is faster:** 381 MB took 28 seconds instead of 38
+- Folders open in half the time: 100,000 files in 0.25 instead of 0.49 seconds, including the start of the app
 - Renaming many items at once no longer lags while you type (20,000 files)
 
 ## Safer
