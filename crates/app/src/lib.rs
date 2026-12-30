@@ -8,6 +8,8 @@ pub mod action;
 pub mod chrome;
 pub mod kinds;
 mod links;
+#[cfg(test)]
+mod monkey;
 mod native;
 pub mod panes;
 pub mod pictures;
@@ -140,6 +142,10 @@ impl App {
                 return;
             }
             for action in std::mem::take(&mut self.actions) {
+                #[cfg(test)]
+                if !monkey::allows(self, &action) {
+                    continue;
+                }
                 if let Some(action) = panes::handle(ctx, self, action) {
                     chrome::handle(ctx, self, action);
                 }

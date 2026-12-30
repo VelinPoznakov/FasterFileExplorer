@@ -8,8 +8,6 @@ Order: errors first, then slow spots, then macOS. Nothing with a known way to lo
   well, without false alarms from virus scanners and the search index.
 - Folders where files may be created but not deleted: a killed copy leaves an incomplete file under its final name.
 - Servers whose clock or time steps differ from this PC: changes within one step.
-- Quality list: column width in the list view, last session with two panes, copying text in the preview, `C:\` in the address bar, icons blank for
-  a moment under load, focus after deleting, English names for new files in Bulgarian.
 - To be tried on real hardware: second internal drive, network folder, OneDrive, drives with 4096-byte sectors, power loss.
 
 ## 2. Slow spots (measure first, keep only what is measurably faster)
@@ -18,6 +16,8 @@ Order: errors first, then slow spots, then macOS. Nothing with a known way to lo
 - Large files that are not in the file cache; other kinds of drives.
 - Shortening long names while scrolling: measured, not worth a change (100,000 files with 150 characters each: 1 to 3 ms per frame, 16.7 ms are
   available at 60 Hz).
+- Moving many single items within a drive: measured, nothing to gain (a plain rename takes about 0.8 ms with the virus scanner of Windows, with
+  four or eight threads several times as long; ours take 0.6 ms).
 - Everything in the comparison with Windows Explorer where the lead is small.
 
 ## 3. macOS

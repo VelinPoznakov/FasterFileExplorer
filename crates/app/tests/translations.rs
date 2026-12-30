@@ -257,7 +257,7 @@ fn sources(krate: &str) -> Vec<Literal> {
             .to_string_lossy()
             .replace('\\', "/");
         // Test modules in files of their own.
-        if ["tests", "races", "i18n.rs", "testutil"]
+        if ["tests", "races", "monkey", "i18n.rs", "testutil"]
             .iter()
             .any(|t| name.contains(t))
         {

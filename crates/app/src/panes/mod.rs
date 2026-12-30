@@ -37,6 +37,8 @@ mod fake {
     }
 }
 #[cfg(test)]
+pub(crate) use fake_files::runner as stand_in;
+#[cfg(test)]
 mod races;
 
 pub use entry::{menu_entry, set_menu_entry};
@@ -120,6 +122,8 @@ pub struct PaneInner {
     leaving: bool,
     /// Resume watching at this time.
     watch_again: Option<Instant>,
+    /// While the folder can't be shown because it is not there.
+    look: sync::Look,
     /// Renames in progress, so that selection and focus follow them.
     renames: Vec<rename::Expected>,
     /// Items that vanished under their old name and whose new name has not been listed yet.
