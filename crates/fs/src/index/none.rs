@@ -29,6 +29,16 @@ impl Known {
     ) -> io::Result<()> {
         list::enumerate(path, &mut buffers.0, stop, on_chunk)
     }
+    pub fn enumerate_drive(
+        &self,
+        path: &Path,
+        at: Option<At>,
+        buffers: &mut Buffers,
+        stop: &dyn Fn() -> bool,
+        on_chunk: &mut dyn FnMut(Chunk<'_>),
+    ) -> io::Result<()> {
+        self.enumerate(path, at, buffers, stop, on_chunk)
+    }
 }
 
 pub(crate) struct Buffers(DirBuffer);

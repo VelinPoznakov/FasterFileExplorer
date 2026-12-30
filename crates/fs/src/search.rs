@@ -1,11 +1,12 @@
 use crate::content::{Buffers, Needles};
 use crate::index::{At, Buffers as Listings, Known};
-use crate::list::{self, RawEntry};
+use crate::list::{self, Chunk, RawEntry};
 use crate::walk::{self, Visitor};
 use fx_core::query::Query;
 use fx_core::text::name_key;
 use fx_core::{CancelToken, Entry};
 use std::collections::HashSet;
+use std::io;
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -51,7 +52,7 @@ pub fn search(
 }
 
 /// `known`: finds out what is known about the folders below the roots.
-fn search_in(
+pub(crate) fn search_in(
     known: impl FnOnce(&[PathBuf]) -> (Known, Vec<Option<At>>),
     roots: &[PathBuf],
     query: &Query,
@@ -76,6 +77,7 @@ fn search_in(
         keys.clear();
     }
     let searcher = Searcher {
+        starts: &roots,
         query,
         needles: Needles::new(query.content.iter().map(String::as_str)),
         opts,
@@ -114,6 +116,7 @@ enum Task {
 }
 
 struct Searcher<'a> {
+    starts: &'a [PathBuf],
     query: &'a Query,
     needles: Needles,
     opts: SearchOptions,
@@ -161,46 +164,65 @@ impl Searcher<'_> {
         } = local;
         let mut tasks = Vec::new();
         let mut files = Vec::new();
-        let result = self
+        // What is shown always comes from the drive: NTFS does not tell the index when it brings the size of a file up to date
+        // that a program keeps open.
+        let mut look_again = false;
+        let mut take = |chunk: Chunk<'_>, look_again: &mut bool| {
+            let from_index = chunk.is_known();
+            let mut count = 0;
+            for raw in chunk {
+                count += 1;
+                if !self.is_visible(&raw) {
+                    continue;
+                }
+                let mut entry = raw.to_entry();
+                if raw.is_dir() && !raw.is_link() {
+                    let path = list::child(&dir, entry.os_name());
+                    if self.roots.is_empty() || !self.roots.contains(&path_key(&path)) {
+                        let at = self.known.child(at, &raw);
+                        tasks.push(Task::Folder(path.into(), at));
+                    }
+                }
+                if !self.matches(&entry) {
+                    continue;
+                }
+                if from_index {
+                    *look_again = true;
+                    tasks.clear();
+                    return;
+                }
+                if self.needles.is_empty() {
+                    entry.parent = Some(dir.clone());
+                    self.hit(entry, hits);
+                } else if !raw.is_dir() && !raw.is_link() && !entry.is_cloud_only() {
+                    entry.parent = Some(dir.clone());
+                    files.push(entry);
+                    if files.len() == FILES_PER_TASK {
+                        tasks.push(Task::Files(std::mem::take(&mut files)));
+                    }
+                }
+            }
+            self.scanned.fetch_add(count, Ordering::Relaxed);
+            self.own_scanned.fetch_add(count, Ordering::Relaxed);
+            if !files.is_empty() {
+                tasks.push(Task::Files(std::mem::take(&mut files)));
+            }
+            spawn(&mut tasks);
+            self.send_if_due(hits, sent);
+        };
+        let stop = || self.stopped();
+        let mut result = self
             .known
-            .enumerate(&dir, at, buffer, &|| self.stopped(), &mut |chunk| {
-                let mut count = 0;
-                for raw in chunk {
-                    count += 1;
-                    if !self.is_visible(&raw) {
-                        continue;
-                    }
-                    let mut entry = raw.to_entry();
-                    if raw.is_dir() && !raw.is_link() {
-                        let path = list::child(&dir, entry.os_name());
-                        if self.roots.is_empty() || !self.roots.contains(&path_key(&path)) {
-                            let at = self.known.child(at, &raw);
-                            tasks.push(Task::Folder(path.into(), at));
-                        }
-                    }
-                    if !self.matches(&entry) {
-                        continue;
-                    }
-                    if self.needles.is_empty() {
-                        entry.parent = Some(dir.clone());
-                        self.hit(entry, hits);
-                    } else if !raw.is_dir() && !raw.is_link() && !entry.is_cloud_only() {
-                        entry.parent = Some(dir.clone());
-                        files.push(entry);
-                        if files.len() == FILES_PER_TASK {
-                            tasks.push(Task::Files(std::mem::take(&mut files)));
-                        }
-                    }
-                }
-                self.scanned.fetch_add(count, Ordering::Relaxed);
-                self.own_scanned.fetch_add(count, Ordering::Relaxed);
-                if !files.is_empty() {
-                    tasks.push(Task::Files(std::mem::take(&mut files)));
-                }
-                spawn(&mut tasks);
-                self.send_if_due(hits, sent);
-            });
-        if result.is_err() {
+            .enumerate(&dir, at, buffer, &stop, &mut |c| take(c, &mut look_again));
+        if look_again {
+            result = self
+                .known
+                .enumerate_drive(&dir, at, buffer, &stop, &mut |c| take(c, &mut look_again));
+        }
+        // One that has been deleted in the meantime is not missed, except if it is where the search begins.
+        if result.is_err_and(|e| {
+            e.kind() != io::ErrorKind::NotFound || self.starts.iter().any(|s| **s == *dir)
+        }) {
             self.inaccessible.fetch_add(1, Ordering::Relaxed);
         }
     }

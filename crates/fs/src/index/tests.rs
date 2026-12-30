@@ -119,6 +119,42 @@ fn unchanged_folders_come_from_the_index() {
     );
 }
 
+/// NTFS may bring the size of an open file up to date without telling. Here the index is not told at all.
+#[test]
+fn searches_show_what_is_on_the_drive_even_if_the_index_is_wrong() {
+    use fx_core::query::Query;
+    let f = Fixture::new();
+    for name in ["a/hit", "a/deeper/other", "b/other"] {
+        f.write(name, "x");
+    }
+    f.build(false);
+    let roots = [f.root.clone()];
+    let (known, places) = Known::below_with(&f.store, &roots, true);
+    f.write("a/hit", "much longer");
+    f.write("a/second hit", "new");
+    let opts = crate::search::SearchOptions {
+        include_hidden: false,
+        include_system: false,
+        max_results: 100,
+    };
+    let found = Mutex::new(Vec::new());
+    let stats = crate::search::search_in(
+        |_| (known, places),
+        &roots,
+        &Query::parse("hit", 0, 0),
+        opts,
+        &CancelToken::new(),
+        &Default::default(),
+        &|batch| found.lock().extend(batch),
+    );
+    let mut found = found.into_inner();
+    found.sort_by_key(|e| e.size);
+    let found: Vec<_> = found.iter().map(|e| (&*e.name, e.size)).collect();
+    assert_eq!(found, [("second hit", 3), ("hit", 11)]);
+    // Each one once: a, b, deeper, two hits, two others.
+    assert_eq!((stats.matched, stats.scanned), (2, 7));
+}
+
 #[test]
 fn every_kind_of_change_is_seen() {
     let f = Fixture::new();

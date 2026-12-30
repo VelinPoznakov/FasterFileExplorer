@@ -392,6 +392,10 @@ impl Chunk<'_> {
     pub fn is_bulk(&self) -> bool {
         !matches!(self, Self::One(_))
     }
+    /// Not read from the drive just now.
+    pub fn is_known(&self) -> bool {
+        matches!(self, Self::Known(_))
+    }
 }
 
 impl<'a> Iterator for Chunk<'a> {

@@ -380,11 +380,11 @@ impl Known {
         stop: &dyn Fn() -> bool,
         on_chunk: &mut dyn FnMut(Chunk<'_>),
     ) -> io::Result<()> {
-        let Some(at) = at else {
-            return list::enumerate(path, &mut buffers.dir, stop, on_chunk);
-        };
-        let known = self.0.get(usize::from(at.volume)).and_then(|v| v.get());
-        if let Some(listing) = known.and_then(|k| k.listing(at.folder))
+        let known = at.and_then(|at| {
+            let volume = self.0.get(usize::from(at.volume))?;
+            volume.get()?.listing(at.folder)
+        });
+        if let Some(listing) = known
             && buffers.listing.decode(listing)
         {
             if !stop() {
@@ -392,7 +392,24 @@ impl Known {
             }
             return Ok(());
         }
-        list::enumerate_with(path, Ids::With, &mut buffers.dir, stop, on_chunk)
+        self.enumerate_drive(path, at, buffers, stop, on_chunk)
+    }
+
+    /// The same without the index.
+    pub fn enumerate_drive(
+        &self,
+        path: &Path,
+        at: Option<At>,
+        buffers: &mut Buffers,
+        stop: &dyn Fn() -> bool,
+        on_chunk: &mut dyn FnMut(Chunk<'_>),
+    ) -> io::Result<()> {
+        let ids = if at.is_some() {
+            Ids::With
+        } else {
+            Ids::Without
+        };
+        list::enumerate_with(path, ids, &mut buffers.dir, stop, on_chunk)
     }
 }
 
