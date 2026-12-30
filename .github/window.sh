@@ -38,10 +38,17 @@ sleep 5
 open -a "$app" "$home/second" || fail "Cannot be opened again"
 sleep 5
 screencapture -x -o -l "$("$tool" number "$program")" "$packed/window.png" || echo "::warning title=No screenshot::"
+# The second folder is in front.
+echo "Hello" > "$home/second/ours.txt"
+echo "Hello" > "$home/Documents/foreign.txt"
+swiftc -o "$work/drag" "$(dirname "$0")/drag.swift" || exit 1
+dragged=$("$work/drag" "$program" ours.txt "$home/Documents/foreign.txt" "$home/second") || problem=$dragged
+screencapture -x "$packed/dragged.png"
+[ -z "${problem:-}" ] || fail "Dragging: $problem"
 "$tool" quit "$program" || fail "The app does not end"
 # What was open is remembered, and written only when the program ends in an orderly way.
 settings="$home/Library/Application Support/FasterFileExplorer/settings.json"
 for folder in first second; do
     grep -q "home/$folder" "$settings" || fail "The folder $folder was not opened"
 done
-echo "::notice title=App::$size"
+echo "::notice title=App::$size, dragged $dragged"

@@ -66,7 +66,7 @@ extern "C-unwind" fn open_urls(_: &AnyObject, _: Sel, _: &NSApplication, urls: &
 
 fn files(urls: &NSArray<NSURL>) -> Vec<PathBuf> {
     let files = urls.iter().filter(|u| u.isFileURL());
-    let paths = files.filter_map(|u| u.to_file_path());
+    let paths = files.filter_map(|u| fx_shell::clipboard::path_of(&u));
     // Without the slash at the end of folders.
     paths.map(|p| p.components().collect()).collect()
 }

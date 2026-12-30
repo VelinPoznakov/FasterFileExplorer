@@ -11,6 +11,7 @@ use fx_core::ops::{
     Conflict, ConflictSide, OpError, OpHandle, OpOutcome, OpProgress, OpRecord, Resolution, Wake,
 };
 use fx_core::settings::{Settings, SidePane, StartWith, ThemeChoice};
+use fx_core::text::LINE_END;
 use std::ffi::OsString;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -21,6 +22,13 @@ mod fake;
 type Ui = Harness<'static, Option<App>>;
 
 const CTRL: Modifiers = Modifiers::COMMAND;
+
+/// Goes from tab to tab: Command+Tab belongs to macOS.
+const TABS: Modifiers = if cfg!(target_os = "macos") {
+    Modifiers::CTRL
+} else {
+    CTRL
+};
 
 /// What these places are called.
 const BIN: &str = if cfg!(target_os = "macos") {
@@ -170,9 +178,9 @@ fn tabs_open_close_move_and_reopen() {
     assert_eq!(app(&ui).active_tab, 0);
     press(&mut ui, CTRL, Key::Num9);
     assert_eq!(app(&ui).active_tab, 1);
-    press(&mut ui, CTRL, Key::Tab);
+    press(&mut ui, TABS, Key::Tab);
     assert_eq!(app(&ui).active_tab, 0);
-    press(&mut ui, CTRL | Modifiers::SHIFT, Key::Tab);
+    press(&mut ui, TABS | Modifiers::SHIFT, Key::Tab);
     assert_eq!(app(&ui).active_tab, 1);
 
     push(&mut ui, Action::MoveTab { from: 1, to: 0 });
@@ -1748,7 +1756,7 @@ fn text_in_the_preview_can_be_selected_and_copied() {
     ui.run_steps(2);
     ui.drop_at(line(3) + vec2(4.0, 0.0));
     ui.run_steps(2);
-    let want = format!("\tsecond line\r\n{long}\r\n");
+    let want = format!("\tsecond line{LINE_END}{long}{LINE_END}");
     // Its menu can only copy text. The shortcut would put the file on the user's clipboard if nothing were marked, so it
     // comes after that.
     let by_menu = |ui: &mut Ui| {
@@ -1763,11 +1771,11 @@ fn text_in_the_preview_can_be_selected_and_copied() {
     assert_eq!(by_menu(&mut ui), Some(want.clone()), "as in the file");
     assert!(ui.ctx.memory(|m| m.focused()).is_some());
     ui.event(Event::Copy);
-    assert_eq!(copied(&mut ui), Some(want));
+    assert_eq!(copied(&mut ui), Some(want.clone()));
     // All of it.
     press(&mut ui, CTRL, Key::A);
     assert_eq!(app(&ui).pane().selection.len(), 1, "not all files");
-    let all = format!("first line\r\n\tsecond line\r\n{long}\r\nlast");
+    let all = format!("first line{LINE_END}{want}last");
     assert_eq!(by_menu(&mut ui), Some(all));
     // Marked text is not a file to be deleted.
     press(&mut ui, Modifiers::NONE, Key::Delete);

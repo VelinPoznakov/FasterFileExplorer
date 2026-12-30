@@ -1,7 +1,7 @@
 //! Files dragged into the window from other programs, and out of it to them.
 //!
 //! winit has nothing for this that tells the position, so its view gets the methods that AppKit asks for.
-use super::clipboard::{file_type, take_files};
+use super::clipboard::{file_type, item_of, take_files};
 pub use crate::types::{Decide, DragResult, DropAction, DropEvent};
 use objc2::ffi::class_addMethod;
 use objc2::rc::Retained;
@@ -15,7 +15,7 @@ use objc2_app_kit::{
     NSWorkspace,
 };
 use objc2_foundation::{
-    NSArray, NSObject, NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSSize, NSString, NSURL,
+    NSArray, NSObject, NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSSize, NSString,
 };
 use parking_lot::Mutex;
 use std::cell::RefCell;
@@ -266,10 +266,10 @@ pub fn drag_out(window: isize, paths: &[PathBuf]) -> Result<DragResult, String> 
     );
     let mut items = Vec::with_capacity(paths.len());
     for (n, path) in paths.iter().enumerate() {
-        let url = NSURL::from_file_path(path).ok_or("This name cannot be handed over.")?;
-        let url: Retained<ProtocolObject<dyn NSPasteboardWriting>> =
-            ProtocolObject::from_retained(url);
-        let item = NSDraggingItem::initWithPasteboardWriter(NSDraggingItem::alloc(), &url);
+        let item = item_of(path).ok_or("This name cannot be handed over.")?;
+        let item: Retained<ProtocolObject<dyn NSPasteboardWriting>> =
+            ProtocolObject::from_retained(item);
+        let item = NSDraggingItem::initWithPasteboardWriter(NSDraggingItem::alloc(), &item);
         // More would lie on top of each other.
         let icon = path
             .to_str()

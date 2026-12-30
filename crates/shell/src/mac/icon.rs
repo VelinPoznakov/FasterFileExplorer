@@ -124,7 +124,8 @@ mod tests {
         assert_eq!((image.width, image.height), (px, px));
         let pixels = image.rgba.as_chunks::<4>().0;
         assert_eq!(pixels.len(), (px * px) as usize);
-        assert!(pixels.iter().any(|p| p[3] == 255), "{key:?} is empty");
+        // The Trash can be seen through.
+        assert!(pixels.iter().any(|p| p[3] > 100), "{key:?} is empty");
         assert!(pixels.iter().any(|p| p[3] == 0), "{key:?} has no edge");
         let premultiplied = |p: &[u8; 4]| p[..3].iter().all(|c| *c <= p[3]);
         assert!(pixels.iter().all(premultiplied), "{key:?}");

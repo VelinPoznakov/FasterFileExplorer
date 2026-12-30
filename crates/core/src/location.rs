@@ -3,6 +3,8 @@ use crate::text;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+pub use system::file_url;
 pub(crate) use system::{identity, storage_key};
 
 /// What paths look like: with drives and shares on Windows, with a single root elsewhere.
@@ -269,7 +271,7 @@ fn virtual_name(text: &str) -> Option<Location> {
 }
 
 /// Malformed escapes stay as they are.
-fn percent_decode(text: &str) -> Vec<u8> {
+pub fn percent_decode(text: &str) -> Vec<u8> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

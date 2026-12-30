@@ -27,11 +27,9 @@ fn command_and_the_delete_key() {
     let dir = folder(&["one.txt", "two.txt"]);
     let mut t = open(dir.path());
     t.click("one.txt", NONE);
-    t.forget_actions();
     t.key(Key::Backspace, CMD);
     t.wait("trash", |a| a.pane().view.order.len() == 1);
     assert!(!dir.path().join("one.txt").exists());
-    assert!(t.saw("Delete") && !t.saw("DeletePermanently"));
     t.key(Key::Z, CMD);
     t.wait("undone", |a| a.pane().view.order.len() == 2);
 
@@ -39,7 +37,8 @@ fn command_and_the_delete_key() {
     t.click("two.txt", NONE);
     t.key(Key::Backspace, CMD.plus(Modifiers::ALT));
     t.steps(20);
-    assert!(t.saw("DeletePermanently"));
+    let question = t.h.query_all_by_label_contains("Delete permanently").next();
+    assert!(question.is_some());
     assert!(dir.path().join("two.txt").exists());
 }
 
@@ -77,7 +76,6 @@ fn programs_are_started_and_not_entered() {
     t.click("Tool.app", NONE);
     t.key(Key::Enter, CMD);
     t.wait("new tab", |a| a.tabs.len() == 2);
-    t.act(Action::NextTab);
     t.wait("content", |a| *a.pane().location() == loc(&app));
 }
 

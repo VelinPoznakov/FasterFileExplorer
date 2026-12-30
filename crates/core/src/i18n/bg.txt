@@ -2557,3 +2557,9 @@ tr: Клипбордът не можа да бъде променен.
 
 msg: macOS could not open this: {error}
 tr: macOS не можа да отвори това: {error}
+
+msg: The window cannot take part in dragging.
+tr: Прозорецът не може да участва във влачене.
+
+msg: This name cannot be handed over.
+tr: Това име не може да бъде предадено.

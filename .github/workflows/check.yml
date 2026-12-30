@@ -74,6 +74,7 @@ jobs:
             app/*.png
           retention-days: 7
       - name: Look (for now)
+        if: ${{ !cancelled() }}
         run: |
           n=0
           for picture in app/*.png; do

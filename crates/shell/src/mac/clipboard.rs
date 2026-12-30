@@ -1,5 +1,6 @@
 //! Files and text on the clipboard ("pasteboard"), in the forms that the Finder and other programs use.
 pub use crate::types::FileClip;
+use fx_core::location::{file_url, percent_decode};
 use objc2::ClassType;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, ProtocolObject};
@@ -9,7 +10,9 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString, NSURL, ns_string};
 use parking_lot::Mutex;
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
 
 /// Clipboard state (`changeCount`) of the last cut that we put there or handed out.
 static CUT: Mutex<Option<isize>> = Mutex::new(None);
@@ -42,16 +45,19 @@ pub fn set_files(paths: &[PathBuf], cut: bool) -> Result<(), String> {
     })
 }
 
+/// How other programs get a file.
+pub(super) fn item_of(path: &Path) -> Option<Retained<NSPasteboardItem>> {
+    let url = NSString::from_str(&file_url(path));
+    let item = NSPasteboardItem::new();
+    item.setString_forType(&url, file_type()).then_some(item)
+}
+
 fn put_files(board: &NSPasteboard, paths: &[PathBuf], cut: bool) -> Result<(), String> {
     let mut items = Vec::with_capacity(paths.len());
     for path in paths {
-        let url = NSURL::from_file_path(path).and_then(|u| u.absoluteString());
-        let item = NSPasteboardItem::new();
-        let complete = url.is_some_and(|u| item.setString_forType(&u, file_type()))
-            && (!cut || item.setString_forType(ns_string!("1"), cut_type()));
-        if !complete {
-            return Err(REFUSED.into());
-        }
+        let item = item_of(path)
+            .filter(|i| !cut || i.setString_forType(ns_string!("1"), cut_type()))
+            .ok_or(REFUSED)?;
         let item: Retained<ProtocolObject<dyn NSPasteboardWriting>> =
             ProtocolObject::from_retained(item);
         items.push(item);
@@ -91,7 +97,7 @@ pub(super) fn take_files(board: &NSPasteboard) -> Option<FileClip> {
     let path = |object: Retained<AnyObject>| {
         let url = object.downcast::<NSURL>().ok()?;
         // The Finder names files by number. If one is gone, the number stays and will be reported as missing.
-        url.filePathURL().unwrap_or(url).to_file_path()
+        path_of(&url.filePathURL().unwrap_or(url))
     };
     let paths: Vec<PathBuf> = found
         .iter()
@@ -101,6 +107,17 @@ pub(super) fn take_files(board: &NSPasteboard) -> Option<FileClip> {
         .collect();
     let cut = has(board, cut_type());
     (!paths.is_empty()).then_some(FileClip { paths, cut })
+}
+
+/// `to_file_path` would change how letters with accents are spelled, and a copy would get that name.
+pub fn path_of(url: &NSURL) -> Option<PathBuf> {
+    let url = url.absoluteString()?.to_string();
+    let path = url.strip_prefix("file://")?;
+    let path = path.strip_prefix("localhost").unwrap_or(path);
+    // What belongs to the name is escaped.
+    let path = percent_decode(path.split(['?', '#']).next()?);
+    let usable = path.starts_with(b"/") && !path.contains(&0);
+    usable.then(|| OsString::from_vec(path).into())
 }
 
 /// Looks only at the kinds of what is there, for which macOS does not ask the user.
@@ -162,7 +179,6 @@ fn put_text(board: &NSPasteboard, text: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
     /// Released on drop.
     struct Board(Retained<NSPasteboard>);
@@ -208,7 +224,14 @@ mod tests {
         let board = Board::new();
         let dir = tempfile::tempdir().unwrap();
         // The names need not exist, and nothing in them may be taken for a part of an address.
-        let paths = ["a ü.txt", "Б%20#?.txt", "folder", "new\nline"].map(|n| dir.path().join(n));
+        let paths = [
+            "a ü.txt",
+            "a u\u{308}.txt",
+            "Б%20#?.txt",
+            "folder",
+            "new\nline",
+        ]
+        .map(|n| dir.path().join(n));
         for cut in [false, true, false] {
             put_files(&board.0, &paths, cut).unwrap();
             assert!(has(&board.0, file_type()));
@@ -217,9 +240,10 @@ mod tests {
         // What other programs find there.
         let items = board.0.pasteboardItems().unwrap();
         assert_eq!(items.len(), paths.len());
-        let url = items.objectAtIndex(1).stringForType(file_type()).unwrap();
+        let url = items.objectAtIndex(2).stringForType(file_type()).unwrap();
         let url = NSURL::URLWithString(&url).unwrap();
-        assert_eq!(url.to_file_path().unwrap(), paths[1]);
+        assert_eq!(url.to_file_path().unwrap(), paths[2]);
+        assert_eq!(path_of(&url).unwrap(), paths[2]);
         // Nothing to paste in an editor by accident.
         // SAFETY: a constant of the system.
         assert!(!has(&board.0, unsafe { NSPasteboardTypeString }));
