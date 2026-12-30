@@ -11,6 +11,9 @@ use tempfile::TempDir;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
+#[path = "damaged.rs"]
+mod damaged;
+
 fn no_wake() -> Wake {
     Arc::new(|| {})
 }
