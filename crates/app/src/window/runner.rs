@@ -164,6 +164,8 @@ impl<'a> Runner<'a> {
 
     fn close(&mut self, event_loop: &ActiveEventLoop) {
         if let Some(mut open) = self.open.take() {
+            // Saving the settings takes a moment, which nobody has to watch.
+            open.window.set_visible(false);
             open.ctx.on_exit();
             open.app.shutdown();
         }
