@@ -1,12 +1,13 @@
 //! Permanent deletion. Each folder is held open while its contents go, so that a folder exchanged for another one, or for a
 //! link, costs nothing: only what was there when the operation began is deleted.
-use super::disk::{CHANGED, Dir, Result, Trouble};
+use super::disk::{CHANGED, Dir, Result, Time, Trouble};
 use super::tree::{Node, Scan};
 use super::{Engine, Selected};
 use fx_core::ops::OpRecord;
 use std::path::Path;
 
-pub fn run(engine: &Engine, items: Vec<Selected>) {
+/// `listed`: what was changed or put into the items after this moment stays.
+pub fn run(engine: &Engine, items: Vec<Selected>, listed: Option<Time>) {
     let mut work = Vec::new();
     for item in items {
         if !engine.shared.step(&item.path) {
@@ -21,6 +22,7 @@ pub fn run(engine: &Engine, items: Vec<Selected>) {
             device: item.facts.device,
             skip_attribute_files: volume.as_ref().is_ok_and(|v| !v.attributes),
             refuse: |_, _, _| None,
+            listed,
         };
         let mut node = Node::<()>::new(item.name.clone(), item.facts);
         if scan.tree(&dir, &mut node, &item.path).is_err() {

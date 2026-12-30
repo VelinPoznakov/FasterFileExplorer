@@ -4,6 +4,7 @@ use parking_lot::{Condvar, Mutex};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::SystemTime;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OpRequest {
@@ -49,6 +50,11 @@ pub enum OpRequest {
         pairs: Vec<(PathBuf, PathBuf)>,
     },
     EmptyRecycleBin,
+    /// macOS: deletes these items of the Trash for good. What was put there or changed after `listed` stays.
+    EmptyTrash {
+        items: Vec<TrashItem>,
+        listed: SystemTime,
+    },
     Compress {
         sources: Vec<PathBuf>,
         zip: PathBuf,
@@ -61,6 +67,14 @@ pub enum OpRequest {
     },
     /// Run in order; stops at the first aborted step.
     Batch(Vec<OpRequest>),
+}
+
+/// An item that lies in the Trash of macOS.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrashItem {
+    pub path: PathBuf,
+    /// Of the file. Another item with the same name has another one.
+    pub number: u64,
 }
 
 /// What actually happened, item by item; the input for undo.

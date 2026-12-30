@@ -508,3 +508,72 @@ fn to_the_trash_and_back() {
         assert_eq!(outcome.records.len(), paths.len(), "{kind}: {outcome:?}");
     }
 }
+
+/// Only disk images of our own: nothing that belongs to the person whose Mac this is.
+#[test]
+fn drives_can_be_ejected() {
+    use crate::mac::launch::eject;
+    for kind in ["APFS", "ExFAT"] {
+        let image = Image::new(kind, 40);
+        write(&image.at("a.txt"), "a");
+        // Not while somebody uses it, and then nothing happens to it.
+        let open = fs::File::open(image.at("a.txt")).unwrap();
+        let error = eject(&image.mounted).unwrap_err();
+        assert!(!error.is_empty());
+        assert_eq!(text(&image.at("a.txt")), "a", "{kind}: {error}");
+        drop(open);
+        // The system may still be looking at the new volume itself.
+        let mut result = eject(&image.mounted);
+        for _ in 0..10 {
+            if result.is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            result = eject(&image.mounted);
+        }
+        assert_eq!(result, Ok(()), "{kind}");
+        assert!(!image.at("a.txt").exists(), "{kind}");
+        // Nothing was lost.
+        image.attach(&[]);
+        assert_eq!(text(&image.at("a.txt")), "a", "{kind}");
+    }
+}
+
+/// A volume that hangs in the Trash is not a part of it.
+#[test]
+fn other_volumes_in_the_trash_are_left_alone() {
+    let image = Image::new("APFS", 20);
+    write(&image.at("precious.txt"), "a");
+    let (_t, home) = temp();
+    let folder = home.join(".Trash/folder");
+    write(&folder.join("volume/x"), "x");
+    let cancel = fx_core::CancelToken::new();
+    let before = super::emptying::list(&home, &cancel).unwrap();
+    fs::remove_file(folder.join("volume/x")).unwrap();
+    image.detach();
+    let at = folder.join("volume");
+    let args = ["attach", "-nobrowse", "-noautoopen", "-mountpoint"];
+    let mut args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+    let file = image.file();
+    args.extend([at.as_os_str(), file.as_os_str()]);
+    assert!(hdiutil(&args).status.success());
+    let looked_at = super::emptying::list(&home, &cancel);
+    let knobs = Knobs {
+        home: Some(home.clone()),
+        ..Knobs::default()
+    };
+    let request = OpRequest::EmptyTrash {
+        items: before.items,
+        // Far in the future, so that only the volume itself can stop it.
+        listed: std::time::SystemTime::now() + std::time::Duration::from_secs(9999),
+    };
+    let outcome = run_with(request, knobs);
+    let content = fs::read_to_string(at.join("precious.txt"));
+    hdiutil(&["detach".as_ref(), at.as_os_str(), "-force".as_ref()]);
+    assert!(looked_at.is_err(), "{looked_at:?}");
+    assert_eq!(content.unwrap(), "a", "{outcome:?}");
+    assert!(
+        !outcome.errors.is_empty() && outcome.records.is_empty(),
+        "{outcome:?}"
+    );
+}

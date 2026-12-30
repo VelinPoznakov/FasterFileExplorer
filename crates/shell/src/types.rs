@@ -1,6 +1,8 @@
 //! What the functions of this crate take and return, the same on every system.
+use fx_core::ops::TrashItem;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileClip {
@@ -150,6 +152,28 @@ pub struct Drive {
     /// 0 when no medium / unreachable.
     pub total: u64,
     pub free: u64,
+    /// The user can take it off, or disconnect it, after telling the system.
+    pub ejectable: bool,
+}
+
+/// A program that can open an item.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Program {
+    /// As the Finder shows it.
+    pub name: String,
+    pub path: PathBuf,
+    /// The one that a double click starts.
+    pub is_default: bool,
+}
+
+/// What is in the Trash of macOS.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Trash {
+    pub items: Vec<TrashItem>,
+    /// Of everything in it.
+    pub bytes: u64,
+    /// Just before it was looked at.
+    pub listed: SystemTime,
 }
 
 /// The entry "Open in Faster File Explorer" in the menu of Windows Explorer.

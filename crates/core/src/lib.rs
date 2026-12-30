@@ -13,6 +13,7 @@ pub mod ops;
 pub mod query;
 pub mod rename;
 pub mod selection;
+pub mod server;
 pub mod settings;
 pub mod text;
 pub mod undo;

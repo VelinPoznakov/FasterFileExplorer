@@ -2,7 +2,10 @@ use super::NOT_YET;
 pub use crate::types::{Drive, DriveKind, Place};
 use fx_core::Entry;
 use objc2::rc::autoreleasepool;
-use objc2_foundation::{NSFileManager, NSString};
+use objc2_foundation::{
+    NSFileManager, NSNumber, NSString, NSURL, NSURLResourceKey, NSURLVolumeIsEjectableKey,
+    NSURLVolumeIsInternalKey, NSURLVolumeIsRemovableKey,
+};
 use std::ffi::{CStr, OsStr};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::os::unix::ffi::OsStrExt;
@@ -13,7 +16,7 @@ fn home() -> Option<PathBuf> {
 }
 
 /// The name that the Finder shows, in the language of the user.
-fn display_name(path: &Path) -> String {
+pub(super) fn display_name(path: &Path) -> String {
     match path.to_str() {
         Some(text) => autoreleasepool(|_| {
             let name = NSFileManager::defaultManager().displayNameAtPath(&NSString::from_str(text));
@@ -74,6 +77,13 @@ pub fn explorer_pins() -> Vec<Place> {
 
 /// Mounted volumes as the system knows them, without asking a server that may be gone.
 fn mounts() -> Vec<libc::statfs> {
+    let mut list = all_mounts();
+    list.retain(|m| m.f_flags & libc::MNT_DONTBROWSE as u32 == 0);
+    list
+}
+
+/// Also those that the Finder does not show.
+fn all_mounts() -> Vec<libc::statfs> {
     let get = |list: *mut libc::statfs, room: usize| {
         let bytes = (room * size_of::<libc::statfs>()) as libc::c_int;
         // SAFETY: `list` has room for that many bytes; if it is null, the call only counts.
@@ -86,13 +96,64 @@ fn mounts() -> Vec<libc::statfs> {
     let count = get(list.as_mut_ptr(), room).min(room);
     // SAFETY: the system has filled that many.
     unsafe { list.set_len(count) };
-    list.retain(|m: &libc::statfs| m.f_flags & libc::MNT_DONTBROWSE as u32 == 0);
     list
 }
 
 fn text(field: &[libc::c_char]) -> &OsStr {
     // SAFETY: the system ends these names with a zero inside of the field.
     OsStr::from_bytes(unsafe { CStr::from_ptr(field.as_ptr()) }.to_bytes())
+}
+
+/// The volume that is mounted exactly there.
+pub(super) fn mount(root: &Path) -> Option<libc::statfs> {
+    all_mounts()
+        .into_iter()
+        .find(|m| text(&m.f_mntonname) == root.as_os_str())
+}
+
+/// The device or server that it comes from.
+pub(super) fn source(m: &libc::statfs) -> String {
+    text(&m.f_mntfromname).to_string_lossy().into_owned()
+}
+
+/// Whether the user can take it off. Never the volume of the system, nor one on a disk inside of the computer.
+pub(super) fn is_ejectable(m: &libc::statfs) -> bool {
+    let root = Path::new(text(&m.f_mntonname));
+    if root == Path::new("/") || m.f_flags & libc::MNT_ROOTFS as u32 != 0 {
+        return false;
+    }
+    match kind(&text(&m.f_fstypename).to_string_lossy(), m.f_flags) {
+        DriveKind::Network | DriveKind::Optical => return true,
+        _ => {}
+    }
+    autoreleasepool(|_| {
+        let Some(url) = NSURL::from_directory_path(root) else {
+            return false;
+        };
+        // SAFETY: constants of the system.
+        let [internal, removable, ejectable] = unsafe {
+            [
+                NSURLVolumeIsInternalKey,
+                NSURLVolumeIsRemovableKey,
+                NSURLVolumeIsEjectableKey,
+            ]
+        }
+        .map(|key| flag(&url, key));
+        comes_off(internal, removable, ejectable)
+    })
+}
+
+/// `None`: the system does not know.
+fn flag(url: &NSURL, key: &NSURLResourceKey) -> Option<bool> {
+    let mut value = None;
+    // SAFETY: the values of the keys used here are numbers, which is checked.
+    unsafe { url.getResourceValue_forKey_error(&mut value, key) }.ok()?;
+    Some(value?.downcast::<NSNumber>().ok()?.boolValue())
+}
+
+/// Cards and sticks can be in a reader inside of the computer. Hard disks outside are neither removable nor ejectable.
+fn comes_off(internal: Option<bool>, removable: Option<bool>, ejectable: Option<bool>) -> bool {
+    removable == Some(true) || ejectable == Some(true) || internal == Some(false)
 }
 
 /// The volumes that the Finder shows as well.
@@ -108,6 +169,7 @@ pub fn drives() -> Vec<Drive> {
             file_system,
             total: size(m.f_blocks),
             free: size(m.f_bavail),
+            ejectable: is_ejectable(m),
         }
     };
     let mut all: Vec<Drive> = mounts().iter().map(drive).collect();
@@ -148,7 +210,7 @@ pub fn server_shares(_: &Path) -> Result<Vec<Place>, String> {
 }
 
 pub fn recycle_bin() -> Result<Vec<Entry>, String> {
-    Err(NOT_YET.into())
+    Err("Only the Finder shows what is in the Recycle Bin.".into())
 }
 
 pub fn recycle_bin_info() -> (u64, u64) {
@@ -164,6 +226,7 @@ mod tests {
         let all = drives();
         let main = all.iter().find(|d| d.root == Path::new("/")).unwrap();
         assert_eq!(main.kind, DriveKind::Fixed);
+        assert!(!main.ejectable, "never the volume of the system");
         assert!(main.free > 0 && main.free < main.total);
         assert!(!main.name.is_empty() && main.name != "/", "{}", main.name);
         assert!(
@@ -171,6 +234,23 @@ mod tests {
             "{all:?}"
         );
         assert_eq!(drive_mask(), drive_mask());
+    }
+
+    #[test]
+    fn what_can_be_taken_off() {
+        let (yes, no) = (Some(true), Some(false));
+        assert!(!comes_off(yes, no, no), "a built-in disk");
+        assert!(!comes_off(None, None, None), "nobody knows");
+        assert!(!comes_off(yes, None, None));
+        assert!(comes_off(no, no, no), "a hard disk outside");
+        assert!(comes_off(yes, yes, yes), "a card in the reader");
+        assert!(comes_off(None, None, yes), "a disk image");
+        // Whatever the Finder does not show of the system.
+        let own = all_mounts();
+        let own = own
+            .iter()
+            .filter(|m| text(&m.f_mntonname).as_bytes().starts_with(b"/System/"));
+        assert!(own.into_iter().all(|m| !is_ejectable(m)));
     }
 
     #[test]

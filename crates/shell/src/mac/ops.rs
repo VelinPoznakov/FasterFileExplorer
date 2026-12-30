@@ -6,6 +6,7 @@
 pub(super) mod attributes;
 mod copying;
 mod disk;
+mod emptying;
 mod exact;
 mod guard;
 mod names;
@@ -16,6 +17,8 @@ mod trash;
 mod tree;
 
 #[cfg(test)]
+mod emptying_tests;
+#[cfg(test)]
 mod model_tests;
 #[cfg(test)]
 mod safety_tests;
@@ -23,6 +26,10 @@ mod safety_tests;
 mod tests;
 #[cfg(test)]
 mod volume_tests;
+
+pub use crate::types::Trash;
+pub use emptying::list_trash;
+pub(super) use trash::is_in_trash;
 
 use crossbeam_channel::bounded;
 use disk::{Dir, Facts, How, LOCKED, NOT_FOUND, Trouble};
@@ -73,6 +80,9 @@ struct Knobs {
     /// deleted or moved: should the refusal fail, it would happen.
     #[cfg(test)]
     vital: Option<PathBuf>,
+    /// The folder with the Trash that may be emptied. Without it, no test can empty any.
+    #[cfg(test)]
+    home: Option<PathBuf>,
 }
 
 /// Called at the moments below with the name of the item. An error number makes the step fail.
@@ -236,7 +246,8 @@ impl Engine {
             }
             OpRequest::Restore { items } => self.restore(&items),
             OpRequest::MoveExact { pairs } => self.move_exact(&pairs),
-            // The system keeps the Trash from programs, so nobody could say what would be lost.
+            OpRequest::EmptyTrash { items, listed } => emptying::run(self, &items, listed),
+            // Nobody has said what would be lost.
             OpRequest::EmptyRecycleBin => self.shared.error(
                 Path::new(""),
                 "Only the Finder can empty the Recycle Bin. Open it there.",
@@ -641,7 +652,7 @@ impl Engine {
             None => true,
         });
         if permanent {
-            removing::run(self, items);
+            removing::run(self, items, None);
         } else {
             trash::run(self, items);
         }

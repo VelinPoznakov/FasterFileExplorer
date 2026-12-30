@@ -155,6 +155,7 @@ fn check(request: &OpRequest) {
             true
         }
         // The stand-in does nothing about these.
+        OpRequest::EmptyTrash { items, .. } => items.iter().all(|i| is_recycled(&i.path)),
         OpRequest::EmptyRecycleBin | OpRequest::Compress { .. } | OpRequest::Extract { .. } => true,
     };
     assert!(fine, "reaches out of the test folder: {request:?}");
