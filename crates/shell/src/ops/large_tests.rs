@@ -317,11 +317,15 @@ fn a_full_drive_is_noticed_before_the_start() {
     let _alone = ALONE.lock();
     let (_t, d) = temp();
     let size = disk::Volume::of(&d).free + (1 << 40);
-    let result = Target::create(&d.join("to"), false, size).err();
-    assert!(
-        matches!(result, Some(Stop::Trouble(Trouble::Full))),
-        "{result:?}"
-    );
+    soon(|| {
+        // Another test may just have found the drive too slow.
+        *SLOW.lock() = None;
+        match Target::create(&d.join("to"), false, size) {
+            Err(Stop::Trouble(Trouble::Full)) => Ok(()),
+            Err(other) => Err(other),
+            Ok(_) => panic!("there is no space for that"),
+        }
+    });
     assert!(names(&d).is_empty());
 }
 
@@ -440,12 +444,14 @@ fn pausing_stops_the_work_and_loses_nothing() {
     let (from, to) = (d.join("from"), d.join("to"));
     let data = noise(PIECE * THREADS * 4 + 77);
     fs::write(&from, &data).unwrap();
-    *SLOW.lock() = None;
     let control = Arc::new(OpControl::default());
     let shared = Shared::new(Arc::default(), control.clone(), quiet());
     let crew = Crew::new(&shared, 0, true);
     let source = soon(|| Source::open(&from));
-    let target = soon(|| Target::create(&to, false, source.size));
+    let target = soon(|| {
+        *SLOW.lock() = None;
+        Target::create(&to, false, source.size)
+    });
     let counted = AtomicU64::new(0);
     control.set_paused(true);
     std::thread::scope(|scope| {
