@@ -600,6 +600,8 @@ fn show_errors(ui: &mut Ui, t: &Theme, fresh: bool, heading: &str, errors: &[OpE
 }
 
 const HOME_PAGE: &str = "https://github.com/VelinPoznakov/FasterFileExplorer";
+const THIRD_PARTY: &str =
+    "https://github.com/VelinPoznakov/FasterFileExplorer/blob/dev/THIRD-PARTY-LICENSES.md";
 
 fn about(ui: &mut Ui, app: &mut App, t: &Theme, fresh: bool) -> After {
     title(ui, t, Icon::Folder, t.accent_text, crate::NAME);
@@ -617,6 +619,10 @@ fn about(ui: &mut Ui, app: &mut App, t: &Theme, fresh: bool) -> After {
     // The browser is opened by a click only. The only thing the program itself does on the network is looking for updates.
     if ui.link(HOME_PAGE).clicked() {
         app.push(Action::OpenInExplorer(HOME_PAGE.into()));
+    }
+    let libraries = tr("Libraries and fonts inside, and their licenses");
+    if ui.link(libraries).clicked() {
+        app.push(Action::OpenInExplorer(THIRD_PARTY.into()));
     }
     close_row(ui, fresh)
 }

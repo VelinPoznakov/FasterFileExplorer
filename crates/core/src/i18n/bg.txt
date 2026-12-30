@@ -1514,6 +1514,9 @@ tr: Бърз файлов мениджър за Windows, написан на Rus
 en: Open source under the MIT license.
 tr: Отворен код с лиценз MIT.
 
+en: Libraries and fonts inside, and their licenses
+tr: Включени библиотеки и шрифтове и техните лицензи
+
 # ---- Numbers ----
 
 en: 1 byte

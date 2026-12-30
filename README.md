@@ -50,7 +50,7 @@ The tests only touch temporary folders and use no internet. Benchmarks are marke
 
 ## Policies
 
-[MIT license](LICENSE) · [Contributing](CONTRIBUTING.md) · [Code of conduct](CODE_OF_CONDUCT.md) · [Security](SECURITY.md)
+[MIT license](LICENSE) · [Licenses of the libraries and fonts inside](THIRD-PARTY-LICENSES.md) · [Contributing](CONTRIBUTING.md) · [Code of conduct](CODE_OF_CONDUCT.md) · [Security](SECURITY.md)
 
 The app has no telemetry. Its only network connection of its own is the search for updates, on Windows only: about once a day it asks GitHub for the
 newest version, without any identifier, and it can be switched off in the settings ([details](site/privacy.html)). Not affiliated
