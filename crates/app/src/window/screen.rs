@@ -107,6 +107,8 @@ impl Screen {
             unsafe { self.chain.SetBackgroundColor(&DXGI_RGBA { r, g, b, a })? };
             self.around = Some(picture.around);
         }
+        // A new size does not wait for the monitor: Windows holds the edge of the window back until it is answered.
+        let interval = u32::from(self.target.is_some());
         let target = match &self.target {
             Some(target) => target,
             None => self.target.insert(self.new_target()?),
@@ -119,7 +121,7 @@ impl Screen {
             picture.primitives,
             changes,
         )?;
-        self.present(1, DXGI_PRESENT(0))
+        self.present(interval, DXGI_PRESENT(0))
     }
 
     /// Would a picture be seen now? Asked only after one was lost.
