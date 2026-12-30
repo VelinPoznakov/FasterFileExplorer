@@ -74,16 +74,3 @@ jobs:
             app/*.sha256
             app/*.png
           retention-days: 7
-      - name: Look (for now)
-        if: ${{ !cancelled() }}
-        run: |
-          n=0
-          for picture in app/*.png; do
-            sips -s format jpeg -s formatOptions 40 --resampleWidth 1000 "$picture" --out p.jpg > /dev/null
-            base64 -i p.jpg | tr -d '\n' | split -b 3500 - part.
-            for f in part.*; do
-              kind=notice; [ $n -ge 10 ] && kind=warning; [ $n -ge 20 ] && kind=error
-              echo "::$kind title=$(basename "$picture") $(printf %03d $n)::$(cat $f)"; n=$((n+1))
-            done
-            rm part.*
-          done

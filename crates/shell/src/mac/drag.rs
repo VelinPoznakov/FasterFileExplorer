@@ -171,8 +171,7 @@ fn agree(wanted: DropAction, permitted: NSDragOperation) -> (DropAction, NSDragO
         DropAction::Copy => &[(DropAction::Copy, NSDragOperation::Copy)],
         DropAction::Link => &[(DropAction::Link, NSDragOperation::Link)],
         DropAction::Move => &[
-            (DropAction::Move, NSDragOperation::Move),
-            // This is all that is left while Command is held.
+            // Never `Move`: the source might take that as leave to delete its files, while we have not even begun.
             (DropAction::Move, NSDragOperation::Generic),
             (DropAction::Copy, NSDragOperation::Copy),
         ],
@@ -309,6 +308,11 @@ mod tests {
         let of = |wanted, permitted| agree(wanted, permitted).0;
         assert_eq!(of(Move, NSDragOperation::Generic), Move);
         assert_eq!(of(Move, NSDragOperation::Copy), Copy);
+        assert_eq!(of(Move, NSDragOperation::Move), None);
+        for wanted in [Copy, Move, Link] {
+            let told = agree(wanted, all).1;
+            assert!(!told.intersects(NSDragOperation::Move | NSDragOperation::Delete));
+        }
         assert_eq!(of(Copy, NSDragOperation::Move), None);
         assert_eq!(of(Link, NSDragOperation::Copy), None);
     }
