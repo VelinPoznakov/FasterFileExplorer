@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width">
-<title>Faster File Explorer: a quick, free file manager for Windows 11</title>
-<meta name="description" content="A free, open-source desktop file manager for Windows 11, written in Rust. Instant folders, tabs, dual pane, fast search and no tracking.">
+<title>Faster File Explorer: a quick, free file manager for Windows 11 and Mac</title>
+<meta name="description" content="A free, open-source desktop file manager for Windows 11 and macOS, written in Rust. Instant folders, tabs, dual pane, fast search and no tracking.">
 <meta name="theme-color" content="#04121d">
 <meta property="og:title" content="Faster File Explorer">
 <meta property="og:description" content="Your files, without the wait. Free and open source, written in Rust.">
@@ -39,7 +39,7 @@
     <g fill="none" stroke-width="19" stroke-linecap="round" stroke-linejoin="round"><path d="m174 144 34 34-34 34" stroke="#bfeafd"/><path d="m228 144 34 34-34 34" stroke="#fff"/></g>
   </svg>
   <h1>Your files, without the wait.</h1>
-  <p>A desktop file manager for Windows 11, written from scratch in Rust. It does what File Explorer does, and is built to do it faster.</p>
+  <p>A desktop file manager for Windows 11, and now for Macs, written from scratch in Rust. It does what File Explorer does, and is built to do it faster.</p>
   <div class="actions">
     <a class="btn main" data-get href="#download">Get the app</a>
     <a class="btn" href="https://github.com/VelinPoznakov/FasterFileExplorer">View source on GitHub</a>
@@ -128,26 +128,34 @@
 <section id="privacy">
   <h2>Your files are nobody else's business</h2>
   <p class="lead">No account, no ads, no tracking. The app sends nothing about you or your files to us or anyone else.</p>
-  <p>The only thing it does on the internet by itself, from version 0.2 on: about once a day it asks GitHub whether there is a new version. GitHub sees your IP address, as with every website, and nothing else about you. You can switch this off in the settings.</p>
-  <p>Settings and recent folders are stored on your own PC. The source code is public, so anyone can check. Read the <a href="privacy.html">privacy policy</a> and the <a href="terms.html">terms of use</a>.</p>
+  <p>The only thing it does on the internet by itself, on Windows from version 0.2 on: about once a day it asks GitHub whether there is a new version. The Mac app does not look for new versions at all. GitHub sees your IP address, as with every website, and nothing else about you. You can switch this off in the settings.</p>
+  <p>Settings and recent folders are stored on your own computer. The source code is public, so anyone can check. Read the <a href="privacy.html">privacy policy</a> and the <a href="terms.html">terms of use</a>.</p>
 </section>
 
 <section id="download">
   <h2>Download</h2>
-  <div class="actions"><a class="btn main" data-get-file href="https://github.com/VelinPoznakov/FasterFileExplorer/releases">See releases on GitHub</a></div>
+  <div class="actions"><a class="btn main" data-get-file href="https://github.com/VelinPoznakov/FasterFileExplorer/releases">See releases on GitHub</a><a class="btn" data-get-mac href="https://github.com/VelinPoznakov/FasterFileExplorer/releases">Releases for Mac</a></div>
   <p data-release>Free and open source. First release in preparation.</p>
+  <h3>On Windows</h3>
   <ol>
     <li><strong>Download the .exe</strong> from this page or from the project's GitHub releases, and nowhere else.</li>
     <li><strong>Run it.</strong> There is nothing to install and no administrator rights are needed. It isn't code-signed, so Windows may show a warning first.</li>
     <li><strong>To remove it,</strong> delete the .exe and the folders <code>%APPDATA%\FasterFileExplorer</code> and <code>%LOCALAPPDATA%\FasterFileExplorer</code>.</li>
   </ol>
+  <h3>On a Mac</h3>
+  <ol>
+    <li><strong>Download the .zip,</strong> open it and move the app to your Applications folder.</li>
+    <li><strong>Allow the first start.</strong> The app is not registered with Apple, so macOS blocks it at first. If you want to run it anyway, try to open it once, then open System Settings, Privacy &amp; Security, scroll down and click “Open Anyway”.</li>
+    <li><strong>To remove it,</strong> move the app to the Trash, and the folder <code>~/Library/Application Support/FasterFileExplorer</code> too.</li>
+  </ol>
+  <p>This is the first version for Macs. It has been tested by programs on Macs at GitHub, not yet by people in everyday use, so please try it with files of which you have a backup.</p>
   <h3>This is a beta</h3>
-  <p>Keep backups of important files. Copying, moving and deleting are tested thousands of times over, also on an exFAT USB stick, but not yet on network drives and in many different PCs. Please <a href="https://github.com/VelinPoznakov/FasterFileExplorer/issues">report anything odd</a>.</p>
+  <p>Keep backups of important files. Copying, moving and deleting are tested thousands of times over, also on an exFAT USB stick, but not yet on network drives and on many different computers. Please <a href="https://github.com/VelinPoznakov/FasterFileExplorer/issues">report anything odd</a>.</p>
   <h3>Updates</h3>
-  <p>From version 0.2 on, the app downloads new versions by itself, checks their digital signature and installs them at the next start. If a new version does not work properly, the previous one comes back. You can switch this off in the settings.</p>
+  <p>On Windows, from version 0.2 on, the app downloads new versions by itself, checks their digital signature and installs them at the next start. If a new version does not work properly, the previous one comes back. You can switch this off in the settings. On a Mac, please download new versions here.</p>
   <p><strong>Still using version 0.1?</strong> It cannot update itself. Please download the new version here once and replace the old .exe with it.</p>
   <h3>Prefer to build it yourself?</h3>
-  <p>You need stable Rust, the Visual Studio C++ build tools and the Windows SDK.</p>
+  <p>You need stable Rust, and on Windows the Visual Studio C++ build tools and the Windows SDK. On a Mac, <code>tools/macos/bundle.sh</code> makes the app.</p>
   <pre><code>git clone -b dev https://github.com/VelinPoznakov/FasterFileExplorer
 cd FasterFileExplorer
 cargo build --release</code></pre>
@@ -155,7 +163,7 @@ cargo build --release</code></pre>
 </main>
 <footer>
   <nav aria-label="Policies"><a href="privacy.html">Privacy policy</a><a href="terms.html">Terms of use</a><a href="open-source.html">Open source</a><a href="https://github.com/VelinPoznakov/FasterFileExplorer/issues">Report a problem</a></nav>
-  <p>MIT licensed. An independent project, not affiliated with or endorsed by Microsoft. Windows is a trademark of the Microsoft group of companies.</p>
+  <p>MIT licensed. An independent project, not affiliated with or endorsed by Microsoft or Apple. Windows is a trademark of the Microsoft group of companies. Mac, macOS and Finder are trademarks of Apple Inc.</p>
 </footer>
 </div>
 </div>

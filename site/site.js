@@ -8,13 +8,19 @@ fetch(`https://api.github.com/repos/${REPO}/releases?per_page=10`)
   .then((r) => (r.ok ? r.json() : null))
   .then((releases) => {
     const release = releases?.find((r) => !r.draft && !r.prerelease);
-    const file = release?.assets?.find((a) => /\.exe$/i.test(a.name));
     const home = `https://github.com/${REPO}/releases/download/`;
-    if (!file || !file.browser_download_url.startsWith(home)) return;
-    const size = `${(file.size / 1048576).toFixed(1)} MB`;
-    all('[data-get]').forEach((a) => { a.textContent = 'Download for Windows'; a.href = file.browser_download_url; });
-    all('[data-get-file]').forEach((a) => { a.textContent = `Download ${file.name}`; a.href = file.browser_download_url; });
-    all('[data-release]').forEach((p) => { p.textContent = `Version ${release.tag_name.replace(/^v/, '')}, ${size}. Free and open source, for Windows 11 (64-bit).`; });
+    const asset = (name) => release?.assets?.find((a) => name.test(a.name) && a.browser_download_url.startsWith(home));
+    const windows = asset(/\.exe$/i), mac = asset(/-macos\.zip$/i);
+    if (!windows) return;
+    const size = (file) => `${(file.size / 1048576).toFixed(1)} MB`;
+    const onMac = mac && /^Mac/.test(navigator.platform) && navigator.maxTouchPoints < 2;
+    all('[data-get]').forEach((a) => { a.textContent = `Download for ${onMac ? 'Mac' : 'Windows'}`; a.href = (onMac ? mac : windows).browser_download_url; });
+    all('[data-get-file]').forEach((a) => { a.textContent = 'Download for Windows'; a.href = windows.browser_download_url; });
+    all('[data-get-mac]').forEach((a) => { if (mac) { a.textContent = 'Download for Mac'; a.href = mac.browser_download_url; } else a.remove(); });
+    all('[data-release]').forEach((p) => {
+      p.textContent = `Version ${release.tag_name.replace(/^v/, '')}. Free and open source, for Windows 11 (64-bit, ${size(windows)})`
+        + (mac ? ` and macOS 11 or newer (${size(mac)}).` : '.');
+    });
     $('[data-status]').remove();
   })
   .catch(() => { /* Offline or rate limited: the links to GitHub still work. */ });
