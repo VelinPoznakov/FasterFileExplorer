@@ -61,8 +61,9 @@ const MAX_MARK: u64 = 64 << 10;
 struct Patience {
     /// Bytes per second.
     too_slow: f64,
-    /// For how long the drive has to have been writing before it is judged.
-    after: Duration,
+    /// How far writing may fall behind that speed. Being ahead of it makes up for stutters, which every drive has now and
+    /// then, and more of them when it still has other things to write.
+    behind: Duration,
     /// Leaves the file to the system where that is faster: if it has to be read from the drive first, and if the drive
     /// turns out to be slow soon after the beginning.
     or_system: bool,
@@ -73,11 +74,13 @@ struct Patience {
 const PATIENCE: Patience = Patience {
     // The system's copy function manages 2.2 to 3.4 GB/s as long as it only fills the cache.
     too_slow: 2.5e9,
-    after: Duration::from_millis(40),
+    behind: Duration::from_millis(40),
     or_system: true,
     #[cfg(test)]
     cut: None,
 };
+/// What a drive can be ahead at most, so that one whose quick memory is used up in the middle of a file is noticed.
+const AHEAD: Duration = Duration::from_millis(250);
 /// A drive found to be slow is not tried again before that.
 const REST: Duration = Duration::from_secs(60);
 static SLOW: Mutex<Option<(u32, Instant)>> = Mutex::new(None);
@@ -252,11 +255,12 @@ impl Source {
 }
 
 impl Source {
-    /// Whether nearly all of it is in the file cache, judged by samples. Reading and writing at the same time keeps the
-    /// drive so busy that the system's way is done sooner (1 GB: 346 against 408 ms).
+    /// Whether most of it is in the file cache, judged by samples. Reading everything and writing at the same time keeps
+    /// the drive so busy that the system's way is done sooner (2 GB: 870 against 1220 ms). With half of it in the cache
+    /// ours is ahead (710 against 870 ms), and of very large files a part is often missing.
     fn is_cached(&self, crew: &Crew) -> Result<bool, Stop> {
         const SAMPLES: u64 = 16;
-        const MAY_LACK: usize = 2;
+        const MAY_LACK: usize = 6;
         /// From the cache it takes 4 to 10 µs, from the drive at least 65. On a busy processor cached pieces can take
         /// longer as well; then the file is left to the system, which is no loss.
         const AT_ONCE: Duration = Duration::from_micros(30);
@@ -520,6 +524,33 @@ impl Event {
     }
 }
 
+/// How the unbuffered writes get on.
+struct Pace {
+    /// Seconds by which they are behind the speed that is expected, less than zero if they are ahead.
+    behind: f64,
+    /// The end of the last one.
+    last: Instant,
+}
+
+impl Pace {
+    fn new() -> Self {
+        Self {
+            behind: 0.0,
+            last: Instant::now(),
+        }
+    }
+
+    /// After a write of `len` bytes. Whether the drive is too slow.
+    fn is_slow(&mut self, len: usize, start: Instant, end: Instant, patience: &Patience) -> bool {
+        // The time during which there were any, so that two at once do not count twice.
+        let taken = end.saturating_duration_since(start.max(self.last));
+        self.last = end;
+        self.behind += taken.as_secs_f64() - len as f64 / patience.too_slow;
+        self.behind = self.behind.max(-AHEAD.as_secs_f64());
+        self.behind >= patience.behind.as_secs_f64()
+    }
+}
+
 /// Whose turn it is to write, and how.
 struct Turn {
     /// The place in the file that is written next.
@@ -527,10 +558,7 @@ struct Turn {
     way: Way,
     /// Writes that have been started and not finished.
     under_way: usize,
-    /// Bytes of the latest unbuffered writes, the time during which there were any, and the end of the last one.
-    written: u64,
-    taken: Duration,
-    last: Instant,
+    pace: Pace,
     stopped: Option<Stop>,
 }
 
@@ -590,9 +618,7 @@ impl<'a> Line<'a> {
                 offset: 0,
                 way: Way::Direct,
                 under_way: 0,
-                written: 0,
-                taken: Duration::ZERO,
-                last: Instant::now(),
+                pace: Pace::new(),
                 stopped: None,
             }),
             changed: Condvar::new(),
@@ -744,20 +770,15 @@ impl<'a> Line<'a> {
 
     fn judge(&self, turn: &mut Turn, len: usize, start: Instant) {
         let now = Instant::now();
-        turn.written += len as u64;
-        turn.taken += now.saturating_duration_since(start.max(turn.last));
-        turn.last = now;
-        if turn.taken < self.patience.after {
+        // The others may still have been writing when one of them changed over.
+        if !turn.pace.is_slow(len, start, now, &self.patience) || turn.way == Way::Cached {
             return;
         }
-        if (turn.written as f64) < self.patience.too_slow * turn.taken.as_secs_f64() {
-            turn.way = Way::Cached;
-            if self.patience.or_system && turn.offset < self.source.size / 4 {
-                turn.stopped.get_or_insert(Stop::Unsuited);
-            }
-            *SLOW.lock() = Some((self.target.volume, now));
+        turn.way = Way::Cached;
+        if self.patience.or_system && turn.offset < self.source.size / 4 {
+            turn.stopped.get_or_insert(Stop::Unsuited);
         }
-        (turn.written, turn.taken) = (0, Duration::ZERO);
+        *SLOW.lock() = Some((self.target.volume, now));
     }
 
     fn write(&self, file: &File, bytes: &[u8], offset: u64, event: &Event) -> Result<(), Stop> {

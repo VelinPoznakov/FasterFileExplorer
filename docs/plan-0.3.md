@@ -16,7 +16,10 @@ Order: errors first, then slow spots, then macOS. Nothing with a known way to lo
   cards, remote desktop, several monitors with different scaling, input methods, touch. The event loop in `crates/app/src/window` follows eframe
   and has to be compared with it at every update of eframe.
 - Frames: 1 ms with 100,000 files in every view, nothing to gain. Renaming many items at once: done.
-- Large files that are not in the file cache; other kinds of drives.
+- Very large files: done. Short stutters of the drive no longer end the fast way (5 GB: 1.17 s instead of 1.64, Windows Explorer 1.68; 2 GB: 0.50
+  instead of 0.75 right after other large copies), and it is also taken when a part of the file is not in the file cache. A file of which nothing is
+  in the cache has to be read from the same drive meanwhile: there the way of the system is the fastest that was found.
+- Other kinds of drives.
 - Shortening long names while scrolling: measured, not worth a change (100,000 files with 150 characters each: 1 to 3 ms per frame, 16.7 ms are
   available at 60 Hz).
 - Moving many single items within a drive: measured, nothing to gain (a plain rename takes about 0.8 ms with the virus scanner of Windows, with

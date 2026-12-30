@@ -11,13 +11,13 @@ use windows::Win32::Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LockFileEx};
 /// Never changes over to the cache, and does so after the first piece.
 const DIRECT: Patience = Patience {
     too_slow: 0.0,
-    after: Duration::ZERO,
+    behind: Duration::ZERO,
     or_system: false,
     cut: None,
 };
 const CHANGING: Patience = Patience {
     too_slow: f64::INFINITY,
-    after: Duration::ZERO,
+    behind: Duration::ZERO,
     or_system: false,
     cut: None,
 };
@@ -528,6 +528,30 @@ fn encrypted_and_other_special_files_do_not_count_as_plain() {
     ] {
         assert_eq!(PLAIN & special.0, 0);
     }
+}
+
+#[test]
+fn a_stutter_does_not_make_a_drive_slow() {
+    let begin = Instant::now();
+    // Pieces, one after the other, which take these times in milliseconds: the number of those written before the end.
+    let written = |times: &mut dyn Iterator<Item = f64>| {
+        let mut pace = Pace::new();
+        pace.last = begin;
+        let mut start = begin;
+        times
+            .take_while(|ms| {
+                let end = start + Duration::from_secs_f64(ms / 1e3);
+                !pace.is_slow(PIECE, std::mem::replace(&mut start, end), end, &PATIENCE)
+            })
+            .count()
+    };
+    // 5 GB/s with a pause of 60 ms after every 400 MB, as when the drive still has something else to write.
+    let mut stutters = (1..=1000).map(|i| if i % 100 == 0 { 60.0 } else { 0.8 });
+    assert_eq!(written(&mut stutters), 1000);
+    // 1 GB/s from the beginning, and after the quick memory of the drive is full.
+    assert!(written(&mut std::iter::repeat(4.0)) < 20);
+    let full = written(&mut (0..5000).map(|i| if i < 1000 { 0.8 } else { 4.0 }));
+    assert!((1000..1150).contains(&full), "{full}");
 }
 
 #[test]
