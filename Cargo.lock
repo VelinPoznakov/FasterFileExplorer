@@ -1207,7 +1207,7 @@ dependencies = [
 
 [[package]]
 name = "fx_core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "crossbeam-channel",
  "parking_lot 0.13.0",
@@ -1219,7 +1219,7 @@ dependencies = [
 
 [[package]]
 name = "fx_fs"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "crossbeam-channel",
  "fx_core",
@@ -1234,7 +1234,7 @@ dependencies = [
 
 [[package]]
 name = "fx_shell"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "crossbeam-channel",
  "fx_core",
@@ -1256,7 +1256,7 @@ dependencies = [
 
 [[package]]
 name = "fx_update"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -1779,7 +1779,7 @@ dependencies = [
 
 [[package]]
 name = "new_file_explorer"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "crossbeam-channel",
  "eframe",
