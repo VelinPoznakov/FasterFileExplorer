@@ -1,11 +1,15 @@
 use super::*;
 use fx_core::ops::OpRecord;
 use std::collections::BTreeMap;
+#[cfg(windows)]
 use std::fs::OpenOptions;
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod damaged;
+#[cfg(target_os = "macos")]
+mod macos;
 
 fn extract(zip: &Path, dest: &Path, entries: Option<&[&str]>) -> OpOutcome {
     let entries = entries.map(|e| e.iter().map(|s| s.to_string()).collect());
@@ -101,6 +105,13 @@ fn unicode_path_field() {
     );
     let dest = t.path().join("dest");
     let out = extract(&zip, &dest, None);
+    // Only on Windows is there anything special about a colon.
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(out.errors.len(), 1, "{out:?}");
+        fs::remove_file(dest.join("x:stream")).unwrap();
+    }
+    #[cfg(windows)]
     assert_eq!(out.errors.len(), 2, "{out:?}");
     assert_eq!(keys(&dest), ["old2.txt", "Ново.txt"]);
     assert_eq!(
@@ -152,6 +163,9 @@ fn round_trip() {
     fs::write(t.path().join("single.txt"), b"single").unwrap();
     let old = std::time::SystemTime::UNIX_EPOCH + Duration::new(1_000_000_000, 123_456_700);
     let set_time = |p: &Path| {
+        #[cfg(target_os = "macos")]
+        let file = File::open(p).unwrap();
+        #[cfg(windows)]
         let file = OpenOptions::new()
             .access_mode(0x100)
             .custom_flags(0x0200_0000)
@@ -176,7 +190,7 @@ fn round_trip() {
     let time_of = |entries: Vec<Entry>, name: &str| {
         entries.iter().find(|e| &*e.name == name).unwrap().modified
     };
-    let ticks = src.join("zero").metadata().unwrap().last_write_time();
+    let ticks = crate::list::stat(&src.join("zero")).unwrap().modified;
     assert_eq!(time_of(list(&zip, "Проект").unwrap(), "zero"), ticks);
     assert!(zip.metadata().unwrap().len() < big.len() as u64 / 2);
 
@@ -190,8 +204,8 @@ fn round_trip() {
     assert_eq!(tree(&dest.join("Проект")), tree(&src));
     for item in ["", "zero", "empty", "sub/big.bin", "sub/deep/текст.txt"] {
         let times = |base: &Path| {
-            let m = base.join(item).metadata().unwrap();
-            (m.last_write_time(), m.creation_time())
+            let entry = crate::list::stat(&base.join(item)).unwrap();
+            (entry.modified, entry.created)
         };
         assert_eq!(times(&dest.join("Проект")), times(&src), "{item}");
     }
@@ -215,11 +229,17 @@ fn hostile_archives_cannot_escape() {
         "/abs",
         "\\abs2",
         "C:\\Windows\\x",
-        "x:ads",
         "..\\up2",
+        // Ordinary names elsewhere.
+        #[cfg(windows)]
+        "x:ads",
+        #[cfg(windows)]
         "NUL",
+        #[cfg(windows)]
         "dot.",
+        #[cfg(windows)]
         "sp ",
+        #[cfg(windows)]
         "a/con.txt",
     ];
     let mut items: Vec<(&str, &[u8])> = bad.iter().map(|n| (*n, &b"evil"[..])).collect();
@@ -386,6 +406,7 @@ fn password_protected_items_are_errors() {
     assert_eq!(keys(&dest), ["open"]);
 }
 
+#[cfg(windows)]
 #[test]
 fn passes_on_the_mark_of_the_web() {
     let t = tempfile::tempdir().unwrap();
@@ -432,6 +453,9 @@ fn compress_reports_problems_and_goes_on() {
     }
     fs::write(t.path().join("one/locked.txt"), b"x").unwrap();
     fs::write(t.path().join("one/locked.big"), vec![1; 5_000_000]).unwrap();
+    #[cfg(target_os = "macos")]
+    let lock = |name: &str| macos::chmod("000", &t.path().join(name));
+    #[cfg(windows)]
     let lock = |name: &str| {
         OpenOptions::new()
             .read(true)
@@ -728,16 +752,23 @@ fn destination_that_accepts_folders_only() {
     let t = tempfile::tempdir().unwrap();
     let dest = t.path().join("dest");
     fs::create_dir(&dest).unwrap();
+    // Nobody may create files, in this folder only; as in the root of the system drive.
+    #[cfg(target_os = "macos")]
+    macos::run("chmod", &["+a", "everyone deny add_file"], &dest);
+    #[cfg(windows)]
     let icacls = |args: &[&str]| {
         let mut command = std::process::Command::new("icacls");
         let out = command.arg(&dest).args(args).output().unwrap();
         assert!(out.status.success(), "{out:?}");
     };
-    // Nobody may create files, in this folder only; as in the root of the system drive.
+    #[cfg(windows)]
     icacls(&["/deny", "*S-1-1-0:(WD)"]);
     let data = noise(2 << 20);
     let zip = zip_in(&t, &[("folder/big", &data), ("top", &data)]);
     let out = extract(&zip, &dest, None);
+    #[cfg(target_os = "macos")]
+    macos::run("chmod", &["-N"], &dest);
+    #[cfg(windows)]
     icacls(&["/remove:d", "*S-1-1-0"]);
     assert_eq!(out.errors.len(), 1, "{out:?}");
     assert_eq!(created(&out), [dest.join("folder")]);

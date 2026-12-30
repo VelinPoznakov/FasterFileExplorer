@@ -6,9 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
 use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, ZipWriter};
+use zip::{CompressionMethod, System, ZipWriter};
 
-#[cfg(windows)]
 mod writing;
 
 fn no_wake() -> Wake {
@@ -33,7 +32,10 @@ fn finish(handle: &OpHandle) -> OpOutcome {
 /// Archive in memory: names ending in '/' become folders.
 fn zip_bytes(items: &[(&str, &[u8])]) -> Vec<u8> {
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
-    let options = SimpleFileOptions::DEFAULT.compression_method(CompressionMethod::Deflated);
+    // As made on Windows, whatever the tests run on: there, backslashes separate folders.
+    let options = SimpleFileOptions::DEFAULT
+        .system(System::Dos)
+        .compression_method(CompressionMethod::Deflated);
     for (name, data) in items {
         // Unlike `add_directory`, this accepts any name.
         zip.start_file(*name, options).unwrap();
@@ -110,7 +112,9 @@ fn raw_zip(dir: &TempDir, items: &[(&[u8], Option<UnicodePath>)]) -> PathBuf {
     let path = dir.path().join("raw.zip");
     let mut zip = ZipWriter::new(File::create(&path).unwrap());
     for (name, unicode) in items {
-        let mut options = SimpleFileOptions::DEFAULT.into_full_options();
+        let mut options = SimpleFileOptions::DEFAULT
+            .system(System::Dos)
+            .into_full_options();
         if let Some((unicode, checked)) = unicode {
             let field = [&[1][..], &crc32(checked).to_le_bytes(), unicode.as_bytes()].concat();
             options.add_extra_field(0x7075, field, false).unwrap();
@@ -209,22 +213,4 @@ fn symlinks_are_listed_as_links() {
         .unwrap();
     zip.finish().unwrap();
     assert!(list(&path, "").unwrap()[0].is_link());
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn writing_is_refused() {
-    let t = tempfile::tempdir().unwrap();
-    let zip = zip_in(&t, &[("one", b"1")]);
-    let dest = t.path().join("dest");
-    let new = t.path().join("new.zip");
-    for handle in [
-        start_extract(zip.clone(), dest.clone(), None, no_wake()),
-        start_compress(vec![zip], new.clone(), no_wake()),
-    ] {
-        let out = finish(&handle);
-        assert_eq!((out.records.len(), out.errors.len()), (0, 1), "{out:?}");
-        assert!(out.errors[0].message.contains("not supported"), "{out:?}");
-    }
-    assert!(!dest.exists() && !new.exists());
 }

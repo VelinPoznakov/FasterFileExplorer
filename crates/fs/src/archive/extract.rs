@@ -1,24 +1,29 @@
-use super::index::{self, Index, Item};
+use super::folder::Folder;
+use super::index::{self, Index, Item, NEW_DIR_MODE};
 use super::job::Job;
 use super::output::{Unfinished, create_unique, is_disk_full, message};
 use super::plan::{self, Plan};
 use super::temporary::{self, Temporary};
 use crate::list;
-use fx_core::text::name_key;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
-use std::fs::{self, File, FileTimes, OpenOptions};
+use std::fs::{self, File, FileTimes};
 use std::io::{self, BufReader, Read, Write};
-use std::os::windows::ffi::OsStrExt;
-use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
+#[cfg(target_os = "macos")]
+use std::os::macos::fs::FileTimesExt;
+#[cfg(windows)]
+use std::os::windows::fs::FileTimesExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
-use windows::Win32::Storage::FileSystem::{
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES, GetDiskFreeSpaceExW,
-};
-use windows::core::PCWSTR;
 use zip::ZipReadOptions;
+
+#[cfg_attr(windows, path = "extract/windows.rs")]
+#[cfg_attr(target_os = "macos", path = "extract/macos.rs")]
+mod system;
+
+use system::Mark;
 
 const CHUNK: usize = 256 * 1024;
 /// Creating files costs more time than decompressing them, mostly because of virus scanners, and that runs in parallel.
@@ -32,10 +37,11 @@ pub(super) fn run(job: &Job, zip: &Path, dest_dir: &Path, entries: Option<&[Stri
     if index.metadata.has_duplicate_names() {
         job.error(zip, "The archive has several items of the same name; only the last one of each is extracted");
     }
-    let dest = list::verbatim(dest_dir);
-    temporary::clean_up(&dest);
+    if let Ok(dest) = Folder::open(dest_dir) {
+        temporary::clean_up(&dest);
+    }
     let existing = match list::read_all(dest_dir) {
-        Ok(entries) => entries.iter().map(|e| name_key(&e.name)).collect(),
+        Ok(entries) => entries.iter().map(|e| plan::key(&e.name)).collect(),
         Err(e) if e.kind() == io::ErrorKind::NotFound => HashSet::new(),
         Err(e) => return job.error(dest_dir, e.to_string()),
     };
@@ -56,7 +62,11 @@ pub(super) fn run(job: &Job, zip: &Path, dest_dir: &Path, entries: Option<&[Stri
     if let Some(created) = &created_dest {
         job.created(created.clone());
     }
-    if let Some(free) = free_space(&dest)
+    let dest = match Folder::open(dest_dir) {
+        Ok(dest) => dest,
+        Err(e) => return job.error(dest_dir, e.to_string()),
+    };
+    if let Some(free) = dest.free_space()
         && free < plan.bytes
     {
         let (need, free) = (
@@ -75,16 +85,11 @@ pub(super) fn run(job: &Job, zip: &Path, dest_dir: &Path, entries: Option<&[Stri
         index: &index,
         plan: &plan,
         dest: &dest,
-        mark: read_mark(zip),
+        mark: Mark::of(zip),
     };
     let (dirs, mut created) = run.create_dirs();
     created.extend(run.extract_files(&dirs));
-    // The times of folders change with every item created in them, so they come last, innermost first.
-    for (dir, path) in plan.dirs.iter().zip(&dirs).rev() {
-        if let (Some(item), Some(path)) = (dir.item, path) {
-            let _ = set_dir_times(path, &index.items[item]);
-        }
-    }
+    created.extend(run.complete_dirs(&dirs));
     if created_dest.is_none() {
         created.sort_by_key(|(order, _)| *order);
         for (_, name) in created {
@@ -98,9 +103,10 @@ pub(super) fn run(job: &Job, zip: &Path, dest_dir: &Path, entries: Option<&[Stri
 
 /// For error messages only: hostile names must not look like other places.
 fn shown(name: &str) -> String {
-    name.replace('/', "\\")
-        .trim_start_matches('\\')
-        .replace(':', "\u{A789}")
+    #[cfg(windows)]
+    let name = name.replace('/', "\\").replace(':', "\u{A789}");
+    name.trim_start_matches(std::path::MAIN_SEPARATOR)
+        .to_owned()
 }
 
 /// Create the destination with its parents. Returns the topmost folder that was missing.
@@ -123,36 +129,9 @@ fn create_dest(dest_dir: &Path) -> io::Result<Option<PathBuf>> {
     Ok(missing)
 }
 
-/// Bytes available to the user, if known.
-fn free_space(dir: &Path) -> Option<u64> {
-    let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
-    wide.extend([u16::from(b'\\'), 0]);
-    let mut free = 0;
-    // SAFETY: `wide` is NUL-terminated and `free` a valid out pointer.
-    unsafe { GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&mut free), None, None) }.ok()?;
-    Some(free)
-}
-
-/// Windows remembers in this alternate stream that a file comes from the internet and warns before running it. The
-/// content of a downloaded archive is just as suspicious as the archive.
-fn mark_path(file: &Path) -> PathBuf {
-    let mut path = list::verbatim(file).into_os_string();
-    path.push(":Zone.Identifier");
-    path.into()
-}
-
-fn read_mark(zip: &Path) -> Option<Vec<u8>> {
-    let mut mark = Vec::new();
-    File::open(mark_path(zip))
-        .ok()?
-        .take(64 * 1024)
-        .read_to_end(&mut mark)
-        .ok()?;
-    Some(mark)
-}
-
 fn system_time(ticks: u64) -> Option<SystemTime> {
-    // `SystemTime` cannot be made from ticks directly, but it counts from the same epoch on Windows.
+    // `SystemTime` cannot be made from ticks directly, but it counts from the same epoch on Windows, and elsewhere
+    // reaches far enough back.
     let epoch = SystemTime::UNIX_EPOCH - Duration::from_secs(11_644_473_600);
     let since = Duration::new(ticks / 10_000_000, (ticks % 10_000_000) as u32 * 100);
     if ticks == 0 {
@@ -162,23 +141,17 @@ fn system_time(ticks: u64) -> Option<SystemTime> {
     }
 }
 
-fn times(item: &Item) -> FileTimes {
+fn set_times(file: &File, item: &Item) {
     let mut times = FileTimes::new();
     if let Some(t) = system_time(item.modified) {
         times = times.set_modified(t);
     }
-    if let Some(t) = system_time(item.created) {
-        times = times.set_created(t);
+    let created = system_time(item.created);
+    let all = created.map_or(times, |t| times.set_created(t));
+    // Not every file system keeps the time of creation, which must not cost the other one.
+    if file.set_times(all).is_err() && created.is_some() {
+        let _ = file.set_times(times);
     }
-    times
-}
-
-fn set_dir_times(path: &Path, item: &Item) -> io::Result<()> {
-    OpenOptions::new()
-        .access_mode(FILE_WRITE_ATTRIBUTES.0)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
-        .open(path)?
-        .set_times(times(item))
 }
 
 struct Run<'a> {
@@ -186,16 +159,16 @@ struct Run<'a> {
     zip: &'a Path,
     index: &'a Index,
     plan: &'a Plan,
-    /// Verbatim.
-    dest: &'a Path,
-    mark: Option<Vec<u8>>,
+    dest: &'a Folder,
+    mark: Option<Mark>,
 }
 
 /// A new top-level item: position in the archive (for a stable order) and name.
 type Created = (usize, String);
 
 impl Run<'_> {
-    /// Verbatim paths of the planned folders (`None` = could not be created), and the top-level ones among them.
+    /// Paths of the planned folders within the destination (`None` = could not be created), and the top-level ones among
+    /// them.
     fn create_dirs(&self) -> (Vec<Option<PathBuf>>, Vec<Created>) {
         let mut paths: Vec<Option<PathBuf>> = Vec::with_capacity(self.plan.dirs.len());
         let mut created = Vec::new();
@@ -204,28 +177,39 @@ impl Run<'_> {
                 paths.resize(self.plan.dirs.len(), None);
                 break;
             }
+            let mode = dir
+                .item
+                .map_or(NEW_DIR_MODE, |item| self.index.items[item].dir_mode());
+            let create = |parent: &Folder, name: &OsStr| {
+                system::create_dir(parent, name, mode, self.mark.as_ref())
+            };
             let result = match dir.parent {
-                None => create_unique(self.dest, &dir.name, true, |p| fs::create_dir(p)).map(
-                    |(name, ())| {
-                        let path = list::child(self.dest, OsStr::new(&name));
+                None => create_unique(self.dest, &dir.name, true, |name| create(self.dest, name))
+                    .map(|(name, ())| {
+                        let path = PathBuf::from(&name);
                         created.push((i, name));
                         path
-                    },
-                ),
+                    }),
                 Some(parent) => {
                     // Without its parent there is nothing to do; that has been reported already.
                     let Some(parent) = &paths[parent] else {
                         paths.push(None);
                         continue;
                     };
-                    let path = list::child(parent, OsStr::new(&dir.name));
-                    match fs::create_dir(&path) {
-                        // Within our own new folder: names that only the file system considers equal.
-                        Err(e) if e.kind() != io::ErrorKind::AlreadyExists || !path.is_dir() => {
+                    let name = OsStr::new(&dir.name);
+                    self.dest
+                        .below(parent)
+                        .and_then(|folder| match create(&folder, name) {
+                            // Within our own new folder: names that only the file system considers equal.
                             Err(e)
-                        }
-                        _ => Ok(path),
-                    }
+                                if e.kind() == io::ErrorKind::AlreadyExists
+                                    && folder.holds_folder(name) =>
+                            {
+                                Ok(())
+                            }
+                            result => result,
+                        })
+                        .map(|()| list::child(parent, name))
                 }
             };
             paths.push(match result {
@@ -237,6 +221,27 @@ impl Run<'_> {
             });
         }
         (paths, created)
+    }
+
+    /// What had to wait until everything is in the folders: their times change with every item created in them. Innermost
+    /// first. Returns new top-level items.
+    fn complete_dirs(&self, dirs: &[Option<PathBuf>]) -> Vec<Created> {
+        #[cfg(target_os = "macos")]
+        let mut worker = Worker::new(self);
+        #[cfg_attr(windows, allow(unused_mut))]
+        let mut created = Vec::new();
+        for (dir, path) in self.plan.dirs.iter().zip(dirs).rev() {
+            if let (Some(item), Some(path)) = (dir.item, path)
+                && let Ok(folder) = self.dest.below(path)
+            {
+                #[cfg(target_os = "macos")]
+                created.extend(worker.complete_dir(&folder, path, item));
+                if let Ok(folder) = system::dir_handle(&folder) {
+                    set_times(&folder, &self.index.items[item]);
+                }
+            }
+        }
+        created
     }
 
     fn failed(&self, name: &str, e: &io::Error) {
@@ -254,27 +259,34 @@ impl Run<'_> {
         let next = AtomicUsize::new(0);
         let work = || {
             let mut created = Vec::new();
-            let mut worker = Worker {
-                run: self,
-                archive: None,
-                buffer: vec![0; CHUNK],
-            };
+            let mut worker = Worker::new(self);
             while self.job.go_on() {
                 let Some(&at) = order.get(next.fetch_add(1, Ordering::Relaxed)) else {
                     break;
                 };
                 let file = &files[at];
+                let below;
                 let dir = match file.parent {
                     None => self.dest,
-                    Some(parent) => match &dirs[parent] {
-                        Some(path) => path,
-                        None => continue,
-                    },
+                    Some(parent) => {
+                        let Some(path) = &dirs[parent] else {
+                            continue;
+                        };
+                        match self.dest.below(path) {
+                            Ok(folder) => {
+                                below = folder;
+                                &below
+                            }
+                            Err(e) => {
+                                self.failed(&self.index.items[file.item].name, &e);
+                                continue;
+                            }
+                        }
+                    }
                 };
-                if let Some(name) = worker.extract(dir, &file.name, file.item)
-                    && file.parent.is_none()
-                {
-                    created.push((dirs.len() + file.item, name));
+                let names = worker.extract_whole(dir, &file.name, file.item);
+                if file.parent.is_none() {
+                    created.extend(names.map(|name| (dirs.len() + file.item, name)));
                 }
             }
             created
@@ -338,11 +350,87 @@ struct Worker<'a> {
     /// Own handle, as threads must not share a file position.
     archive: Option<BufReader<File>>,
     buffer: Vec<u8>,
+    /// The companion of the item just extracted, if it has to become a file of its own.
+    #[cfg(target_os = "macos")]
+    unattached: Option<usize>,
 }
 
-impl Worker<'_> {
+impl<'a> Worker<'a> {
+    fn new(run: &'a Run<'a>) -> Self {
+        Self {
+            run,
+            archive: None,
+            buffer: vec![0; CHUNK],
+            #[cfg(target_os = "macos")]
+            unattached: None,
+        }
+    }
+
+    #[cfg(windows)]
+    fn extract_whole(
+        &mut self,
+        dir: &Folder,
+        name: &str,
+        item: usize,
+    ) -> impl Iterator<Item = String> + use<> {
+        self.extract(dir, name, item).into_iter()
+    }
+
+    /// The file, and its companion next to it if that could not become a part of it. The names of both.
+    #[cfg(target_os = "macos")]
+    fn extract_whole(
+        &mut self,
+        dir: &Folder,
+        name: &str,
+        item: usize,
+    ) -> impl Iterator<Item = String> + use<> {
+        let file = self.extract(dir, name, item);
+        let companion = self.unattached.take();
+        let companion = companion.and_then(|c| self.extract(dir, &format!("._{name}"), c));
+        file.into_iter().chain(companion)
+    }
+
+    /// Give the folder at `path` the attributes that the archive has for it. If that is not possible, they become a file
+    /// next to it.
+    #[cfg(target_os = "macos")]
+    fn complete_dir(&mut self, folder: &Folder, path: &Path, item: usize) -> Option<Created> {
+        if !self.run.job.go_on() {
+            return None;
+        }
+        self.attach_companion(item, folder.handle());
+        let companion = self.unattached.take()?;
+        let name = format!("._{}", path.file_name()?.to_str()?);
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let parent = self.run.dest.below(parent).ok()?;
+            self.extract(&parent, &name, companion);
+            return None;
+        }
+        let name = self.extract(self.run.dest, &name, companion)?;
+        Some((self.run.plan.dirs.len() + companion, name))
+    }
+
+    /// Leaves it in `unattached` if it is not what it seems to be, or something in it cannot be kept.
+    #[cfg(target_os = "macos")]
+    fn attach_companion(&mut self, item: usize, to: &File) {
+        let Some(&companion) = self.run.plan.companions.get(&item) else {
+            return;
+        };
+        let size = self.run.index.items[companion].size;
+        let mut data = Vec::new();
+        let read = open_item(self.run, &mut self.archive, companion).and_then(|source| {
+            let read = source.take(size + 1).read_to_end(&mut data);
+            read.map_err(|e| (e.to_string(), false))
+        });
+        if read.is_ok_and(|len| len as u64 == size) && super::apple_double::apply(&data, to).is_ok()
+        {
+            self.run.job.advance(size, "");
+        } else {
+            self.unattached = Some(companion);
+        }
+    }
+
     /// The name of the new file, or `None` after a failure (already reported) or cancellation.
-    fn extract(&mut self, dir: &Path, name: &str, item: usize) -> Option<String> {
+    fn extract(&mut self, dir: &Folder, name: &str, item: usize) -> Option<String> {
         let meta = &self.run.index.items[item];
         let mut done = 0;
         let result = self.try_extract(dir, name, item, &mut done);
@@ -365,34 +453,22 @@ impl Worker<'_> {
     /// An error comes with its text and whether the disk is full.
     fn try_extract(
         &mut self,
-        dir: &Path,
+        dir: &Folder,
         name: &str,
         item: usize,
         done: &mut u64,
     ) -> Result<Option<String>, (String, bool)> {
-        let Self {
-            run,
-            archive,
-            buffer,
-        } = self;
+        let run = self.run;
+        let buffer = &mut self.buffer;
         let meta = &run.index.items[item];
-        let zip_error = |e| (message(&e), false);
         let read_error = |e: io::Error| (e.to_string(), false);
         let write_error = |e: io::Error| (e.to_string(), is_disk_full(&e));
+        let mut source = open_item(run, &mut self.archive, item)?;
 
-        let archive = match archive {
-            Some(open) => open,
-            None => archive.insert(BufReader::with_capacity(
-                64 * 1024,
-                File::open(list::verbatim(run.zip)).map_err(read_error)?,
-            )),
-        };
-        let entry = run.index.metadata.entry(item).map_err(zip_error)?;
-        let mut source = entry
-            .with_reader(archive, ZipReadOptions::new())
-            .map_err(zip_error)?;
-
-        let output = Output::create(dir, name, meta.size).map_err(write_error)?;
+        let output = Output::create(dir, name, meta).map_err(write_error)?;
+        if let Some(mark) = &run.mark {
+            mark.begin(output.file()).map_err(write_error)?;
+        }
         let copied = (|| {
             loop {
                 let len = fill(&mut source, buffer).map_err(read_error)?;
@@ -423,15 +499,37 @@ impl Worker<'_> {
         if !copied? {
             return Ok(None);
         }
+        drop(source);
+        #[cfg(target_os = "macos")]
+        self.attach_companion(item, output.file());
         if let Some(mark) = &run.mark {
-            // Not possible on FAT, which is no reason to fail.
-            let _ = fs::write(mark_path(output.path()), mark);
+            mark.complete(&output.path());
         }
         output
-            .finish(dir, name, times(meta))
+            .finish(dir, name, meta)
             .map(Some)
             .map_err(write_error)
     }
+}
+
+/// An error comes with its text and whether the disk is full, as for `try_extract`.
+fn open_item<'a>(
+    run: &'a Run,
+    archive: &'a mut Option<BufReader<File>>,
+    item: usize,
+) -> Result<impl Read + 'a, (String, bool)> {
+    let zip_error = |e| (message(&e), false);
+    let archive = match archive {
+        Some(open) => open,
+        None => {
+            let file = File::open(list::verbatim(run.zip)).map_err(|e| (e.to_string(), false))?;
+            archive.insert(BufReader::with_capacity(64 * 1024, file))
+        }
+    };
+    let entry = run.index.metadata.entry(item).map_err(zip_error)?;
+    entry
+        .with_reader(archive, ZipReadOptions::new())
+        .map_err(zip_error)
 }
 
 /// From this size on a file has a temporary name until it is complete. Writing the smaller ones takes a few milliseconds,
@@ -439,66 +537,49 @@ impl Worker<'_> {
 const LARGE: u64 = 1024 * 1024;
 
 /// A file being extracted. It is removed if it is dropped before it is finished.
-enum Output {
+enum Output<'a> {
     /// Under its final name.
-    Small {
-        // Closed before it is possibly removed.
-        file: File,
-        unfinished: Unfinished,
-        name: String,
-    },
+    Small(Unfinished<'a>),
     Large(Temporary),
 }
 
-impl Output {
-    fn create(dir: &Path, name: &str, size: u64) -> io::Result<Self> {
-        if size >= LARGE {
+impl<'a> Output<'a> {
+    fn create(dir: &'a Folder, name: &str, item: &Item) -> io::Result<Self> {
+        let mode = item.file_mode();
+        if item.size >= LARGE {
             // In the folder where it is going to stay: renaming into another one takes 150 ms instead of 7 on NTFS while
             // eight threads are at it, and could leave the file with the permissions of the wrong folder.
-            return Temporary::create(dir).map(Self::Large);
+            return Temporary::create(dir, mode).map(Self::Large);
         }
-        let (name, file) = create_unique(dir, name, false, |p| {
-            OpenOptions::new().write(true).create_new(true).open(p)
-        })?;
-        let unfinished = Unfinished::new(&list::child(dir, OsStr::new(&name)));
-        Ok(Self::Small {
-            file,
-            unfinished,
-            name,
-        })
+        let (name, file) = create_unique(dir, name, false, |name| dir.create_file(name, mode))?;
+        Ok(Self::Small(Unfinished::new(dir, name, file)))
     }
 
     fn file(&self) -> &File {
         match self {
-            Self::Small { file, .. } => file,
+            Self::Small(unfinished) => &unfinished.file,
             Self::Large(temporary) => temporary.file(),
         }
     }
 
-    fn path(&self) -> &Path {
+    fn path(&self) -> Cow<'_, Path> {
         match self {
-            Self::Small { unfinished, .. } => &unfinished.path,
-            Self::Large(temporary) => temporary.path(),
+            Self::Small(unfinished) => unfinished.path().into(),
+            Self::Large(temporary) => temporary.path().into(),
         }
     }
 
     /// The content is complete. Returns the final name.
-    fn finish(self, dir: &Path, name: &str, times: FileTimes) -> io::Result<String> {
+    fn finish(self, dir: &Folder, name: &str, item: &Item) -> io::Result<String> {
         // After everything has been written, because that changes the time.
-        let _ = self.file().set_times(times);
+        set_times(self.file(), item);
         match self {
-            Self::Small {
-                mut unfinished,
-                name,
-                ..
-            } => {
-                unfinished.keep = true;
-                Ok(name)
-            }
+            Self::Small(unfinished) => Ok(unfinished.finish()),
             Self::Large(mut temporary) => {
-                let (name, ()) = create_unique(dir, name, false, |p| temporary.place(p))?;
+                let (name, ()) =
+                    create_unique(dir, name, false, |name| temporary.place(dir, name))?;
                 // Windows passes the creation time of a file just removed on to the next one of that name.
-                let _ = temporary.file().set_times(times);
+                set_times(temporary.file(), item);
                 Ok(name)
             }
         }
