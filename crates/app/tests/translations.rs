@@ -59,6 +59,7 @@ const NO_TEXT: &[&str] = &[
     "chrome/fonts",
     "chrome/icons.rs",
     "chrome/motion.rs",
+    "native/delegate.rs",
     "pictures.rs",
     "window/painter.rs",
 ];

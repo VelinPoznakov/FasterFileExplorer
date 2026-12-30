@@ -1,0 +1,5 @@
+"NSDesktopFolderUsageDescription" = "Faster File Explorer показва файловете на работния плот и ги променя само когато поискате.";
+"NSDocumentsFolderUsageDescription" = "Faster File Explorer показва документите ви и ги променя само когато поискате.";
+"NSDownloadsFolderUsageDescription" = "Faster File Explorer показва изтеглените ви файлове и ги променя само когато поискате.";
+"NSRemovableVolumesUsageDescription" = "Faster File Explorer показва файловете на това устройство и ги променя само когато поискате.";
+"NSNetworkVolumesUsageDescription" = "Faster File Explorer показва файловете на този сървър и ги променя само когато поискате.";

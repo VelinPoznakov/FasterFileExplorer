@@ -1,8 +1,24 @@
 //! What the program needs from macOS itself besides `fx_shell`, under the names of the Windows module.
+mod delegate;
+
+pub use delegate::{begin, set_busy, take_opened};
+
+use delegate::install;
+
 use eframe::egui::Color32;
+use eframe::{AppCreator, NativeOptions, UserEvent};
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::NSWorkspace;
 use objc2_foundation::NSLocale;
+use winit::event_loop::EventLoop;
+
+/// Like `eframe::run_native`, with an event loop of our own, because the delegate has to be ready before it runs.
+pub fn run(name: &str, options: NativeOptions, creator: AppCreator) -> eframe::Result {
+    let events = EventLoop::<UserEvent>::with_user_event().build()?;
+    install();
+    let mut app = eframe::create_native(name, options, creator, &events);
+    Ok(events.run_app(&mut app)?)
+}
 
 /// The title bar has the colours of the system.
 pub fn color_title_bar(_: isize, _: Color32, _: Color32, _: Color32) {}

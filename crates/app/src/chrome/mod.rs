@@ -44,6 +44,7 @@ pub use language::apply as set_language;
 pub(crate) use sidebar::drop_name;
 pub use startup::{
     before_exit, initial_locations, initial_second_panes, initial_selection, initial_tab,
+    open_in_new_tab,
 };
 pub use theme::Theme;
 // Also used by the file panes.
@@ -446,10 +447,15 @@ fn notice_changes(app: &mut App) {
     }
 }
 
+/// Something is going on that must not simply be cut off by closing the window.
+pub fn is_working(app: &App) -> bool {
+    crate::panes::working(app) > 0 || menu::busy(app)
+}
+
 /// Closing the window while files are being processed asks first.
 fn close_request(ctx: &egui::Context, app: &mut App) {
     if ctx.input(|i| i.viewport().close_requested())
-        && (crate::panes::working(app) > 0 || menu::busy(app))
+        && is_working(app)
         && !app.chrome.dialogs.close_confirmed
     {
         ctx.send_viewport_cmd(ViewportCommand::CancelClose);
