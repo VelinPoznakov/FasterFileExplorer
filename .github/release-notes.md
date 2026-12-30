@@ -36,6 +36,8 @@ It copies, moves, renames and deletes files, puts them into the Trash, undoes th
 - **It has been tested by programs on GitHub's Macs only, not yet by people in everyday use.** Please try it with files of which you have a backup
 - **macOS blocks it at the first start,** because it is not registered with Apple. If you want to run it anyway: try to open it once, then go to System Settings > Privacy & Security, scroll down and click "Open Anyway"
 - It does not update itself. New versions have to be downloaded by hand
+- Zip files made by the app leave out links between files and say so. Do not use them to pack Mac apps, which often contain such links
+- Not possible yet: emptying the Trash, ejecting drives, "Open with" and connecting to servers. Please use the Finder for these
 
 ## Please note
 This is a beta. Keep backups of important files.
