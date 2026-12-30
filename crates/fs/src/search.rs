@@ -147,7 +147,7 @@ impl Searcher<'_> {
                         tasks.push(Task::Folder(path.into()));
                     }
                 }
-                if !self.query.matches_meta(&entry) {
+                if !self.matches(&entry) {
                     continue;
                 }
                 if self.needles.is_empty() {
@@ -172,6 +172,17 @@ impl Searcher<'_> {
         if result.is_err() {
             self.inaccessible.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    fn matches(&self, entry: &Entry) -> bool {
+        #[cfg(target_os = "macos")]
+        if let Some(name) = crate::mac::composed(&entry.name) {
+            return self.query.matches_meta(&Entry {
+                name: name.into(),
+                ..entry.clone()
+            });
+        }
+        self.query.matches_meta(entry)
     }
 
     fn hit(&self, entry: Entry, hits: &mut Vec<Entry>) {

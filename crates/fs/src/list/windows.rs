@@ -12,7 +12,6 @@ use windows::Win32::Foundation::{
     ERROR_INVALID_LEVEL, ERROR_INVALID_NAME, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES,
     ERROR_NOT_SUPPORTED, FILETIME, HANDLE,
 };
-use windows::core::PCWSTR;
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_STANDARD_INFO,
@@ -20,6 +19,7 @@ use windows::Win32::Storage::FileSystem::{
     FileFullDirectoryInfo, FileStandardInfo, FindClose, FindExInfoBasic, FindExSearchNameMatch,
     FindFirstFileExW, FindNextFileW, GetFileInformationByHandleEx, WIN32_FIND_DATAW,
 };
+use windows::core::PCWSTR;
 
 /// Metadata of one item itself (links are not followed), with the exact on-disk name casing.
 /// Drive and share roots have no name of their own: their `name` is the path as given.

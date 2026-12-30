@@ -26,12 +26,12 @@ pub fn load_text(path: &Path, max_bytes: usize) -> io::Result<Option<TextPreview
 fn read_text(path: &Path, max_bytes: usize) -> io::Result<Option<TextPreview>> {
     // Before opening, because that alone may recall an offline file.
     if list::stat(path).is_ok_and(|e| e.is_cloud_only()) {
-        return Err(cloud_only());
+        return Err(read::cloud_only());
     }
     let file = read::open(path)?;
     // Again, because `path` may be a link.
     if read::is_cloud_only(&file)? {
-        return Err(cloud_only());
+        return Err(read::cloud_only());
     }
     let max = max_bytes.min(HARD_LIMIT);
     let mut bytes = Vec::new();
@@ -45,10 +45,6 @@ fn read_text(path: &Path, max_bytes: usize) -> io::Result<Option<TextPreview>> {
             encoding,
         }),
     )
-}
-
-fn cloud_only() -> io::Error {
-    io::Error::other("The file is available online only")
 }
 
 fn decode(bytes: &[u8], truncated: bool) -> Option<(String, &'static str)> {

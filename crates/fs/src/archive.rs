@@ -3,6 +3,8 @@
 mod compress;
 #[cfg(windows)]
 mod extract;
+// Parts of these two are only needed for writing.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 mod index;
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 mod job;

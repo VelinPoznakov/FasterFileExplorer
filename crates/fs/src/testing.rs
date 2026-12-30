@@ -25,3 +25,24 @@ pub(crate) fn junction(link: &Path, target: &Path) {
 pub(crate) fn junction(link: &Path, target: &Path) {
     std::os::unix::fs::symlink(target, link).unwrap();
 }
+
+/// Set the flag that hides an item in Finder.
+#[cfg(target_os = "macos")]
+pub(crate) fn hide(path: &Path) {
+    run("chflags", "hidden", path);
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn pipe(path: &Path) {
+    run("mkfifo", "-m600", path);
+}
+
+#[cfg(target_os = "macos")]
+fn run(program: &str, option: &str, path: &Path) {
+    let status = std::process::Command::new(program)
+        .arg(option)
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
