@@ -183,3 +183,39 @@ fn bench_archive() {
         });
     }
 }
+
+/// Many folders and files as on a drive with programs: what the tree costs compared with the plain sum.
+#[test]
+#[ignore = "benchmark"]
+fn bench_usage() {
+    use crate::usage;
+    let t = tempfile::tempdir().unwrap();
+    std::thread::scope(|scope| {
+        for a in 0..10 {
+            let root = t.path().join(format!("area {a}"));
+            scope.spawn(move || {
+                for b in 0..2000 {
+                    let dir = root.join(format!("project {}/part {b}", b % 40));
+                    fs::create_dir_all(&dir).unwrap();
+                    for c in 0..10 {
+                        let file = fs::File::create(dir.join(format!("file {c} of {b}.txt")));
+                        file.unwrap().set_len(c * b).unwrap();
+                    }
+                }
+            });
+        }
+    });
+    println!("tree with 200 000 files in 20 410 folders");
+    let cancel = CancelToken::new();
+    let plain = size::dir_size(t.path(), &cancel).unwrap();
+    let tree = usage::scan(t.path(), &usage::Progress::default(), &cancel).unwrap();
+    assert_eq!(tree.total(usage::ROOT), plain);
+    println!("memory of the tree: {} KB", tree.memory() / 1024);
+    // In turns, so that both see the same moods of the computer.
+    for _ in 0..3 {
+        best("size::dir_size", || size::dir_size(t.path(), &cancel));
+        best("usage::scan", || {
+            usage::scan(t.path(), &usage::Progress::default(), &cancel)
+        });
+    }
+}

@@ -53,6 +53,18 @@ pub fn count(n: u64) -> String {
     out
 }
 
+/// Part of a whole: "45%", "3.2%", "<0.1%". Digits that do not fit are cut off.
+pub fn share(part: u64, whole: u64) -> String {
+    let tenths = (u128::from(part) * 1000).checked_div(whole.into());
+    let point = decimal_separator();
+    match tenths.unwrap_or(0) {
+        0 if part == 0 || whole == 0 => "0%".into(),
+        0 => format!("<0{point}1%"),
+        t @ 1..100 => format!("{}{point}{}%", t / 10, t % 10),
+        t => format!("{}%", t / 10),
+    }
+}
+
 /// Remaining time: "5 seconds", "2 minutes", "1 hour 5 minutes".
 pub fn duration(secs: u64) -> String {
     let minutes_text = |n| trn(n, "{n} minute", "{n} minutes", &[]);
@@ -110,6 +122,23 @@ pub fn now_filetime() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shares() {
+        for (part, whole, text) in [
+            (0, 0, "0%"),
+            (0, 5, "0%"),
+            (1, 1000, "0.1%"),
+            (1, 1001, "<0.1%"),
+            (32, 1000, "3.2%"),
+            (99_999, 1_000_000, "9.9%"),
+            (1, 10, "10%"),
+            (999, 1000, "99%"),
+            (u64::MAX, u64::MAX, "100%"),
+        ] {
+            assert_eq!(share(part, whole), text, "{part} of {whole}");
+        }
+    }
 
     /// Expected values were produced by StrFormatByteSizeEx (truncating), which Explorer itself uses.
     #[test]
