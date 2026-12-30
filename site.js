@@ -21,7 +21,6 @@ fetch(`https://api.github.com/repos/${REPO}/releases?per_page=10`)
       p.textContent = `Version ${release.tag_name.replace(/^v/, '')}. Free and open source, for Windows 11 (64-bit, ${size(windows)})`
         + (mac ? ` and macOS 14 or newer (${size(mac)}).` : '.');
     });
-    $('[data-status]').remove();
   })
   .catch(() => { /* Offline or rate limited: the links to GitHub still work. */ });
 
