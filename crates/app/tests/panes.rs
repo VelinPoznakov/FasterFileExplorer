@@ -262,17 +262,20 @@ fn filter() {
     let mut t = T::open(dir.path());
     t.click("photo.jpg", NONE);
     t.act(Action::SetFilter("REP".into()));
-    assert_eq!(t.names(), ["Report 2.doc", "report.txt"]);
+    // At once, unless the folder happens to be read again at this moment.
+    t.wait("filter", |a| {
+        names(a.pane()) == ["Report 2.doc", "report.txt"]
+    });
     assert!(
         t.selected().is_empty(),
         "items that are filtered out are not selected"
     );
     t.act(Action::SetFilter("*.jpg".into()));
-    assert_eq!(t.names(), ["photo.jpg"]);
+    t.wait("pattern", |a| names(a.pane()) == ["photo.jpg"]);
     t.act(Action::SetFilter("nothing".into()));
-    assert!(t.names().is_empty());
+    t.wait("nothing", |a| names(a.pane()).is_empty());
     t.act(Action::SetFilter(String::new()));
-    assert_eq!(t.names().len(), 3);
+    t.wait("everything", |a| names(a.pane()).len() == 3);
 }
 
 #[test]
