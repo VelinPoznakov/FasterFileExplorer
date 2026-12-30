@@ -5,9 +5,9 @@ Faster File Explorer is a native desktop file manager for Windows 11 and macOS, 
 **Mac:** download `FasterFileExplorer-macos.zip`, open it and move the app to your Applications folder. Please read "On a Mac" below before you start it.
 
 ## Faster
-- **Searching a whole drive takes less than a second on Windows.** On our test PC, a search through a drive with a million visible files and folders took 0.13 seconds instead of 7
-- **Folder sizes are there at once.** Adding up a folder with 1.5 million files took 0.13 seconds instead of 17
-- For this the app keeps a list of the names, sizes and dates of all files on the drives inside your PC. It is made in the background some time after the first start, takes about 100 MB for a million files, stays on your PC and is checked against Windows' own list of changes at every search. You can switch it off and delete it in the settings
+- **Searching a whole drive takes less than a second on Windows.** On our test PC, a search through a drive with a million visible files and folders took about 0.1 seconds instead of 5 to 7
+- **Folder sizes are there at once.** Adding up a folder with 1.5 million files took about 0.1 seconds instead of 6 to 8
+- For this the app keeps a list of the names, sizes and dates of all files on the drives inside your PC. It is made in the background after the first start, which takes a minute or two, needs about 100 MB for a million files, stays on your PC and is checked against Windows' own list of changes at every search. If very much has changed while the app was closed, it is made anew. Until it is ready, searches are as fast as before. You can switch it off and delete it in the settings
 - Very large files copy faster while Windows is still busy with an earlier copy
 - Small previews of photos from cameras and phones need only the beginning of each file, which helps most on USB sticks and network drives
 
