@@ -379,6 +379,7 @@ fn the_table_matches_the_program() {
     let mut all = sources("app");
     all.extend(sources("core"));
     all.extend(sources("update"));
+    all.extend(sources("shell"));
     let keys = keys(&all);
     assert!(keys.len() > 400, "the scan finds only {} texts", keys.len());
     let mut bad = Vec::new();

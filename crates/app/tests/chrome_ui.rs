@@ -1777,6 +1777,11 @@ fn the_address_bar_has_the_names_of_the_drives() {
     wait_ui(&mut ui, "name of the drive", |ui| {
         named(ui, Role::TreeItem) == 1 && named(ui, Role::Link) == 1
     });
+    // The tab of the drive itself has its name, too.
+    let root = format!("{letter}\\");
+    push(&mut ui, Action::Navigate(Location::Folder(root.into())));
+    wait_ui(&mut ui, "name of the tab", |ui| named(ui, Role::Tab) == 1);
+    push(&mut ui, Action::Back);
     // To be typed, it is still the path.
     push(&mut ui, Action::FocusAddress);
     let field = ui.get_by_role(Role::TextInput).value().unwrap_or_default();

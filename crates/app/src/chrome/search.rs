@@ -196,7 +196,8 @@ pub fn show(ui: &mut Ui, app: &mut App, rect: Rect) {
     );
     let hint = match &loc {
         Location::Folder(_) | Location::Archive { .. } => {
-            trf("Search {folder}", &[("folder", &loc.title())])
+            let name = app.chrome.places.name_of(&loc);
+            trf("Search {folder}", &[("folder", &name)])
         }
         Location::Search { .. } => tr("Search").into(),
         Location::RecycleBin => tr("Filter Recycle Bin").into(),
