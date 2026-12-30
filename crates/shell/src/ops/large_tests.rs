@@ -346,7 +346,11 @@ fn a_source_that_shrinks_or_grows_is_not_taken_for_complete() {
             .custom_flags(FILE_FLAG_OVERLAPPED.0)
             .open(&from)
             .unwrap();
-        let target = soon(|| Target::create(&to, false, source.size));
+        let target = soon(|| {
+            // A busy drive may count as too slow for a while.
+            *SLOW.lock() = None;
+            Target::create(&to, false, source.size)
+        });
         let writer = OpenOptions::new().write(true).open(&from).unwrap();
         writer.set_len((size as i64 + change) as u64).unwrap();
         let counted = AtomicU64::new(0);
@@ -404,11 +408,10 @@ fn cancelling_is_quick_and_leaves_nothing() {
     }
 }
 
-/// A virus scanner may have a file open for a moment, and a busy drive may count as too slow for a while.
+/// A virus scanner may have a file open for a moment.
 fn soon<T>(mut open: impl FnMut() -> Result<T, Stop>) -> T {
     let start = Instant::now();
     loop {
-        *SLOW.lock() = None;
         match open() {
             Ok(done) => return done,
             Err(e) => assert!(start.elapsed() < Duration::from_secs(10), "{e:?}"),

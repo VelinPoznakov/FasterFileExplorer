@@ -645,16 +645,45 @@ fn rename(file: &File, to: &Path, replace: bool) -> windows::core::Result<()> {
 }
 
 fn rename_new(file: &File, to: &Path) -> Step {
-    rename(file, to, false).map_err(|e| match e.into() {
-        // An existing folder of that name is reported as denied access.
-        Trouble::Denied if std::fs::symlink_metadata(to).is_ok() => Trouble::Exists,
-        other => other,
+    once_deleted(to, || {
+        rename(file, to, false).map_err(|e| match e.into() {
+            // An existing folder of that name is reported as denied access.
+            Trouble::Denied if std::fs::symlink_metadata(to).is_ok() => Trouble::Exists,
+            other => other,
+        })
     })
+}
+
+/// While another program is deleting the item `path`, all access is denied, even a look at it. That is over in a moment,
+/// and no matter of rights: those would allow the look. So `work` is tried again then.
+fn once_deleted<T>(path: &Path, work: impl Fn() -> Result<T, Trouble>) -> Result<T, Trouble> {
+    /// Some programs keep such a file open.
+    const LONG: Duration = Duration::from_secs(2);
+    let start = Instant::now();
+    let mut was_gone = false;
+    loop {
+        let result = work();
+        if !matches!(result, Err(Trouble::Denied)) || start.elapsed() > LONG {
+            return result;
+        }
+        match open(path, FILE_READ_ATTRIBUTES.0, FILE_FLAG_OPEN_REPARSE_POINT.0) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // Just now, perhaps.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !was_gone => was_gone = true,
+            _ => return result,
+        }
+    }
 }
 
 /// Opens the file that is to be replaced and makes sure that it is the one the user was asked about, unchanged. Nobody can
 /// write to it as long as it is held. `None` = it is gone.
 fn hold_target(to: &Path, shown: &Facts) -> Result<Option<File>, Trouble> {
+    once_deleted(to, || hold_target_now(to, shown))
+}
+
+fn hold_target_now(to: &Path, shown: &Facts) -> Result<Option<File>, Trouble> {
     let opened = OpenOptions::new()
         .access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0)
         .share_mode(1 | 4)
@@ -684,6 +713,10 @@ pub fn asked_again(there: &mut Facts, before: Option<&Facts>) {
 
 /// Atomically puts `file` in the place of the file at `to`, provided that this is still the one that was shown.
 fn put_over(file: &File, from: &Path, to: &Path, shown: &Facts) -> Step {
+    once_deleted(to, || put_over_now(file, from, to, shown))
+}
+
+fn put_over_now(file: &File, from: &Path, to: &Path, shown: &Facts) -> Step {
     // Two of our own threads must not both find the target unchanged and then replace it one after the other.
     static PLACING: [Mutex<()>; 16] = [const { Mutex::new(()) }; 16];
     let _alone = PLACING[usize::from(shown.id.item.iter().fold(0, |a, b| a ^ b) % 16)].lock();
@@ -875,7 +908,11 @@ impl Temporary {
     /// In the place of the file that was shown. `keep_identity`: with its creation time and permissions.
     pub fn place_over(mut self, to: &Path, shown: &Facts, keep_identity: bool) -> Step {
         if keep_identity && !shown.is_link && std::fs::symlink_metadata(to).is_ok() {
-            disk::inherit_identity(&self.path, to)?;
+            // It may be gone by now, and then there is nothing to be handed over.
+            once_deleted(to, || match disk::inherit_identity(&self.path, to) {
+                Err(_) if is_gone(to) => Ok(()),
+                other => other,
+            })?;
         }
         put_over(&self.file, &self.path, to, shown)?;
         self.placed = true;

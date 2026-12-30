@@ -2,8 +2,8 @@
 use super::fidelity::{sddl, tool};
 use super::safety_tests::{WAYS, transfer, wait_for_an_odd_second};
 use super::tests::{
-    HARD_LINKS, LINKS, PATIENCE, RIGHTS, STREAMS, copy, missing, mv, names, quiet, read, run, temp,
-    write,
+    HARD_LINKS, LINKS, PATIENCE, RIGHTS, STREAMS, copy, elsewhere, missing, mv, names, quiet, read,
+    run, temp, write,
 };
 use super::transfer_tests::answered;
 use super::*;
@@ -418,6 +418,36 @@ fn harmless_changes_of_a_target_are_asked_about_once() {
     }
 }
 
+/// Another program is just deleting the file. Until it has finished the system denies all access, even to look at it.
+#[test]
+fn a_target_that_is_being_deleted_is_waited_for() {
+    use windows::Win32::Storage::FileSystem::*;
+    for (moving, far) in WAYS {
+        let (_t, d) = temp();
+        let source = write(&d.join("s/f"), "new");
+        let target = write(&d.join("t/f"), "old");
+        std::thread::sleep(Duration::from_millis(100));
+        let (out, _) = answered(transfer(moving, &[&source], &d.join("t")), far, |_| {
+            let file = disk::open(&target, DELETE.0, 0).unwrap();
+            let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+            // SAFETY: structure and size match the class.
+            unsafe {
+                let size = size_of_val(&info) as u32;
+                let info = (&raw const info).cast();
+                SetFileInformationByHandle(disk::handle(&file), FileDispositionInfo, info, size)
+            }
+            .unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                drop(file);
+            });
+            Resolution::Replace
+        });
+        let what = format!("moving {moving} far {far}: {out:?}");
+        assert!(out.errors.is_empty() && read(&target) == "new", "{what}");
+    }
+}
+
 /// Before the originals go the names of the copies must be on the disk. If that cannot be had, the originals stay.
 #[test]
 fn originals_stay_if_the_names_of_the_copies_may_not_last() {
@@ -539,12 +569,13 @@ fn a_file_put_in_the_place_of_a_new_one_is_noticed() {
 /// Comparing large files takes long. It must not look as if nothing happened, and can be cancelled.
 #[test]
 fn comparing_shows_its_progress_and_can_be_cancelled() {
+    let size: u64 = if elsewhere() { 60 << 20 } else { 400 << 20 };
     for cancel in [false, true] {
         let (_t, d) = temp();
         let (file, into) = (d.join("s/f"), d.join("t"));
         fs::create_dir(d.join("s")).unwrap();
         fs::create_dir(&into).unwrap();
-        fs::write(&file, vec![3; 400 << 20]).unwrap();
+        fs::write(&file, vec![3; size as usize]).unwrap();
         // Only by comparing can it be told whether the original is still the same.
         let server = Server {
             ahead: 0,
@@ -575,7 +606,6 @@ fn comparing_shows_its_progress_and_can_be_cancelled() {
             }
         };
         seen.dedup();
-        let size = 400 << 20;
         let halfway = |p: &(u64, u64, bool)| p.0 > 0 && p.0 < p.1 && p.1 == size && p.2;
         assert!(seen.iter().any(halfway), "{seen:?}");
         assert_eq!((file.exists(), out.aborted), (cancel, cancel), "{out:?}");
