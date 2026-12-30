@@ -404,10 +404,11 @@ fn cancelling_is_quick_and_leaves_nothing() {
     }
 }
 
-/// A virus scanner may have a file open for a moment.
+/// A virus scanner may have a file open for a moment, and a busy drive may count as too slow for a while.
 fn soon<T>(mut open: impl FnMut() -> Result<T, Stop>) -> T {
     let start = Instant::now();
     loop {
+        *SLOW.lock() = None;
         match open() {
             Ok(done) => return done,
             Err(e) => assert!(start.elapsed() < Duration::from_secs(10), "{e:?}"),

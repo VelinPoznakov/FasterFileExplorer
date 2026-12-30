@@ -1277,8 +1277,9 @@ mod tests {
         fs::write(&b, "changed").unwrap();
         assert_eq!(relocate(&a, &fa.id, &b, Some(&fb)), Err(Trouble::Exists));
         assert!(delete_unchanged(&b, &fb, || Ok(true)).is_err() && b.exists());
-        // Changed, whatever the date says, if the drive can tell.
+        // Changed, whatever the date says, if the drive can tell. Not within the same step of the clock.
         let old = facts(&b, false).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
         disk::set_attributes(&b, 0x21).unwrap();
         if old.changed != 0 {
             let asked = relocate(&a, &fa.id, &b, Some(&old));
