@@ -29,8 +29,8 @@ if ($code -ne 0) {
                 $skip += '--skip', $name
                 if ($IsMacOS) {
                     foreach ($program in $programs) {
-                        $trace = lldb --batch -o run -k 'bt 25' -k quit -- $program --exact $name --test-threads=1 2>&1 | ForEach-Object { "$_" }
-                        $text += $trace | Where-Object { $_ -match 'stop reason|frame #|error:' } | Select-Object -First 30
+                        $trace = lldb --batch -o run -k 'bt 14' -k quit -- $program --exact $name --test-threads=1 2>&1 | ForEach-Object { "$_" }
+                        $text += $trace | Where-Object { $_ -match 'stop reason|frame #|error:' } | Select-Object -Unique -First 18
                     }
                 }
             }

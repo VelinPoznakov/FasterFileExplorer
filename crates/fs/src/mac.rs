@@ -61,7 +61,8 @@ impl Object {
     /// # Safety
     /// The caller passes on its ownership of a valid object.
     unsafe fn new(raw: CFTypeRef) -> Option<Self> {
-        (!raw.is_null()).then_some(Self(raw))
+        // Not `then_some`: that would make the object first, and drop, that is release, it if the pointer is null.
+        (!raw.is_null()).then(|| Self(raw))
     }
     pub(crate) fn raw(&self) -> CFTypeRef {
         self.0
