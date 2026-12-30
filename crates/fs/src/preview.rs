@@ -1,10 +1,8 @@
 use crate::list;
+use crate::read;
 use crate::text::{self, Bom};
-use std::fs::OpenOptions;
 use std::io::{self, Read};
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
-use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_NO_RECALL;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextPreview {
@@ -22,17 +20,18 @@ const HARD_LIMIT: usize = 256 * 1024 * 1024;
 /// Line ends are normalised to `\n`; control characters other than tabs become U+FFFD. Files which are only in the cloud
 /// give an error instead of being downloaded.
 pub fn load_text(path: &Path, max_bytes: usize) -> io::Result<Option<TextPreview>> {
+    read::without_downloads(|| read_text(path, max_bytes))
+}
+
+fn read_text(path: &Path, max_bytes: usize) -> io::Result<Option<TextPreview>> {
     // Before opening, because that alone may recall an offline file.
     if list::stat(path).is_ok_and(|e| e.is_cloud_only()) {
-        return Err(cloud_only());
+        return Err(read::cloud_only());
     }
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(FILE_FLAG_OPEN_NO_RECALL.0)
-        .open(list::verbatim(path))?;
+    let file = read::open(path)?;
     // Again, because `path` may be a link.
-    if is_cloud_only(file.metadata()?.file_attributes()) {
-        return Err(cloud_only());
+    if read::is_cloud_only(&file)? {
+        return Err(read::cloud_only());
     }
     let max = max_bytes.min(HARD_LIMIT);
     let mut bytes = Vec::new();
@@ -46,14 +45,6 @@ pub fn load_text(path: &Path, max_bytes: usize) -> io::Result<Option<TextPreview
             encoding,
         }),
     )
-}
-
-fn is_cloud_only(attrs: u32) -> bool {
-    fx_core::Entry::new("".as_ref(), attrs, 0, 0, 0).is_cloud_only()
-}
-
-fn cloud_only() -> io::Error {
-    io::Error::other("The file is available online only")
 }
 
 fn decode(bytes: &[u8], truncated: bool) -> Option<(String, &'static str)> {
@@ -227,7 +218,7 @@ mod tests {
         assert_eq!(load(b"MZ\x90\0\x03", 100), None);
         assert_eq!(load(&[0x89, 1, 2, 3, 0xFE, 5, 6], 100), None);
         assert_eq!(
-            load_text(Path::new(r"C:\surely\not\here.txt"), 10)
+            load_text(Path::new("/surely/not/here.txt"), 10)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::NotFound

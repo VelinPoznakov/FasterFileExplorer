@@ -1,8 +1,8 @@
 use super::index::{self, Index, Item};
 use super::job::Job;
+use super::output::{Unfinished, create_unique, is_disk_full, message};
 use super::plan::{self, Plan};
 use super::temporary::{self, Temporary};
-use super::{Unfinished, create_unique, is_disk_full, message};
 use crate::list;
 use fx_core::text::name_key;
 use std::collections::{HashMap, HashSet, VecDeque};

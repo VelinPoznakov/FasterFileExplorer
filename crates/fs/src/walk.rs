@@ -1,5 +1,6 @@
 //! Parallel processing of a growing set of tasks (folders to visit, files to read) on private threads. The global rayon
 //! pool is deliberately not used: blocking disk or network calls there would stall every other user of it.
+use crate::read::without_downloads;
 use parking_lot::{Condvar, Mutex};
 use std::thread::Scope;
 use std::time::Duration;
@@ -78,8 +79,10 @@ impl<V: Visitor> Pool<'_, V> {
         let mut local = self.visitor.local();
         while let Some(task) = self.next(&mut local) {
             let _running = Running(self);
-            self.visitor
-                .run(task, &mut local, &mut |tasks| self.push(scope, tasks));
+            without_downloads(|| {
+                self.visitor
+                    .run(task, &mut local, &mut |tasks| self.push(scope, tasks));
+            });
         }
         self.visitor.flush(&mut local);
     }
@@ -142,6 +145,7 @@ impl<V: Visitor> Pool<'_, V> {
 
 /// Helpers use idle processor time only, so that a search or a size calculation over a whole drive does not slow down
 /// whatever else is running. The calling thread keeps its priority, so the walk always makes progress.
+#[cfg(windows)]
 fn yield_to_other_programs() {
     use windows::Win32::System::Threading::{
         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
@@ -149,6 +153,9 @@ fn yield_to_other_programs() {
     // SAFETY: the pseudo handle of the current thread is always valid.
     let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
 }
+
+#[cfg(target_os = "macos")]
+use crate::mac::yield_to_other_programs;
 
 #[cfg(test)]
 mod tests {

@@ -1223,6 +1223,7 @@ version = "0.2.0"
 dependencies = [
  "crossbeam-channel",
  "fx_core",
+ "libc",
  "memchr",
  "parking_lot 0.13.0",
  "rayon",

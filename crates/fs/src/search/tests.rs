@@ -59,6 +59,7 @@ fn write(path: PathBuf, content: impl AsRef<[u8]>) {
     fs::write(path, content).unwrap();
 }
 
+#[cfg(windows)]
 fn attrib(path: &Path, flags: &str) {
     let ok = std::process::Command::new("attrib")
         .args(flags.split(' '))
@@ -123,6 +124,7 @@ fn finds_content() {
     assert_eq!(find(r, "content:quick -ext:log").len(), 7);
 }
 
+#[cfg(windows)]
 #[test]
 fn hidden_and_system_items() {
     let t = tempfile::tempdir().unwrap();
@@ -186,7 +188,7 @@ fn overlapping_roots_give_no_duplicates() {
     write(r.join("A/hit2"), "");
     write(r.join("hit3"), "");
     let mut with_sep = r.as_os_str().to_owned();
-    with_sep.push("\\");
+    with_sep.push(std::path::MAIN_SEPARATOR_STR);
     let roots = [
         r.join("a"),
         r.to_path_buf(),
@@ -231,6 +233,8 @@ fn limit_is_exact() {
     }
 }
 
+/// macOS has no paths of more than 1024 bytes.
+#[cfg(windows)]
 #[test]
 fn deep_trees_and_long_paths() {
     let t = tempfile::tempdir().unwrap();
@@ -295,4 +299,48 @@ fn cancels_a_running_content_search_quickly() {
     });
     // Much more than the 50 ms aimed at, because test machines are busy.
     assert!(stopped < Duration::from_millis(400), "{stopped:?}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn hidden_items() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    for d in ["plain", ".dot", "flagged"] {
+        write(r.join(d).join("hit.txt"), "");
+    }
+    crate::testing::hide(&r.join("flagged"));
+    let shown = SearchOptions {
+        include_hidden: false,
+        ..ALL
+    };
+    assert_eq!(
+        find_with(r, &[r.to_path_buf()], "hit", shown).0,
+        ["plain/hit.txt"]
+    );
+    assert_eq!(find(r, "hit").len(), 3);
+    assert_eq!(find_with(r, &[r.join(".dot")], "hit", shown).0.len(), 1);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn accents_are_found_however_they_are_stored() {
+    let t = tempfile::tempdir().unwrap();
+    let names = ["Cafe\u{301}.txt", "Чаи\u{306}.txt", "\u{E9}t\u{E9}.txt"];
+    for name in names {
+        write(t.path().join(name), "");
+    }
+    assert_eq!(find(t.path(), "caf\u{E9}"), [names[0]]);
+    assert_eq!(find(t.path(), "ча\u{439}"), [names[1]]);
+    assert_eq!(find(t.path(), "\u{E9}t\u{E9}"), [names[2]]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn devices_and_pipes_do_not_block_a_content_search() {
+    let t = tempfile::tempdir().unwrap();
+    crate::testing::pipe(&t.path().join("pipe"));
+    write(t.path().join("file"), "needle");
+    std::os::unix::fs::symlink("/dev/zero", t.path().join("zero")).unwrap();
+    assert_eq!(find(t.path(), "content:needle"), ["file"]);
 }

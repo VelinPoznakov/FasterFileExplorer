@@ -1,4 +1,17 @@
-//! Deterministic pseudo-random numbers for the randomised tests.
+//! Deterministic pseudo-random numbers for the randomised tests, and paths for all of them.
+use std::path::PathBuf;
+
+/// Tests write paths as on Windows. On other systems `C:\d\x` becomes `/c/d/x`.
+pub fn path(windows: &str) -> PathBuf {
+    if cfg!(windows) {
+        return windows.into();
+    }
+    let path = windows.replace('\\', "/");
+    match path.split_once(':') {
+        Some((drive, rest)) => format!("/{}{rest}", drive.to_lowercase()).into(),
+        None => path.into(),
+    }
+}
 
 pub struct Rng(u64);
 

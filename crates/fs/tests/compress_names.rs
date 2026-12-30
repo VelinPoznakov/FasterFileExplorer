@@ -1,4 +1,5 @@
 //! Two different files must both get into the archive, however similar their names are.
+#![cfg(windows)]
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::sync::Arc;
