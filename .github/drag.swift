@@ -84,16 +84,24 @@ func find(_ element: AXUIElement, _ name: String) -> CGRect? {
     return nil
 }
 
-func mouse(_ kind: CGEventType, _ at: CGPoint) {
+func mouse(_ kind: CGEventType, _ at: CGPoint, _ pause: Double = 0.03) {
     CGEvent(mouseEventSource: nil, mouseType: kind, mouseCursorPosition: at, mouseButton: .left)!.post(tap: .cghidEventTap)
-    pass(0.03)
+    Thread.sleep(forTimeInterval: pause)
 }
 
+/// The mouse has a thread of its own: while files are dragged out of the box, the system does not return to this program.
 func drag(from: CGPoint, to: CGPoint) {
-    mouse(.mouseMoved, from)
-    pass(0.3)
-    mouse(.leftMouseDown, from)
-    pass(0.2)
+    let done = DispatchSemaphore(value: 0)
+    Thread.detachNewThread {
+        move(from: from, to: to)
+        done.signal()
+    }
+    wait("end of the movement", 60) { done.wait(timeout: .now()) == .success ? () : nil }
+}
+
+func move(from: CGPoint, to: CGPoint) {
+    mouse(.mouseMoved, from, 0.3)
+    mouse(.leftMouseDown, from, 0.2)
     for step in 1...40 {
         let part = Double(step) / 40
         mouse(.leftMouseDragged, CGPoint(x: from.x + (to.x - from.x) * part, y: from.y + (to.y - from.y) * part))
@@ -102,6 +110,10 @@ func drag(from: CGPoint, to: CGPoint) {
     for _ in 0..<20 { mouse(.leftMouseDragged, to) }
     mouse(.leftMouseUp, to)
 }
+
+/// What is told if the system never comes back.
+var stage = "start"
+DispatchQueue.global().asyncAfter(deadline: .now() + 180) { stop("nothing happens any more: \(stage)") }
 
 if !AXIsProcessTrusted() { stop("not allowed to look at other programs") }
 let app = NSApplication.shared
@@ -131,12 +143,14 @@ panel.orderFrontRegardless()
 pass(1)
 let center = CGPoint(x: place.midX, y: place.midY)
 
+stage = "drag out"
 let row = wait(item) { find(window, item) }
 let start = CGPoint(x: row.minX + 60, y: row.midY)
 drag(from: start, to: center)
 wait("file from the program, which shows \(item) at \(row)") { box.received == [item] ? () : nil }
 if !FileManager.default.fileExists(atPath: folder.appendingPathComponent(item).path) { stop("\(item) is gone") }
 
+stage = "drag in"
 // The program must have noticed that the button is up again: this one goes into its free space.
 drag(from: center, to: CGPoint(x: start.x + 60, y: whole.maxY - 120))
 let there = folder.appendingPathComponent(foreign.lastPathComponent)

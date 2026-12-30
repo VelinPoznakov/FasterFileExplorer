@@ -268,10 +268,7 @@ mod tests {
             zip: "/a/x.zip".into(),
             inner: "in".into(),
         };
-        assert_eq!(
-            labels(archive.clone()),
-            ["This PC", "/", "a", "x.zip", "in"]
-        );
+        assert_eq!(labels(archive.clone()), [computer, "/", "a", "x.zip", "in"]);
         assert_eq!(
             folder("/a/x.zip/in").resolve_archive(&|p| p == Path::new("/a/x.zip")),
             archive
