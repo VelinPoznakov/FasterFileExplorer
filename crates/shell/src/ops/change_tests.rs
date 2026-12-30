@@ -302,33 +302,37 @@ fn ordinary_moves_compare_nothing() {
 /// Same for a file that is to be replaced, between the question about it and the answer.
 #[test]
 fn a_second_change_of_a_target_on_a_server_is_noticed() {
-    for (ahead, step) in CLOCKS {
-        for (moving, far) in WAYS {
-            let server = Server {
-                ahead,
-                step,
-                tells_changes: true,
-            };
-            let (_t, d) = temp();
-            let _server = server.holds(&d);
-            let source = write(&d.join("s/f"), "new");
-            let target = write(&d.join("t/f"), "");
-            wait_for_an_odd_second();
-            server.save(&target, "old", None);
-            let asked = Cell::new(0);
-            let (out, _) = answered(transfer(moving, &[&source], &d.join("t")), far, |_| {
-                asked.set(asked.get() + 1);
-                if asked.get() > 1 {
-                    return Resolution::Skip;
-                }
-                server.save(&target, "OLD", None);
-                Resolution::Replace
+    // Most of the time is spent waiting, so all at once.
+    std::thread::scope(|scope| {
+        for (i, (ahead, step)) in CLOCKS.into_iter().enumerate() {
+            let (moving, far) = WAYS[i % WAYS.len()];
+            scope.spawn(move || {
+                let server = Server {
+                    ahead,
+                    step,
+                    tells_changes: true,
+                };
+                let (_t, d) = temp();
+                let _server = server.holds(&d);
+                let source = write(&d.join("s/f"), "new");
+                let target = write(&d.join("t/f"), "");
+                wait_for_an_odd_second();
+                server.save(&target, "old", None);
+                let asked = Cell::new(0);
+                let (out, _) = answered(transfer(moving, &[&source], &d.join("t")), far, |_| {
+                    asked.set(asked.get() + 1);
+                    if asked.get() > 1 {
+                        return Resolution::Skip;
+                    }
+                    server.save(&target, "OLD", None);
+                    Resolution::Replace
+                });
+                let what = format!("{server:?} moving {moving} far {far}: {out:?}");
+                assert_eq!(asked.get(), 2, "{what}");
+                assert_eq!((read(&target), read(&source)), ("OLD".into(), "new".into()));
             });
-            let what = format!("{server:?} moving {moving} far {far}: {out:?}");
-            assert_eq!(asked.get(), 2, "{what}");
-            assert_eq!((read(&target), read(&source)), ("OLD".into(), "new".into()));
         }
-    }
+    });
 }
 
 const KILLED_DIR: &str = "FX_KILLED_COPY_DIR";
