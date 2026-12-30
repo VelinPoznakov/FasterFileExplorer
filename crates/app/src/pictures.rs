@@ -122,6 +122,10 @@ impl Pictures {
         }
     }
 
+    pub fn forget(&mut self) {
+        self.ready.clear();
+    }
+
     fn upload(&self, image: ColorImage) -> TextureHandle {
         self.ctx
             .load_texture("picture", image, TextureOptions::LINEAR)

@@ -59,6 +59,7 @@ const NO_TEXT: &[&str] = &[
     "chrome/icons.rs",
     "chrome/motion.rs",
     "pictures.rs",
+    "window/painter.rs",
 ];
 
 /// Not translated yet.
