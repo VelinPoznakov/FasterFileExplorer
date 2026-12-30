@@ -6,6 +6,7 @@ use fx_core::text::name_key;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
+use std::mem::ManuallyDrop;
 use std::path::PathBuf;
 use zip::result::ZipError;
 
@@ -51,7 +52,7 @@ pub(super) fn create_unique<T>(
 pub(super) struct Unfinished<'a> {
     folder: &'a Folder,
     name: String,
-    pub file: File,
+    pub file: ManuallyDrop<File>,
     finished: bool,
 }
 
@@ -60,7 +61,7 @@ impl<'a> Unfinished<'a> {
         Self {
             folder,
             name,
-            file,
+            file: ManuallyDrop::new(file),
             finished: false,
         }
     }
@@ -78,8 +79,10 @@ impl<'a> Unfinished<'a> {
 
 impl Drop for Unfinished<'_> {
     fn drop(&mut self) {
+        // SAFETY: it is taken only here, and nothing can use it afterwards.
+        let file = unsafe { ManuallyDrop::take(&mut self.file) };
         if !self.finished {
-            self.folder.discard(OsStr::new(&self.name), &self.file);
+            self.folder.discard(OsStr::new(&self.name), file);
         }
     }
 }

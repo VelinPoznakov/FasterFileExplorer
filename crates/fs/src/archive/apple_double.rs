@@ -3,7 +3,7 @@
 //! extended by Apple): `__MACOSX/folder/._name` or `folder/._name`. The programs of the system write and understand both.
 use std::ffi::{CStr, CString, c_char, c_int};
 use std::fs::File;
-use std::io;
+use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 
 /// Bigger ones are not taken into memory.
@@ -112,7 +112,8 @@ fn names(file: &File) -> io::Result<Vec<CString>> {
         usize::try_from(length).map_err(|_| io::Error::last_os_error())
     };
     let size = match list(std::ptr::null_mut(), 0) {
-        Err(e) if e.raw_os_error() == Some(libc::ENOTSUP) => 0,
+        // The second one is what the system says about the files described at `is_storage`.
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::EPERM)) => 0,
         size => size?,
     };
     if size == 0 {
@@ -126,6 +127,19 @@ fn names(file: &File) -> io::Result<Vec<CString>> {
         .split_inclusive(|b| *b == 0)
         .filter_map(|name| Some(CStr::from_bytes_with_nul(name).ok()?.to_owned()))
         .collect())
+}
+
+/// Whether the system keeps the attributes of another file in this one, whose name begins with `._`. It does so on disks
+/// that have no room for attributes, such as most USB sticks, and does not let such a file have any itself.
+pub(super) fn is_storage(file: &File) -> bool {
+    // SAFETY: open file; without a buffer only the size is returned.
+    let listed = unsafe { libc::flistxattr(file.as_raw_fd(), std::ptr::null_mut(), 0, 0) };
+    if listed != -1 || io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
+        return false;
+    }
+    let mut data = Vec::new();
+    // It can still be something else that only has such a name.
+    file.take(MAX).read_to_end(&mut data).is_ok() && Attributes::parse(&data).is_some()
 }
 
 const MAGIC: u32 = 0x0005_1607;

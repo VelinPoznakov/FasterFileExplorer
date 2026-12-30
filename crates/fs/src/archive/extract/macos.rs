@@ -16,10 +16,12 @@ impl Mark {
     }
 
     /// Before there is any content, so that there never is a program without it. Better no file than one that seems safe.
-    pub fn begin(&self, item: &File) -> io::Result<()> {
+    pub fn begin(&self, item: &File, name: &str) -> io::Result<()> {
         match apple_double::set(item, QUARANTINE, &self.0) {
             // Some servers have no room for it.
             Err(e) if e.raw_os_error() == Some(libc::ENOTSUP) => Ok(()),
+            // Where the system keeps attributes in files with such names, these cannot have any.
+            Err(e) if e.raw_os_error() == Some(libc::EPERM) && name.starts_with("._") => Ok(()),
             result => result,
         }
     }
@@ -41,7 +43,7 @@ pub(super) fn create_dir(
     };
     let marked = parent
         .below(Path::new(name))
-        .and_then(|dir| mark.begin(dir.handle()));
+        .and_then(|dir| mark.begin(dir.handle(), &name.to_string_lossy()));
     if marked.is_err() {
         parent.remove_empty_dir(name);
     }

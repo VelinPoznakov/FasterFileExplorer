@@ -210,6 +210,12 @@ fn precious(at: &Path) {
     set(&at.join("tool.sh"), TAGS, b"red");
     set(&at.join("tool.sh"), c"user.empty", b"");
     set(&at.join("под папка"), TAGS, b"folder");
+    // Of its own for each, and in the past. Folders come after what is in them.
+    for (i, item) in ALL.iter().enumerate().rev() {
+        let time = std::time::SystemTime::UNIX_EPOCH + Duration::new(1_600_000_000 + i as u64, 700);
+        let file = File::open(at.join(item)).unwrap();
+        file.set_modified(time).unwrap();
+    }
 }
 
 const ALL: [&str; 7] = [
@@ -222,7 +228,16 @@ const ALL: [&str; 7] = [
     "под папка/Café й.txt",
 ];
 
-fn assert_same(one: &Path, other: &Path, exact: bool) {
+/// How much of the times has to be the same.
+#[derive(Clone, Copy, PartialEq)]
+enum Times {
+    Exact,
+    Seconds,
+    /// `ditto` does not set those of folders.
+    SecondsOfFiles,
+}
+
+fn assert_same(one: &Path, other: &Path, times: Times) {
     assert_eq!(tree(one), tree(other));
     for item in ALL {
         let of = |base: &Path| {
@@ -230,8 +245,11 @@ fn assert_same(one: &Path, other: &Path, exact: bool) {
             let names = [TAGS, FORK, c"com.apple.FinderInfo", c"user.empty"];
             let entry = crate::list::stat(&path).unwrap();
             // Other programs store whole seconds.
-            let unit = if exact { 1 } else { 10_000_000 };
-            let modified = entry.modified / unit;
+            let modified = match times {
+                Times::Exact => entry.modified,
+                Times::SecondsOfFiles if entry.is_dir() => 0,
+                _ => entry.modified / 10_000_000,
+            };
             (mode(&path), names.map(|n| get(&path, n)), modified)
         };
         assert_eq!(of(one), of(other), "{item}");
@@ -257,7 +275,7 @@ fn attributes_rights_and_times_survive() {
     let out = extract(&zip, &dest, None);
     assert!(out.errors.is_empty(), "{out:?}");
     assert_eq!(created(&out), [dest.join("src")], "no __MACOSX");
-    assert_same(&src, &dest.join("src"), true);
+    assert_same(&src, &dest.join("src"), Times::Exact);
     assert_eq!(get(&dest.join("src/tool.sh"), QUARANTINE), None);
 
     // A single item gets its attributes, too; whoever wants to see them as a file can have that.
@@ -281,7 +299,7 @@ fn programs_of_the_system_read_our_archives() {
     );
     run_in(t.path(), "/usr/bin/unzip", &["-tq", "a.zip"]);
     run_in(t.path(), "/usr/bin/ditto", &["-x", "-k", "a.zip", "ditto"]);
-    assert_same(&src, &t.path().join("ditto/src"), false);
+    assert_same(&src, &t.path().join("ditto/src"), Times::SecondsOfFiles);
     run_in(t.path(), "/usr/bin/unzip", &["-q", "a.zip", "-d", "unzip"]);
     assert_eq!(tree(&t.path().join("unzip/src")), tree(&src));
     for item in ALL {
@@ -310,7 +328,7 @@ fn archives_of_the_programs_of_the_system() {
         let out = extract(&t.path().join(format!("{name}.zip")), &dest, None);
         assert!(out.errors.is_empty(), "{out:?}");
         assert_eq!(created(&out), [dest.join("src")], "{name}");
-        assert_same(&src, &dest.join("src"), false);
+        assert_same(&src, &dest.join("src"), Times::Seconds);
     }
     run_in(t.path(), "/usr/bin/zip", &["-qr", "zip.zip", "src"]);
     let dest = t.path().join("zip");
@@ -576,12 +594,26 @@ fn disks_from_windows() {
         }
         assert!(get(&dest.join("dir/small"), QUARANTINE).is_some());
 
+        set(&dest.join("dir/small"), TAGS, b"red");
+        fs::write(dest.join("dir/._big"), "notes of the user").unwrap();
+        fs::write(dest.join("dir/._alone"), "more notes").unwrap();
         for name in ["new.zip", "new (2).zip"] {
             let out = compress(&[dest.join("dir")], &disk.root.join("new.zip"));
             assert!(out.errors.is_empty(), "{kind}: {out:?}");
             assert_eq!(created(&out), [disk.root.join(name)]);
         }
         run_in(&disk.root, "/usr/bin/unzip", &["-tq", "new (2).zip"]);
+        let back = t.path().join(kind);
+        let out = extract(&disk.root.join("new.zip"), &back, None);
+        assert!(out.errors.is_empty(), "{kind}: {out:?}");
+        let names = ["._alone", "._big", "big", "small"].map(|n| format!("dir/{n}"));
+        assert_eq!(keys(&back)[1..], names, "{kind}");
+        assert_eq!(get(&back.join("dir/small"), TAGS).unwrap(), b"red");
+        assert_eq!(get(&back.join("dir/small"), QUARANTINE), None);
+        assert_eq!(
+            fs::read(back.join("dir/._big")).unwrap(),
+            b"notes of the user"
+        );
     }
 }
 
@@ -644,8 +676,8 @@ fn a_disk_that_tells_upper_from_lower_case() {
     }
 }
 
-/// Takes 5 GB of space and a minute.
 #[test]
+#[ignore = "writes 5 GB"]
 fn more_than_4_gb() {
     const SIZE: u64 = 5_000_000_000;
     let t = tempfile::tempdir().unwrap();

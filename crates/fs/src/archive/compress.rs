@@ -240,6 +240,8 @@ fn scan(job: &Job, sources: &[PathBuf], temporary: Option<&OsStr>) -> Vec<Source
                 }
                 if raw.is_dir() {
                     folders.push(out.len());
+                } else if system::belongs_to_another(&child) {
+                    continue;
                 }
                 out.push(Source::new(child, format!("{name}/{}", entry.name), &entry));
             }

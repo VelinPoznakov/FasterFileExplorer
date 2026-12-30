@@ -52,8 +52,9 @@ impl Folder {
             .open(child(&self.path, name))
     }
 
-    /// Delete this file, which we have created here. It is gone as soon as it is closed.
-    pub fn discard(&self, name: &OsStr, _: &File) {
+    /// Delete this file, which we have created here. Closed first, as not every disk can delete an open one.
+    pub fn discard(&self, name: &OsStr, file: File) {
+        drop(file);
         let _ = fs::remove_file(child(&self.path, name));
     }
 

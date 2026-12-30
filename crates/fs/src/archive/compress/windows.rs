@@ -17,6 +17,11 @@ pub(super) fn open(path: &Path) -> io::Result<File> {
         .open(verbatim(path))
 }
 
+/// Only macOS has such files.
+pub(super) fn belongs_to_another(_: &Path) -> bool {
+    false
+}
+
 /// What only the item itself can tell: nothing that the listing of its folder does not say.
 #[derive(Default)]
 pub(super) struct Details(());

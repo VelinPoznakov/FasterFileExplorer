@@ -132,14 +132,14 @@ impl Folder {
         // SAFETY: as above.
         let renamed = check(unsafe { libc::renameat(dir, old.as_ptr(), dir, new.as_ptr()) });
         if renamed.is_err() {
-            self.discard(to, &ours);
+            self.discard(to, ours);
         }
         renamed
     }
 
     /// Delete this file, which we have created here, unless something else has got its name.
-    pub fn discard(&self, name: &OsStr, file: &File) {
-        if self.is_named(file, name) {
+    pub fn discard(&self, name: &OsStr, file: File) {
+        if self.is_named(&file, name) {
             let _ = self.remove(name, 0);
         }
     }
@@ -239,10 +239,10 @@ mod tests {
         // Another program has saved its own file under this name.
         fs::write(t.path().join("saved"), "theirs").unwrap();
         fs::rename(t.path().join("saved"), t.path().join(name)).unwrap();
-        folder.discard(name, &ours);
+        folder.discard(name, ours);
         assert_eq!(fs::read(t.path().join(name)).unwrap(), b"theirs");
         let ours = folder.create_file("x".as_ref(), 0o666).unwrap();
-        folder.discard("x".as_ref(), &ours);
+        folder.discard("x".as_ref(), ours);
         assert!(!folder.holds("x".as_ref()));
     }
 }

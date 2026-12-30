@@ -2,8 +2,10 @@ use super::Source;
 use crate::archive::{apple_double, time};
 use crate::read;
 use fx_core::entry::ATTR_DIRECTORY;
+use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use zip::System;
@@ -13,6 +15,16 @@ use zip::write::{FullFileOptions, SimpleFileOptions};
 /// Ordinary files only: a pipe would let us wait forever.
 pub(super) fn open(path: &Path) -> io::Result<File> {
     read::open(path)
+}
+
+/// Whether this holds nothing but the attributes of the file next to it, with which they are stored anyway.
+pub(super) fn belongs_to_another(path: &Path) -> bool {
+    let name = path.file_name().map(OsStr::as_bytes);
+    let Some(other) = name.and_then(|n| n.strip_prefix(b"._")) else {
+        return false;
+    };
+    let other = path.with_file_name(OsStr::from_bytes(other));
+    other.symlink_metadata().is_ok() && open(path).is_ok_and(|file| apple_double::is_storage(&file))
 }
 
 /// What only the item itself can tell.

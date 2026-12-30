@@ -29,7 +29,7 @@ impl Mark {
     }
 
     /// Before there is any content: too early here.
-    pub fn begin(&self, _: &File) -> io::Result<()> {
+    pub fn begin(&self, _: &File, _: &str) -> io::Result<()> {
         Ok(())
     }
 

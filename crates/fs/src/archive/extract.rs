@@ -467,7 +467,7 @@ impl<'a> Worker<'a> {
 
         let output = Output::create(dir, name, meta).map_err(write_error)?;
         if let Some(mark) = &run.mark {
-            mark.begin(output.file()).map_err(write_error)?;
+            mark.begin(output.file(), name).map_err(write_error)?;
         }
         let copied = (|| {
             loop {
