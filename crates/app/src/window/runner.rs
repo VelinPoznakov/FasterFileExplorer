@@ -289,10 +289,40 @@ impl Open {
     }
 
     fn paint_by(&mut self, mut when: Instant) {
-        if self.look_at.is_some() {
+        if self.look_at.is_some() || self.is_minimized() {
             when = when.max(Instant::now() + UNSEEN_INTERVAL);
         }
         self.paint_at = Some(self.paint_at.map_or(when, |at| at.min(when)));
+    }
+
+    fn is_minimized(&self) -> bool {
+        self.window.is_minimized() == Some(true)
+    }
+
+    /// Instead of a picture while the window is minimized, when Windows sends no paint events. Restoring it changes the size,
+    /// which paints it.
+    fn work_unseen(&mut self) {
+        egui_winit::update_viewport_info(&mut self.info, &self.ctx, &self.window, false);
+        let input = egui::RawInput {
+            viewports: std::iter::once((ViewportId::ROOT, self.info.clone())).collect(),
+            focused: false,
+            ..Default::default()
+        };
+        let app = &mut self.app;
+        let mut output = self.ctx.run_logic(&input, |ctx| app.frame_unseen(ctx));
+        let commands = output.viewport_commands.remove(&ViewportId::ROOT);
+        self.obey(commands.unwrap_or_default());
+    }
+
+    fn obey(&mut self, commands: Vec<ViewportCommand>) {
+        egui_winit::process_viewport_commands(
+            &self.ctx,
+            &mut self.info,
+            commands,
+            &self.window,
+            &mut self.requested,
+        );
+        self.answer_requests();
     }
 
     fn next(&mut self) -> Option<Instant> {
@@ -306,10 +336,13 @@ impl Open {
                 self.paint_at = Some(now);
             }
         }
-        // While it is minimized Windows sends no paint events; restoring it changes the size, which paints it.
         if self.paint_at.is_some_and(|at| at <= now) {
             self.paint_at = None;
-            self.window.request_redraw();
+            if self.is_minimized() {
+                self.work_unseen();
+            } else {
+                self.window.request_redraw();
+            }
         }
         [self.paint_at, self.look_at].into_iter().flatten().min()
     }
@@ -348,14 +381,7 @@ impl Open {
         );
         let primitives = self.ctx.tessellate(output.shapes, output.pixels_per_point);
         self.show(&primitives, output.pixels_per_point)?;
-        egui_winit::process_viewport_commands(
-            &self.ctx,
-            &mut self.info,
-            commands,
-            &self.window,
-            &mut self.requested,
-        );
-        self.answer_requests();
+        self.obey(commands);
         Ok(After::Stay)
     }
 
