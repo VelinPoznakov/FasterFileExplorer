@@ -1,8 +1,8 @@
 use crate::util::{data_object, data_paths, get_drop_effect, hwnd, message, set_drop_effect};
 use parking_lot::Mutex;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use windows::Win32::Foundation::{
     DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, LPARAM, POINT, POINTL, S_OK,
     WPARAM,
@@ -289,23 +289,20 @@ struct Target {
     hwnd: isize,
     decide: Decide,
     on_event: OnEvent,
-    /// Draws the drag image of the source over our window.
-    helper: Option<UiOnly<IDropTargetHelper>>,
+    /// Draws the drag image of the source over our window. Created when it is needed for the first time: that loads large parts
+    /// of the shell, which took 10 ms of the start.
+    helper: OnceLock<Option<UiOnly<IDropTargetHelper>>>,
     /// Never locked while calling out: `decide` and `on_event` may run a nested message loop.
     hover: Mutex<Option<Hover>>,
 }
 
 impl Target {
     fn create(hwnd: isize, decide: Decide, on_event: OnEvent) -> IDropTarget {
-        // SAFETY: plain COM call. Without the helper only the image is missing.
-        let helper = unsafe { CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER) }
-            .ok()
-            .map(UiOnly);
         Self {
             hwnd,
             decide,
             on_event,
-            helper,
+            helper: OnceLock::new(),
             hover: Mutex::new(None),
         }
         .into()
@@ -327,7 +324,13 @@ impl Target {
     }
 
     fn helper(&self, f: impl FnOnce(&IDropTargetHelper) -> WinResult<()>) {
-        if let Some(helper) = &self.helper {
+        let helper = self.helper.get_or_init(|| {
+            // SAFETY: plain COM call. Without the helper only the image is missing.
+            unsafe { CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER) }
+                .ok()
+                .map(UiOnly)
+        });
+        if let Some(helper) = helper {
             let _ = f(&helper.0);
         }
     }

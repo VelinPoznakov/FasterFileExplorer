@@ -4,7 +4,7 @@ Not released yet. Measured on one laptop (Ryzen 7 8845HS, NVMe drive, Windows 11
 
 ## Faster
 
-- The window appears after about 0.07 seconds instead of 0.24, and the program needs half the memory (about 50 MB instead of 105 MB): it draws
+- The window appears after about 0.06 seconds instead of 0.23, and the program needs half the memory (about 50 MB instead of 105 MB): it draws
   with Direct3D 11 now, and the processor draws the first pictures until the graphics card is ready. Without a usable graphics card it draws by itself; `--opengl` brings back the old way.
 - Typing in the window for renaming many items no longer lags (20,000 files: 95 ms per key before).
 - Large files to and from USB sticks and mechanical disks are copied one by one, after the small ones.

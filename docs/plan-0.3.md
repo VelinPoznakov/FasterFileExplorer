@@ -13,7 +13,8 @@ Order: errors first, then slow spots, then macOS. Nothing with a known way to lo
 ## 2. Slow spots (measure first, keep only what is measurably faster)
 
 - Start: done with Direct3D 11 instead of OpenGL (visible after 119 ms instead of 237, 52 MB instead of 105), and
-  with the first pictures drawn by the processor until the driver is ready (66 ms). To be tried: other graphics
+  with the first pictures drawn by the processor until the driver is ready (67 ms, and 60 since the drag helper of the shell is loaded when it is needed). Of the rest most is
+  Windows: 14 ms until our first line (6 for the smallest program; loading libraries later gains nothing), 16 for showing the window. To be tried: other graphics
   cards, remote desktop, several monitors with different scaling, input methods, touch. The event loop in `crates/app/src/window` follows eframe
   and has to be compared with it at every update of eframe.
 - Frames: 1 ms with 100,000 files in every view, nothing to gain. Renaming many items at once: done.
