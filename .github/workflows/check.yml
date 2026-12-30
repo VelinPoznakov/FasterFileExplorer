@@ -62,6 +62,7 @@ jobs:
       - name: Build and pack the app
         run: bash tools/macos/bundle.sh app > bundle.log 2>&1 || { echo "::error title=No app::$(tail -n 25 bundle.log | tr '\n' '|')"; exit 1; }
       - name: Unpack and open it
+        timeout-minutes: 10
         run: bash .github/window.sh app
       - name: Keep the app and a picture of it
         if: ${{ !cancelled() }}
