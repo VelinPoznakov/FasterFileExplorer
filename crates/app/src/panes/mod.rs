@@ -1,6 +1,7 @@
 //! Everything inside a file pane: loading, live refresh, views, selection, rename, drag & drop and the execution of file
 //! and navigation actions. `state.rs`, `lib.rs` and `chrome` use only the functions of this file.
 mod body;
+mod columns;
 mod details;
 mod dnd;
 mod entry;
@@ -151,6 +152,8 @@ pub struct PaneInner {
     reveal: Option<u32>,
     collapsed: HashSet<String>,
     list_chars: Option<usize>,
+    /// Columns of the List view.
+    columns: Option<columns::Columns>,
     marks: Option<(String, Vec<String>)>,
     drag_column: Option<(Column, f32)>,
 

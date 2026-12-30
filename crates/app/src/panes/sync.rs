@@ -186,6 +186,7 @@ pub fn refresh_view(settings: &Settings, pane: &mut Pane) {
 fn view_changed(pane: &mut Pane, spec: ViewSpec) {
     pane.inner.spec = Some(spec);
     pane.inner.list_chars = None;
+    pane.inner.columns = None;
     pane.selection.retain_visible(&pane.view.order);
     recount(pane);
 }

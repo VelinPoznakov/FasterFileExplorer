@@ -3,7 +3,7 @@ use super::layout::{self, Layout, Metrics};
 use super::paint::{self, Text, galley};
 use super::rows::Source;
 use super::util::pos_of;
-use super::{View, details, dnd, grid, input, rename, sync};
+use super::{View, columns, details, dnd, grid, input, rename, sync};
 use crate::Action;
 use crate::chrome::{self, Icon, Theme};
 use crate::state::LoadState;
@@ -252,6 +252,7 @@ fn list(v: &mut View, ui: &mut Ui, rect: Rect) {
         row: v.theme.row_height,
         text: text_height,
         list_width: list_width(v, ui, checks),
+        list_columns: columns::of(v, ui, view.size(), checks),
         details_width: columns.iter().map(|(_, w)| w).sum::<f32>()
             + if checks { grid::CHECK } else { 0.0 }
             + 2.0 * details::INSET,
@@ -337,9 +338,9 @@ fn list(v: &mut View, ui: &mut Ui, rect: Rect) {
     message(v, ui, view);
 }
 
-/// Column width of the List view, estimated from the longest name.
+/// Room for an item of the Small view, estimated from the longest name.
 fn list_width(v: &mut View, ui: &Ui, checks: bool) -> f32 {
-    if !matches!(v.pane.folder_view.mode, ViewMode::List | ViewMode::Small) {
+    if v.pane.folder_view.mode != ViewMode::Small {
         return 200.0;
     }
     let entries = &v.pane.entries;
@@ -390,13 +391,10 @@ fn scroll_target(v: &mut View, f: &Frame) -> Option<(f64, f64)> {
     {
         target = Some(set((m - delta).clamp(0.0, max)));
     }
-    if let Some((m, _)) = inner.reveal.take().and_then(place) {
+    let span = |idx: u32| pos_of(&v.pane.view, idx).and_then(|p| f.layout.line_span(p));
+    if let Some(line) = inner.reveal.take().and_then(span) {
+        let (m, line) = (line.start, line.end - line.start);
         let now = target.map_or(main, |t| if f.layout.horizontal { t.0 } else { t.1 });
-        let line = f64::from(if f.layout.horizontal {
-            f.layout.cell.x
-        } else {
-            f.layout.cell.y
-        });
         // The first line of a group brings its header along.
         let head = if m <= f64::from(f.layout.head) && !f.layout.horizontal {
             m
