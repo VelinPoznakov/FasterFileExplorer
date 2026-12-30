@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use windows::Win32::Storage::FileSystem::{
     COPYFILE2_CALLBACK_CHUNK_FINISHED, COPYFILE2_CALLBACK_STREAM_FINISHED, COPYFILE2_MESSAGE,
     COPYFILE2_MESSAGE_ACTION, COPYFILE2_PROGRESS_CANCEL, COPYFILE2_PROGRESS_CONTINUE,
@@ -36,6 +37,9 @@ const BIG_ALONE: u64 = 1 << 20;
 /// From this size on a file gets its final name only when it is complete. For smaller ones the extra step takes about as
 /// long as the copy itself (5000 small files: 3.8 s without, 5.9 s with it).
 const LARGE: u64 = 1 << 20;
+
+const NOT_SAFE: &str = "The item was copied, but it could not be made sure that the copy would survive a power failure. \
+     So the original was kept.";
 
 /// What to do about a name that is taken.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,6 +159,8 @@ pub struct Copying<'a> {
     roots: Vec<Root>,
     folders: Vec<Folder>,
     files: Vec<File>,
+    /// By folder: the last file that got its place there with lent rights. Nobody may open it for writing any more.
+    last: Mutex<HashMap<usize, std::fs::File>>,
 }
 
 impl<'a> Copying<'a> {
@@ -190,6 +196,7 @@ impl<'a> Copying<'a> {
             roots: Vec::new(),
             folders: Vec::new(),
             files: Vec::new(),
+            last: Mutex::default(),
         };
         let collisions = this.scan(items, dest_id);
         if !shared.checkpoint() || !this.settle(collisions) || !this.fits() {
@@ -767,7 +774,8 @@ impl<'a> Copying<'a> {
                         let file = &self.files[i];
                         let target = self.folders[file.folder].target.join(file.target_name());
                         match held::occupant(&target) {
-                            Ok(Some(there)) => {
+                            Ok(Some(mut there)) => {
+                                held::asked_again(&mut there, file.shown.as_ref());
                                 let now = held::facts(
                                     &self.folders[file.folder].source.join(&file.name),
                                     false,
@@ -1068,8 +1076,7 @@ impl<'a> Copying<'a> {
             return Err(Trouble::Other(held::CHANGED.into()));
         }
         if file.is_link {
-            self.copy_link(file, &from, &to)?;
-            return Ok(done(false));
+            return Ok(done(self.copy_link(file, &from, &to)?));
         }
         let shown = file.shown.as_ref().filter(|_| file.fate == Fate::Replace);
         if let Some(shown) = shown {
@@ -1088,9 +1095,9 @@ impl<'a> Copying<'a> {
             Unfinished::Stuck => (shown.is_none(), None),
         };
         if direct {
-            self.copy_data(file, &from, &to, None, crew)?;
+            self.copy_data(file, &from, &to, crew)?;
             if self.moving {
-                disk::flush(&to).inspect_err(|_| {
+                held::patiently(|| disk::flush(&to)).inspect_err(|_| {
                     // Created by us just now, and not worth anything if it may be incomplete.
                     if let Ok(facts) = held::facts(&to, false) {
                         let _ = held::delete(&to, &facts.id);
@@ -1106,24 +1113,35 @@ impl<'a> Copying<'a> {
         }
         // Next to its place first; what is there stays intact until the new file is complete.
         let temporary = folder.target.join(held::temporary_name());
-        self.copy_data(file, &from, &temporary, lent, crew)
-            .inspect_err(|_| {
-                // Normally the system has done this already.
-                let _ = std::fs::remove_file(&temporary);
-            })?;
+        let copied = match lent {
+            Some(lent) => self
+                .copy_lent(file, &from, &temporary, lent, crew)
+                .map(Some),
+            None => self.copy_data(file, &from, &temporary, crew).map(|()| None),
+        };
+        let id = copied.inspect_err(|_| {
+            // Normally the system has done this already.
+            let _ = std::fs::remove_file(&temporary);
+        })?;
         let place = || {
-            let temporary = match lent {
-                Some(_) => Temporary::adopt_lent(temporary.clone())?,
+            let temporary = match &id {
+                Some(id) => Temporary::adopt_lent(temporary.clone(), id)?,
                 None => Temporary::adopt(temporary.clone())?,
             };
-            if self.moving {
-                disk::flush(temporary.path())?;
+            let flushed = self
+                .moving
+                .then(|| held::patiently(|| disk::flush_open(temporary.path())))
+                .transpose()?;
+            if let Some(lent) = lent {
+                temporary.place_lent(&to, lent)?;
+                if let Some(flushed) = flushed {
+                    self.last.lock().insert(file.folder, flushed);
+                }
+                return Ok(());
             }
+            drop(flushed);
             match shown {
-                None => match lent {
-                    Some(lent) => temporary.place_lent(&to, lent),
-                    None => temporary.place_new(&to),
-                },
+                None => temporary.place_new(&to),
                 Some(shown) => {
                     // The same folder under two names, which even its identity may not reveal: then the new file has
                     // appeared next to the original as well, and the original is what would be replaced.
@@ -1139,73 +1157,99 @@ impl<'a> Copying<'a> {
         Ok(done(true))
     }
 
-    /// Moves of links to another volume.
-    fn copy_link(&self, file: &File, from: &Path, to: &Path) -> Result<(), Trouble> {
+    /// Moves of links to another volume. Returns whether it had another name first.
+    fn copy_link(&self, file: &File, from: &Path, to: &Path) -> Result<bool, Trouble> {
         let Some(shown) = file.shown.as_ref().filter(|_| file.fate == Fate::Replace) else {
-            return disk::clone_link(from, to, false);
+            return disk::clone_link(from, to, false).map(|()| false);
         };
         held::may_replace(from, to, shown)?;
         let temporary = self.folders[file.folder]
             .target
             .join(held::temporary_name());
         disk::clone_link(from, &temporary, false)?;
-        Temporary::adopt(temporary)?.place_over(to, shown, false)
+        Temporary::adopt(temporary)?.place_over(to, shown, false)?;
+        Ok(true)
     }
 
-    /// `lent`: rights to have until the copy is complete.
-    fn copy_data(
+    fn copy_data(&self, file: &File, from: &Path, to: &Path, crew: &Crew) -> Result<(), Trouble> {
+        if file.size >= large::WORTH && large::copy(from, to, false, crew)? {
+            return Ok(());
+        }
+        copy_by_system(file, from, to, false, crew)
+    }
+
+    /// Same with rights to have until the copy is complete. Returns what was created.
+    fn copy_lent(
         &self,
         file: &File,
         from: &Path,
         to: &Path,
-        lent: Option<&Lent>,
+        lent: &Lent,
         crew: &Crew,
-    ) -> Result<(), Trouble> {
+    ) -> Result<Id, Trouble> {
         // Closed again at once: the system wants to have the file for itself.
-        let create = || lent.map_or(Ok(()), |lent| lent.create(to).map(drop));
-        create()?;
-        if file.size >= large::WORTH {
-            if large::copy(from, to, lent.is_some(), crew)? {
-                return Ok(());
-            }
+        let create = || -> Result<Id, Trouble> { Ok(held::id_of(&lent.create(to)?)?) };
+        let mut id = create()?;
+        if file.size >= large::WORTH && large::copy(from, to, true, crew)? {
+            return Ok(id);
+        }
+        // In that gap a virus scanner may have opened it. The system does not say which of the two files is in use, so that
+        // is tried out. A scanner may also have gone by then, hence a few more attempts.
+        let (start, mut more) = (Instant::now(), 5);
+        loop {
             if held::is_gone(to) {
-                create()?;
+                id = create()?;
+            }
+            match copy_by_system(file, from, to, true, crew) {
+                Err(e) if e.is_in_use() && start.elapsed() < held::PATIENCE && crew.go_on() => {
+                    if !held::is_busy(to) {
+                        if more == 0 {
+                            return Err(e);
+                        }
+                        more -= 1;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                other => return other.map(|()| id),
             }
         }
-        let mut current = Current { crew, counted: 0 };
-        let result = disk::copy_to(
-            from,
-            to,
-            lent.is_some(),
-            &crew.stop,
-            Some(progress),
-            (&raw mut current).cast(),
-        );
-        match &result {
-            Ok(()) => current.count(file.size),
-            Err(_) => crew.take_back(current.counted),
-        }
-        result
     }
 
     // --- Afterwards ---
 
     /// The contents are on the disk already. Before the originals go the new names have to be as well: after a power failure
-    /// a copy could still have its temporary name, and `held::clean_up` would take it for an unfinished one.
+    /// a copy could still have its temporary name, and `held::clean_up` would take it for an unfinished one. Returns the
+    /// folders for which that cannot be had. Their originals must stay.
     ///
     /// Not right after each file, where it would be in the way of another one that is to replace the same target. One file
-    /// is enough for its folder, as the system writes down such changes in their order. If somebody prevents it for all of
-    /// them that is no reason to call the move a failure.
-    fn make_names_last(&self, copied: &[usize]) {
-        let mut safe = HashSet::new();
+    /// is enough for its folder, as the system writes down such changes in their order.
+    fn make_names_last(&self, copied: &[usize]) -> HashSet<usize> {
+        /// So many files are tried per folder. They can be in use, or we may not write to them.
+        const SOME: usize = 5;
+        let last = std::mem::take(&mut *self.last.lock());
+        let mut open: HashMap<usize, Vec<&File>> = HashMap::new();
         for file in copied.iter().rev().map(|&i| &self.files[i]) {
-            if file.done.get().is_some_and(|d| d.renamed) && !safe.contains(&file.folder) {
-                let target = self.folders[file.folder].target.join(file.target_name());
-                if disk::flush(&target).is_ok() {
-                    safe.insert(file.folder);
+            if file.done.get().is_some_and(|d| d.renamed) {
+                let files = open.entry(file.folder).or_default();
+                if files.len() < SOME {
+                    files.push(file);
                 }
             }
         }
+        open.retain(|&i, files| {
+            let folder = &self.folders[i];
+            // Opening a link that way would lead to something else.
+            let flush = |file: &&File| {
+                !file.is_link && disk::flush(&folder.target.join(file.target_name())).is_ok()
+            };
+            let is_safe = last.get(&i).is_some_and(|file| file.sync_all().is_ok())
+                || (0..5).any(|round| {
+                    std::thread::sleep(Duration::from_millis(20 * round));
+                    files.iter().any(flush) || disk::flush_folder(&folder.target).is_ok()
+                });
+            !is_safe
+        });
+        open.into_keys().collect()
     }
 
     /// Deletes what has arrived safely at the other volume; returns which roots are gone completely.
@@ -1213,13 +1257,19 @@ impl<'a> Copying<'a> {
         #[cfg(test)]
         super::change_tests::copied(&self.roots[0].source);
         let shared = self.shared;
-        let crew = Crew::new(shared, 0, false);
         let copied: Vec<usize> = (0..self.files.len())
             .filter(|&i| self.files[i].done.get().is_some())
             .collect();
-        self.make_names_last(&copied);
+        let not_safe = self.make_names_last(&copied);
+        // Reading both files again takes long, everything else is a matter of moments. Where the drive does not tell about
+        // changes that is clear from the start.
+        let is_to_be_compared =
+            |file: &&File| !file.is_link && file.done.get().is_some_and(|d| d.before.changed == 0);
+        let files = copied.iter().map(|&i| &self.files[i]);
+        let to_compare = files.filter(is_to_be_compared).map(|f| f.size).sum();
+        let crew = Crew::new(shared, to_compare, true);
         let board = Board::new(self, copied.iter().copied());
-        crew.each(self.threads, copied.len(), |n| {
+        crew.each_apart(self.threads, copied.len(), |n| {
             let file = &self.files[copied[n]];
             let Some(Done { before, .. }) = file.done.get() else {
                 return;
@@ -1234,12 +1284,17 @@ impl<'a> Copying<'a> {
                 )
             };
             let problem = match board.hold(file.folder) {
+                Ok(()) if not_safe.contains(&file.folder) => Some(NOT_SAFE.to_owned()),
                 Ok(()) => match self.arrived(file, before, &source, &target) {
                     Ok(()) => {
                         let is_copied = || {
                             if file.is_link {
                                 Ok(disk::link_data(&target)? == disk::link_data(&source)?)
                             } else {
+                                crew.starting(&file.name);
+                                if before.changed != 0 {
+                                    crew.expect(file.size);
+                                }
                                 same::has_contents_of(&target, &source, &crew)
                             }
                         };
@@ -1543,11 +1598,35 @@ impl Current<'_> {
     }
 }
 
+/// `over`: what is there is an empty file of ours.
+fn copy_by_system(
+    file: &File,
+    from: &Path,
+    to: &Path,
+    over: bool,
+    crew: &Crew,
+) -> Result<(), Trouble> {
+    let mut current = Current { crew, counted: 0 };
+    let result = disk::copy_to(
+        from,
+        to,
+        over,
+        &crew.stop,
+        Some(progress),
+        (&raw mut current).cast(),
+    );
+    match &result {
+        Ok(()) => current.count(file.size),
+        Err(_) => crew.take_back(current.counted),
+    }
+    result
+}
+
 unsafe extern "system" fn progress(
     message: *const COPYFILE2_MESSAGE,
     context: *const c_void,
 ) -> COPYFILE2_MESSAGE_ACTION {
-    // SAFETY: the system passes a valid message and the context given to it, which `copy_data` keeps alive and does not
+    // SAFETY: the system passes a valid message and the context given to it, which `copy_by_system` keeps alive and does not
     // touch meanwhile. The union member read is the one that belongs to the message type.
     unsafe {
         let Some(current) = context.cast_mut().cast::<Current>().as_mut() else {

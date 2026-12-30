@@ -16,7 +16,7 @@ const PIECE: u64 = 1 << 20;
 #[cfg(test)]
 pub static COMPARED: parking_lot::Mutex<Vec<PathBuf>> = parking_lot::Mutex::new(Vec::new());
 
-/// Whether `copy` has all the contents of `original`. The caller sees to it that nobody writes to the original.
+/// Whether `copy` has all the contents of `original`. What has been compared is added to the progress. The caller sees to it that nobody writes to the original.
 pub fn has_contents_of(copy: &Path, original: &Path, crew: &Crew) -> Result<bool, Trouble> {
     #[cfg(test)]
     COMPARED.lock().push(crate::util::plain(original));
@@ -59,6 +59,7 @@ fn are_equal(a: File, b: File, crew: &Crew) -> Result<bool, Trouble> {
         if fill(&b, &mut right)? != n || left[..n] != right[..n] {
             return Ok(false);
         }
+        crew.add(n as u64);
         if n < size {
             return Ok(true);
         }

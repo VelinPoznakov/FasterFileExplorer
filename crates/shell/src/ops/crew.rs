@@ -11,7 +11,7 @@ pub struct Crew<'a> {
     /// Watched by the system while it copies a file: non-zero = stop. Also set to give up without the user's doing.
     pub stop: AtomicI32,
     done: AtomicU64,
-    total: u64,
+    total: AtomicU64,
     in_bytes: bool,
     latest: Mutex<OsString>,
 }
@@ -22,7 +22,7 @@ impl<'a> Crew<'a> {
             shared,
             stop: AtomicI32::new(0),
             done: AtomicU64::new(0),
-            total,
+            total: AtomicU64::new(total),
             in_bytes,
             latest: Mutex::default(),
         };
@@ -39,6 +39,10 @@ impl<'a> Crew<'a> {
     }
     pub fn add(&self, amount: u64) {
         self.done.fetch_add(amount, Ordering::Relaxed);
+    }
+    /// There is more to do than was thought at first.
+    pub fn expect(&self, amount: u64) {
+        self.total.fetch_add(amount, Ordering::Relaxed);
     }
     pub fn take_back(&self, amount: u64) {
         self.done.fetch_sub(amount, Ordering::Relaxed);
@@ -57,7 +61,7 @@ impl<'a> Crew<'a> {
         self.shared.show(
             name,
             self.done.load(Ordering::Relaxed),
-            self.total,
+            self.total.load(Ordering::Relaxed),
             self.in_bytes,
         );
     }
@@ -108,6 +112,11 @@ impl<'a> Crew<'a> {
             (0..count).take_while(|_| self.go_on()).for_each(work);
             return;
         }
+        self.each_apart(threads, count, work);
+    }
+
+    /// Same for work that can take long even for a single item: this thread only shows how it is getting on.
+    pub fn each_apart(&self, threads: usize, count: usize, work: impl Fn(usize) + Sync) {
         let index = AtomicUsize::new(0);
         let next = || Some(index.fetch_add(1, Ordering::Relaxed)).filter(|i| *i < count);
         self.run(threads.min(count), next, work);

@@ -34,7 +34,7 @@ use windows::Win32::Security::{
 use windows::Win32::Storage::FileSystem::{
     BusTypeNvme, BusTypeRAID, COPY_FILE_FAIL_IF_EXISTS, COPYFILE_FLAGS,
     COPYFILE2_EXTENDED_PARAMETERS, CREATE_NEW, CopyFile2, CreateDirectoryW, CreateFileW,
-    FILE_ATTRIBUTE_NORMAL, FILE_DISPOSITION_FLAG_DELETE,
+    FILE_ADD_FILE, FILE_ATTRIBUTE_NORMAL, FILE_DISPOSITION_FLAG_DELETE,
     FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
     FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES,
@@ -70,6 +70,8 @@ pub enum Trouble {
     Other(String),
 }
 
+const IN_USE: &str = "The item is in use by another program.";
+
 impl From<Error> for Trouble {
     fn from(e: Error) -> Self {
         match WIN32_ERROR::from_error(&e) {
@@ -84,9 +86,7 @@ impl From<Error> for Trouble {
             ),
             Some(ERROR_DISK_FULL | ERROR_HANDLE_DISK_FULL) => Self::Full,
             Some(ERROR_REQUEST_ABORTED) => Self::Cancelled,
-            Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION) => {
-                Self::Other("The item is in use by another program.".into())
-            }
+            Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION) => Self::Other(IN_USE.into()),
             Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) => Self::Other(NOT_FOUND.into()),
             _ => Self::Other(message(&e)),
         }
@@ -100,6 +100,9 @@ impl From<std::io::Error> for Trouble {
 }
 
 impl Trouble {
+    pub fn is_in_use(&self) -> bool {
+        matches!(self, Self::Other(text) if text == IN_USE)
+    }
     pub fn text(&self) -> String {
         match self {
             Self::Exists => super::EXISTS.into(),
@@ -157,19 +160,27 @@ pub fn copy_to(
 
 /// Has the data written to the disk itself. Needs write access, which the read-only attribute denies.
 pub fn flush(path: &Path) -> Step {
+    flush_open(path).map(drop)
+}
+
+/// Same, and the file stays open, so that it can be done once more later, whatever may be allowed by then.
+pub fn flush_open(path: &Path) -> std::result::Result<File, Trouble> {
     let attrs = attributes(path).unwrap_or_default();
     let read_only = attrs & ATTR_READONLY != 0;
     if read_only {
         set_attributes(path, attrs & !ATTR_READONLY)?;
     }
-    let result = OpenOptions::new()
-        .write(true)
-        .open(path)
-        .and_then(|f| f.sync_all());
+    let result = OpenOptions::new().write(true).open(path);
+    let result = result.and_then(|f| f.sync_all().map(|()| f));
     if read_only {
         set_attributes(path, attrs)?;
     }
     Ok(result?)
+}
+
+/// Same for a folder and the names in it. Not every drive can do that.
+pub fn flush_folder(path: &Path) -> Step {
+    Ok(open(path, FILE_ADD_FILE.0, 0)?.sync_all()?)
 }
 
 /// Plays a drive on which a change of nothing but the case has no effect, below this folder.
@@ -391,7 +402,7 @@ impl Drop for Rights {
 }
 
 /// A list of rights exactly as the drive keeps it. In units that are aligned as the system needs it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct StoredRights(Vec<u64>);
 
 impl StoredRights {
@@ -634,7 +645,8 @@ pub fn clone_link(from: &Path, to: &Path, is_dir: bool) -> Step {
                 None,
             )?;
         }
-        Ok(())
+        // The original may be deleted next.
+        Ok(target.sync_all()?)
     };
     write().inspect_err(|_| {
         // Still the empty item created above; neither call removes anything with contents.

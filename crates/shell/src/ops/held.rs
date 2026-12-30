@@ -15,6 +15,7 @@ use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_INVALID_FUNCTION, ERROR_INVALID_LEVEL, ERROR_INVALID_PARAMETER,
     ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION,
@@ -99,7 +100,7 @@ fn query<T: Default>(file: &File, class: FILE_INFO_BY_HANDLE_CLASS) -> windows::
     Ok(info)
 }
 
-fn id_of(file: &File) -> windows::core::Result<Id> {
+pub fn id_of(file: &File) -> windows::core::Result<Id> {
     if let Ok(info) = query::<FILE_ID_INFO>(file, FileIdInfo) {
         return Ok(Id {
             volume: info.VolumeSerialNumber,
@@ -397,6 +398,27 @@ fn is(e: &std::io::Error, code: WIN32_ERROR) -> bool {
     e.raw_os_error() == Some(code.0 as i32)
 }
 
+/// How long to put up with another program, usually a virus scanner, that has a new file of ours open.
+pub const PATIENCE: Duration = Duration::from_secs(5);
+
+pub fn patiently<T>(work: impl Fn() -> Result<T, Trouble>) -> Result<T, Trouble> {
+    let start = Instant::now();
+    loop {
+        match work() {
+            Err(e) if e.is_in_use() && start.elapsed() < PATIENCE => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Whether another program has the file `path` open in a way that keeps us from having it for ourselves.
+pub fn is_busy(path: &Path) -> bool {
+    let opened = OpenOptions::new().write(true).share_mode(0).open(path);
+    opened.is_err_and(|e| is(&e, ERROR_SHARING_VIOLATION))
+}
+
 pub struct Entry {
     pub name: OsString,
     pub facts: Facts,
@@ -643,10 +665,20 @@ fn hold_target(to: &Path, shown: &Facts) -> Result<Option<File>, Trouble> {
         other => other?,
     };
     let now = facts_of(&file)?;
-    if now.is_dir() || !now.is_still(shown) {
+    // The date alone may have been put back after a change.
+    let untouched = shown.changed == 0 || now.changed == shown.changed;
+    if now.is_dir() || !now.is_still(shown) || !untouched {
         Err(Trouble::Exists)
     } else {
         Ok(Some(file))
+    }
+}
+
+/// `there` has to be shown to the user because it is no longer as it was `before`. If nothing but the time of the last
+/// change tells so, that may have been a virus scanner, which could go on for ever. So this counts only once per file.
+pub fn asked_again(there: &mut Facts, before: Option<&Facts>) {
+    if before.is_some_and(|before| there.is_still(before)) {
+        there.changed = 0;
     }
 }
 
@@ -790,18 +822,23 @@ pub struct Temporary {
 impl Temporary {
     /// Takes charge of a file just copied to `path`.
     pub fn adopt(path: PathBuf) -> Result<Self, Trouble> {
-        let file = open_to_place(&path);
+        let file = patiently(|| Ok(open_to_place(&path)?));
         Self::with(path, file)
     }
 
-    /// Same for a file with lent rights, which end when it gets its place.
-    pub fn adopt_lent(path: PathBuf) -> Result<Self, Trouble> {
+    /// Same for a file with lent rights, which end when it gets its place. `id`: what was created there.
+    pub fn adopt_lent(path: PathBuf, id: &Id) -> Result<Self, Trouble> {
         let access = DELETE.0 | WRITE_DAC.0 | FILE_READ_ATTRIBUTES.0 | FILE_WRITE_ATTRIBUTES.0;
-        let file = open(&path, access, FILE_FLAG_OPEN_REPARSE_POINT.0);
+        let file = patiently(|| Ok(open(&path, access, FILE_FLAG_OPEN_REPARSE_POINT.0)?));
+        if let Ok(file) = &file
+            && id_of(file)? != *id
+        {
+            return Err(Trouble::Other(CHANGED.into()));
+        }
         Self::with(path, file)
     }
 
-    fn with(path: PathBuf, file: std::io::Result<File>) -> Result<Self, Trouble> {
+    fn with(path: PathBuf, file: Result<File, Trouble>) -> Result<Self, Trouble> {
         match file {
             Ok(file) => Ok(Self {
                 path,
@@ -810,7 +847,7 @@ impl Temporary {
             }),
             Err(e) => {
                 let _ = std::fs::remove_file(&path);
-                Err(e.into())
+                Err(e)
             }
         }
     }
@@ -1046,12 +1083,20 @@ impl Lent {
         };
         // Not on every server does this have the effect it should. If it has not, the file still goes with its handle.
         let path = folder.join(temporary_name());
-        let file = this.create(&path)?;
-        let works = open(&path, Self::NEEDED, 0)
-            .map_err(Trouble::from)
-            .and_then(|file| this.usual.put_on(&file));
+        let access = DELETE.0 | READ_CONTROL.0 | WRITE_DAC.0;
+        let file = disk::create_with(&path, access, &this.more)?;
+        #[cfg(test)]
+        super::change_tests::created(&path);
+        let allowed = !is_denied(&open(&path, Self::NEEDED, 0));
+        // Some servers make something else of the rights they are given.
+        let given_back = this.usual.put_on(&file).is_ok()
+            && StoredRights::of(&file).is_ok_and(|now| now == *this.usual);
         disk::dispose(&path, &file)?;
-        works.map(|()| this)
+        if allowed && given_back {
+            Ok(this)
+        } else {
+            Err(Trouble::Denied)
+        }
     }
 
     /// All that is done with a file that has these rights.
@@ -1063,7 +1108,10 @@ impl Lent {
 
     /// Creates the empty file `path`.
     pub fn create(&self, path: &Path) -> Result<File, Trouble> {
-        disk::create_with(path, DELETE.0, &self.more)
+        let file = disk::create_with(path, DELETE.0 | FILE_READ_ATTRIBUTES.0, &self.more)?;
+        #[cfg(test)]
+        super::change_tests::created(path);
+        Ok(file)
     }
 }
 
@@ -1101,10 +1149,15 @@ fn can_undo_creation(folder: &Path) -> bool {
         return false;
     };
     // Whoever creates a file may do anything through that first handle. Its permissions only count for the next one.
-    // A virus scanner that has it open for a moment does not count: rights are checked before that.
-    let allowed = !open(&path, DELETE.0 | FILE_READ_ATTRIBUTES.0, 0)
-        .is_err_and(|e| !is(&e, ERROR_SHARING_VIOLATION));
+    let allowed = !is_denied(&open(&path, DELETE.0 | FILE_READ_ATTRIBUTES.0, 0));
     disk::dispose(&path, &file).is_ok() && allowed
+}
+
+/// A virus scanner that has the file open for a moment does not count: rights are checked before that.
+fn is_denied(opened: &std::io::Result<File>) -> bool {
+    opened
+        .as_ref()
+        .is_err_and(|e| !is(e, ERROR_SHARING_VIOLATION))
 }
 
 #[cfg(test)]
@@ -1224,8 +1277,16 @@ mod tests {
         fs::write(&b, "changed").unwrap();
         assert_eq!(relocate(&a, &fa.id, &b, Some(&fb)), Err(Trouble::Exists));
         assert!(delete_unchanged(&b, &fb, || Ok(true)).is_err() && b.exists());
-        let fb = facts(&b, false).unwrap();
+        // Changed, whatever the date says, if the drive can tell.
+        let old = facts(&b, false).unwrap();
         disk::set_attributes(&b, 0x21).unwrap();
+        if old.changed != 0 {
+            let asked = relocate(&a, &fa.id, &b, Some(&old));
+            assert_eq!(asked, Err(Trouble::Exists));
+        }
+        let mut fb = facts(&b, false).unwrap();
+        asked_again(&mut fb, Some(&old));
+        assert_eq!(fb.changed, 0);
         // While somebody writes to it, it is left alone.
         let writer = OpenOptions::new().append(true).open(&a).unwrap();
         assert!(delete_unchanged(&a, &fa, || Ok(true)).is_err());

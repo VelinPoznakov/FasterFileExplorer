@@ -11,6 +11,7 @@ use fx_core::ops::Resolution;
 use parking_lot::Mutex;
 use std::cell::Cell;
 use std::fs;
+use std::os::windows::fs::OpenOptionsExt;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use windows::Win32::Storage::FileSystem::{
@@ -362,6 +363,224 @@ fn a_second_change_of_a_target_on_a_server_is_noticed() {
             });
         }
     });
+}
+
+/// Same with its date put back.
+#[test]
+fn a_target_with_its_date_put_back_is_asked_about_again() {
+    for (moving, far) in WAYS {
+        let (_t, d) = temp();
+        let source = write(&d.join("s/f"), "new");
+        let target = write(&d.join("t/f"), "old");
+        if held::facts(&literal(&target).unwrap(), false)
+            .unwrap()
+            .changed
+            == 0
+        {
+            println!("not tested: this drive does not keep the time of the last change");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        let asked = Cell::new(0);
+        let (out, _) = answered(transfer(moving, &[&source], &d.join("t")), far, |_| {
+            asked.set(asked.get() + 1);
+            if asked.get() > 1 {
+                return Resolution::Skip;
+            }
+            let date = date_of(&target);
+            fs::write(&target, "OLD").unwrap();
+            stamp(&target, date, 0);
+            Resolution::Replace
+        });
+        let what = format!("moving {moving} far {far}: {out:?}");
+        assert_eq!(asked.get(), 2, "{what}");
+        assert_eq!((read(&target), read(&source)), ("OLD".into(), "new".into()));
+    }
+}
+
+/// Something that changes nothing but the attributes again and again does not keep the user busy.
+#[test]
+fn harmless_changes_of_a_target_are_asked_about_once() {
+    for (moving, far) in WAYS {
+        let (_t, d) = temp();
+        let source = write(&d.join("s/f"), "new");
+        let target = write(&d.join("t/f"), "old");
+        std::thread::sleep(Duration::from_millis(100));
+        let asked = Cell::new(0u32);
+        let (out, _) = answered(transfer(moving, &[&source], &d.join("t")), far, |_| {
+            asked.set(asked.get() + 1);
+            disk::set_attributes(&target, 0x20 + asked.get() % 2 * 2).unwrap();
+            Resolution::Replace
+        });
+        let what = format!("moving {moving} far {far}: asked {} {out:?}", asked.get());
+        assert!((1..=2).contains(&asked.get()), "{what}");
+        assert!(out.errors.is_empty() && read(&target) == "new", "{what}");
+    }
+}
+
+/// Before the originals go the names of the copies must be on the disk. If that cannot be had, the originals stay.
+#[test]
+fn originals_stay_if_the_names_of_the_copies_may_not_last() {
+    if missing(RIGHTS) {
+        return;
+    }
+    for strict in [false, true] {
+        let (_t, d) = temp();
+        let (file, into) = (d.join("s/f"), d.join("t"));
+        fs::create_dir(d.join("s")).unwrap();
+        fs::create_dir(&into).unwrap();
+        if strict {
+            may_not_delete_in(&into);
+        }
+        // Large enough to have a temporary name first.
+        fs::write(&file, vec![5; 3 << 20]).unwrap();
+        let (arrived, at_the_stop) = channel();
+        let (go_on, wait) = channel();
+        STOPS.lock().push((file.clone(), arrived, wait));
+        let handle = start_engine(mv(&[&file], &into, false), 0, quiet(), true);
+        at_the_stop.recv_timeout(PATIENCE).unwrap();
+        // From now on nobody can open anything there for writing.
+        for path in [&into.join("f"), &into] {
+            let path = path.to_str().unwrap();
+            assert!(tool("icacls", &[path, "/deny", "*S-1-1-0:(WD,AD)"]));
+        }
+        go_on.send(()).unwrap();
+        let out = handle.outcome.recv_timeout(PATIENCE).unwrap();
+        tool("icacls", &[into.to_str().unwrap(), "/reset", "/T", "/C"]);
+        assert!(into.join("f").exists());
+        // Where that is to be expected, the file has been kept open for it.
+        assert_eq!(file.exists(), !strict, "{out:?}");
+        assert_eq!(out.errors.len(), usize::from(!strict), "{out:?}");
+    }
+}
+
+/// Where no file can be written to any more, the folder itself serves for that.
+#[test]
+fn names_in_a_folder_can_be_made_to_last() {
+    let (_t, d) = temp();
+    write(&d.join("f"), "x");
+    if missing(RIGHTS) {
+        println!("not tested: this drive may not be able to do that");
+    } else {
+        disk::flush_folder(&d).unwrap();
+    }
+    assert!(disk::flush_folder(&d.join("nothing")).is_err());
+}
+
+/// Every file created with lent rights in these folders is read for a moment, like by a virus scanner. The number: what others
+/// may do with it meanwhile.
+static VISITORS: Mutex<Vec<(PathBuf, u32)>> = Mutex::new(Vec::new());
+
+pub fn created(path: &Path) {
+    let path = crate::util::plain(path);
+    let visitors = VISITORS.lock();
+    if let Some((_, share)) = visitors.iter().find(|v| path.starts_with(&v.0)) {
+        let mut options = fs::OpenOptions::new();
+        let file = options.read(true).share_mode(*share).open(&path).unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(file);
+        });
+    }
+}
+
+/// A folder where nothing may be deleted, with such a visitor.
+fn visited(d: &Path, share: u32) -> PathBuf {
+    let strict = d.join("strict");
+    fs::create_dir(&strict).unwrap();
+    may_not_delete_in(&strict);
+    VISITORS.lock().push((strict.clone(), share));
+    strict
+}
+
+/// A virus scanner that looks at a new file does not make a copy fail, and does not cost a folder its protection.
+#[test]
+fn scanners_are_waited_for_where_nothing_may_be_deleted() {
+    if missing(RIGHTS) {
+        return;
+    }
+    // Reading and deleting, but not writing. Everybody has to share the deletion while our first handle is open.
+    let (_t, d) = temp();
+    let strict = visited(&d, 5);
+    let kind = held::unfinished_in(&literal(&strict).unwrap());
+    let is_protected = matches!(kind, held::Unfinished::WithLentRights(_));
+    let from = write(&d.join("s/f"), "one");
+    let out = run(copy(&[&from], &strict, false));
+    assert!(out.errors.is_empty(), "{out:?}");
+    assert_eq!(
+        (names(&strict), read(strict.join("f"))),
+        (vec!["f".into()], "one".into())
+    );
+    assert!(is_protected, "{kind:?}");
+}
+
+/// Only the file that was created gets the place, not one that has taken its name.
+#[test]
+fn a_file_put_in_the_place_of_a_new_one_is_noticed() {
+    if missing(RIGHTS) {
+        return;
+    }
+    let (_t, d) = temp();
+    let strict = d.join("strict");
+    fs::create_dir(&strict).unwrap();
+    may_not_delete_in(&strict);
+    let held::Unfinished::WithLentRights(lent) = held::unfinished_in(&literal(&strict).unwrap())
+    else {
+        panic!("not protected");
+    };
+    let path = literal(&strict.join(held::temporary_name())).unwrap();
+    let id = held::id_of(&lent.create(&path).unwrap()).unwrap();
+    fs::rename(&path, strict.join("away")).unwrap();
+    fs::write(&path, "other").unwrap();
+    assert!(held::Temporary::adopt_lent(path.clone(), &id).is_err());
+    assert_eq!(read(&path), "other");
+}
+
+/// Comparing large files takes long. It must not look as if nothing happened, and can be cancelled.
+#[test]
+fn comparing_shows_its_progress_and_can_be_cancelled() {
+    for cancel in [false, true] {
+        let (_t, d) = temp();
+        let (file, into) = (d.join("s/f"), d.join("t"));
+        fs::create_dir(d.join("s")).unwrap();
+        fs::create_dir(&into).unwrap();
+        fs::write(&file, vec![3; 400 << 20]).unwrap();
+        // Only by comparing can it be told whether the original is still the same.
+        let server = Server {
+            ahead: 0,
+            step: 1,
+            tells_changes: false,
+        };
+        let _server = server.holds(&d);
+        let (arrived, at_the_stop) = channel();
+        let (go_on, wait) = channel();
+        STOPS.lock().push((file.clone(), arrived, wait));
+        let handle = start_engine(mv(&[&file], &into, false), 0, quiet(), true);
+        at_the_stop.recv_timeout(PATIENCE).unwrap();
+        let before = handle.progress.lock().clone();
+        go_on.send(()).unwrap();
+        let mut seen = Vec::new();
+        let start = Instant::now();
+        let out = loop {
+            if let Ok(out) = handle.outcome.recv_timeout(Duration::from_millis(1)) {
+                break out;
+            }
+            assert!(start.elapsed() < PATIENCE);
+            let p = handle.progress.lock().clone();
+            if (p.done, p.total) != (before.done, before.total) {
+                seen.push((p.done, p.total, p.in_bytes));
+                if cancel && p.done > 0 {
+                    handle.control.cancel();
+                }
+            }
+        };
+        seen.dedup();
+        let size = 400 << 20;
+        let halfway = |p: &(u64, u64, bool)| p.0 > 0 && p.0 < p.1 && p.1 == size && p.2;
+        assert!(seen.iter().any(halfway), "{seen:?}");
+        assert_eq!((file.exists(), out.aborted), (cancel, cancel), "{out:?}");
+        assert!(out.errors.is_empty() && into.join("f").exists(), "{out:?}");
+    }
 }
 
 const KILLED_DIR: &str = "FX_KILLED_COPY_DIR";
