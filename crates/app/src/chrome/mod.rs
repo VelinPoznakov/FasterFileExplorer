@@ -454,7 +454,7 @@ pub fn is_working(app: &App) -> bool {
 }
 
 /// Closing the window while files are being processed asks first.
-fn close_request(ctx: &egui::Context, app: &mut App) {
+pub fn close_request(ctx: &egui::Context, app: &mut App) {
     if ctx.input(|i| i.viewport().close_requested())
         && is_working(app)
         && !app.chrome.dialogs.close_confirmed

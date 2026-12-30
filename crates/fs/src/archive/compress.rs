@@ -390,7 +390,8 @@ impl Writer<'_> {
                 write_error = Some(e.to_string());
                 e.to_string()
             })
-        });
+        })
+        .and_then(|()| unchanged(&details, &reader));
         if let Some(e) = write_error {
             return Err(e);
         }
@@ -443,8 +444,19 @@ fn prepare(job: &Job, file: &Source, buffer: &mut [u8]) -> Result<Prepared, Fail
         }
         builder.write_all(chunk).map_err(|e| e.to_string())
     })?;
+    unchanged(&details, &reader)?;
     let prepared = builder.finish().map_err(zip_error)?;
     Ok((prepared, details.companion()))
+}
+
+/// Better no file than one that is damaged without anybody knowing.
+fn unchanged(details: &Details, file: &File) -> Result<(), Failure> {
+    const CHANGED: &str = "The file was changed while it was being compressed. Close the program that uses it and try again.";
+    match details.is_current(file) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(Failure::Source(CHANGED.into())),
+        Err(e) => Err(Failure::Source(e.to_string())),
+    }
 }
 
 /// Pass the content to `write` in chunks, with progress.

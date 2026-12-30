@@ -152,6 +152,58 @@ fn everything_from_a_downloaded_archive_is_marked() {
     }
 }
 
+/// macOS notes in the mark that the user agreed to open the archive. It would then run what is in it without asking.
+#[test]
+fn approving_an_archive_does_not_approve_its_content() {
+    let t = tempfile::tempdir().unwrap();
+    let zip = t.path().join("a.zip");
+    unix_zip(&zip, &[(0o100_755, "App.app/run", b"#!/bin/sh\n")]);
+    set(&zip, QUARANTINE, &[b"00c3", &MARK[4..]].concat());
+    assert!(get(&zip, QUARANTINE).unwrap().starts_with(b"00c3"));
+    let dest = t.path().join("dest");
+    let out = extract(&zip, &dest, None);
+    assert!(out.errors.is_empty(), "{out:?}");
+    for item in ["App.app", "App.app/run"] {
+        assert_eq!(get(&dest.join(item), QUARANTINE).unwrap(), MARK, "{item}");
+    }
+}
+
+/// Compressed in memory, and directly into the archive.
+#[test]
+fn files_that_change_while_they_are_compressed_are_left_out_and_reported() {
+    let t = tempfile::tempdir().unwrap();
+    let (src, other) = (t.path().join("src"), t.path().join("other"));
+    fs::write(&other, noise(5 << 20)).unwrap();
+    let changes: [fn(&File); 3] = [
+        |f| f.set_len(300_000).unwrap(),
+        |f| f.set_len(20 << 20).unwrap(),
+        |f| std::os::unix::fs::FileExt::write_all_at(f, b"new", 2 << 20).unwrap(),
+    ];
+    for (size, sources) in [
+        (3 << 20, vec![src.clone()]),
+        (10 << 20, vec![src.clone(), other.clone()]),
+    ] {
+        for (i, change) in changes.into_iter().enumerate() {
+            fs::write(&src, noise(size)).unwrap();
+            let zip = t.path().join(format!("{size} {i}.zip"));
+            let path = src.clone();
+            let wake = in_the_middle(move || {
+                change(&fs::OpenOptions::new().write(true).open(&path).unwrap());
+            });
+            let out = finish(&start_compress(sources.clone(), zip.clone(), wake));
+            assert_eq!(out.errors[0].path, src, "{size} {i}: {out:?}");
+            assert!(out.errors[0].message.contains("changed"), "{out:?}");
+            if sources.len() > 1 {
+                assert_eq!(out.errors.len(), 1, "{out:?}");
+                assert_eq!(listed(&zip, ""), ["other"]);
+                run_in(t.path(), "/usr/bin/unzip", &["-tq", zip.to_str().unwrap()]);
+            } else {
+                assert!(!zip.exists(), "nothing is left to compress");
+            }
+        }
+    }
+}
+
 #[test]
 fn rights_are_kept_but_never_lent() {
     let t = tempfile::tempdir().unwrap();
