@@ -9,7 +9,8 @@ use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END,
 };
@@ -19,6 +20,8 @@ const THREADS: usize = 4;
 
 /// The name of a large file until it is complete.
 pub(super) const UNFINISHED: &str = "unfinished";
+pub(super) const UNFINISHED_MARKS: &str = "unfinished-changes";
+pub(super) const LOCK: &str = "lock";
 
 /// The thread asks the drive only when nobody else does, and yields the processor.
 pub(super) struct Quiet;
@@ -36,6 +39,57 @@ impl Drop for Quiet {
     fn drop(&mut self) {
         // SAFETY: as above.
         let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END) };
+    }
+}
+
+static PAUSES: AtomicUsize = AtomicUsize::new(0);
+/// Folders that are open at this moment.
+static READING: AtomicUsize = AtomicUsize::new(0);
+
+/// As long as this exists, no folders are read for the index of this window: nobody can rename a folder while one of those
+/// below it is open.
+#[derive(Debug)]
+pub struct Pause(());
+
+/// Waits until those just being read are closed, which takes a moment at most.
+pub fn pause() -> Pause {
+    PAUSES.fetch_add(1, Ordering::SeqCst);
+    let start = Instant::now();
+    while READING.load(Ordering::SeqCst) > 0 && start.elapsed() < Duration::from_millis(50) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    Pause(())
+}
+
+impl Drop for Pause {
+    fn drop(&mut self) {
+        PAUSES.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct Reading;
+
+impl Reading {
+    /// `None` if `stopped` while waiting.
+    fn new(stopped: impl Fn() -> bool) -> Option<Self> {
+        loop {
+            READING.fetch_add(1, Ordering::SeqCst);
+            let reading = Self;
+            if PAUSES.load(Ordering::SeqCst) == 0 {
+                return Some(reading);
+            }
+            drop(reading);
+            if stopped() {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        READING.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -57,6 +111,7 @@ struct Builder<'a> {
 struct Local {
     buffer: DirBuffer,
     listing: Listing,
+    scratch: Vec<u8>,
     page: Page,
     _quiet: Option<Quiet>,
 }
@@ -78,6 +133,7 @@ impl Visitor for Builder<'_> {
         Local {
             buffer: DirBuffer::new(),
             listing: Listing::default(),
+            scratch: Vec::new(),
             page: Page::default(),
             _quiet: self.quiet.then(Quiet::new).flatten(),
         }
@@ -92,6 +148,7 @@ impl Visitor for Builder<'_> {
         let Local {
             buffer,
             listing,
+            scratch,
             page,
             ..
         } = local;
@@ -101,7 +158,7 @@ impl Visitor for Builder<'_> {
                 below.push((list::child(&dir, &item.os_name()), item.id));
             }
         };
-        let known = self.base.and_then(|b| b.listing(id));
+        let known = self.base.and_then(|b| b.listing(id, scratch));
         if let Some(known) = known.filter(|known| listing.decode(known)) {
             page.add(id, |out| {
                 out.extend(known);
@@ -111,6 +168,9 @@ impl Visitor for Builder<'_> {
         } else {
             // A folder that cannot be read is left out, so whoever needs it will find out why.
             page.add(id, |out| {
+                let Some(_reading) = Reading::new(|| self.stopped()) else {
+                    return false;
+                };
                 let mut each = |chunk: list::Chunk| {
                     for item in chunk {
                         encode(out, &item);
@@ -137,13 +197,12 @@ impl Visitor for Builder<'_> {
     }
 }
 
-/// Only one program at a time writes index files.
+/// Only one program at a time writes index files. Not without their folder: see `keeper::forget`.
 pub(super) struct Turn(#[expect(dead_code, reason = "holds the lock")] File);
 
 impl Store {
     pub(super) fn turn(&self) -> Option<Turn> {
-        std::fs::create_dir_all(&self.dir).ok()?;
-        let file = File::create(self.dir.join("lock")).ok()?;
+        let file = File::create(self.dir.join(LOCK)).ok()?;
         file.try_lock().is_ok().then_some(Turn(file))
     }
 
@@ -247,7 +306,7 @@ impl Store {
 
     /// Write down what has changed, for the next start and for other windows.
     pub(super) fn save(&self, origin: &Origin, changes: &Changes, _turn: &Turn) -> io::Result<()> {
-        let new = self.dir.join("unfinished-changes");
+        let new = self.dir.join(UNFINISHED_MARKS);
         std::fs::write(&new, changes.marks(origin).to_bytes())?;
         std::fs::rename(&new, self.path(origin, MARKS))
     }

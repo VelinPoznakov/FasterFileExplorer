@@ -13,6 +13,7 @@ const SAME_EVERYWHERE: &[&str] = &[
     "https://github.com/VelinPoznakov/FasterFileExplorer/releases",
     "https://velinpoznakov.github.io/FasterFileExplorer/#download",
     "APPDATA",
+    "LOCALAPPDATA",
     "Library/Application Support",
     "HOME",
     "USERPROFILE",

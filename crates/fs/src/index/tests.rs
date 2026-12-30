@@ -21,6 +21,7 @@ impl Fixture {
         let root = temp.path().join("root");
         fs::create_dir(&root).unwrap();
         let store = Arc::new(Store::new(temp.path().join("index")));
+        fs::create_dir(&store.dir).unwrap();
         Self {
             _temp: temp,
             root,
@@ -114,7 +115,7 @@ fn unchanged_folders_come_from_the_index() {
         known.0[0]
             .get()
             .unwrap()
-            .listing(places[0].unwrap().folder)
+            .listing(places[0].unwrap().folder, &mut Vec::new())
             .is_some()
     );
 }
@@ -153,6 +154,65 @@ fn searches_show_what_is_on_the_drive_even_if_the_index_is_wrong() {
     assert_eq!(found, [("second hit", 3), ("hit", 11)]);
     // Each one once: a, b, deeper, two hits, two others.
     assert_eq!((stats.matched, stats.scanned), (2, 7));
+}
+
+/// The date of a folder changes with what is in it, and the list of changes says nothing about that.
+#[test]
+fn searches_for_dates_find_folders() {
+    use fx_core::query::Query;
+    use std::os::windows::fs::OpenOptionsExt;
+    let f = Fixture::new();
+    f.write("old/x", "x");
+    f.write("older/x", "x");
+    for name in ["old", "older"] {
+        let mut folder = fs::OpenOptions::new();
+        let folder = folder
+            .access_mode(0x100)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0);
+        let time = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1 << 30);
+        let folder = folder.open(f.root.join(name)).unwrap();
+        let times = fs::FileTimes::new().set_modified(time);
+        folder.set_times(times).unwrap();
+    }
+    f.build(false);
+    let find = |query: &str| {
+        let roots = [f.root.clone()];
+        let (known, places) = Known::below_with(&f.store, &roots, true);
+        let opts = crate::search::SearchOptions {
+            include_hidden: false,
+            include_system: false,
+            max_results: 100,
+        };
+        let found = Mutex::new(Vec::new());
+        crate::search::search_in(
+            |_| (known, places),
+            &roots,
+            &Query::parse(query, fx_core::format::now_filetime(), 0),
+            opts,
+            &CancelToken::new(),
+            &Default::default(),
+            &|batch| found.lock().extend(batch),
+        );
+        let mut names: Vec<_> = found
+            .into_inner()
+            .iter()
+            .map(|e| e.name.to_string())
+            .collect();
+        names.sort_unstable();
+        names
+    };
+    assert_eq!(find("date:2004 is:folder"), ["old", "older"]);
+    assert!(find("-date:2004 is:folder").is_empty());
+    f.write("old/new", "x");
+    // As the date was set by hand, Windows itself shows the new one only after this.
+    assert_eq!(fs::read_dir(f.root.join("old")).unwrap().count(), 2);
+    for _ in 0..2 {
+        assert_eq!(find("date:2004 is:folder"), ["older"]);
+        assert_eq!(find("-date:2004 is:folder"), ["old"]);
+        assert_eq!(find("-date:2004 is:folder ol"), ["old"]);
+        // Takes over what is known about the folder that both are in.
+        f.build(false);
+    }
 }
 
 #[test]
@@ -398,6 +458,24 @@ fn a_cancelled_build_leaves_nothing() {
     assert_eq!(names.len(), 1, "only the lock: {names:?}");
 }
 
+#[test]
+fn a_build_waits_while_files_are_being_moved() {
+    let f = Fixture::new();
+    f.write("a/b/x", "x");
+    let pause = pause();
+    std::thread::scope(|scope| {
+        let build = scope.spawn(|| f.build(false));
+        while !f.store.dir.join("unfinished").exists() && !build.is_finished() {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!build.is_finished());
+        fs::rename(f.root.join("a"), f.root.join("c")).unwrap();
+        drop(pause);
+    });
+    assert_eq!(f.check(), 1, "the root and the renamed one have changed");
+}
+
 /// Files come, go and move while index files are written: what is found afterwards is always the truth.
 #[test]
 fn changes_during_a_build_are_not_lost() {
@@ -454,6 +532,7 @@ fn bench_real_drive() {
             s.changes.changed.len(),
             s.busy.len()
         );
-        println!("root known: {}", s.listing(place.id).is_some());
+        let root = s.listing(place.id, &mut Vec::new()).is_some();
+        println!("root known: {root}");
     }
 }

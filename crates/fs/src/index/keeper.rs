@@ -1,5 +1,5 @@
 //! Keeps the index files up to date while the app is running.
-use super::build::{Quiet, UNFINISHED, now};
+use super::build::{LOCK, Quiet, UNFINISHED, UNFINISHED_MARKS, now};
 use super::{Journal, LISTINGS, MARKS, Snapshot, Store, locate};
 use fx_core::CancelToken;
 use parking_lot::{Condvar, Mutex};
@@ -45,7 +45,7 @@ pub(super) fn store() -> Option<Arc<Store>> {
 pub fn start(dir: PathBuf) {
     let mut keeper = KEEPER.lock();
     // The files of the user are not to be written with the rights of an administrator.
-    if keeper.is_some() || super::is_elevated() {
+    if super::is_elevated() || keeper.as_ref().is_some_and(|k| !k.thread.is_finished()) {
         return;
     }
     let store = Arc::new(Store::new(dir));
@@ -53,7 +53,7 @@ pub fn start(dir: PathBuf) {
     let bell = Arc::new((Mutex::new(()), Condvar::new()));
     let work = {
         let (store, cancel, bell) = (store.clone(), cancel.clone(), bell.clone());
-        move || keep(&store, &cancel, &bell)
+        move || keep(&store, &cancel, &bell, FIRST, &drives)
     };
     let thread = std::thread::Builder::new().name("fx-index".into());
     if let Ok(thread) = thread.spawn(work) {
@@ -80,17 +80,23 @@ pub fn stop() {
     let _ = keeper.thread.join();
 }
 
-/// Delete the index files in `dir`. Those still in use by another window are left to it.
+/// Delete the index files and their folder. Other windows notice that it is gone, and give up as well.
 pub fn forget(dir: &Path) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
         let ours = path
             .extension()
             .is_some_and(|e| e == LISTINGS || e == MARKS);
-        if ours || path.ends_with(UNFINISHED) {
+        if ours
+            || [UNFINISHED, UNFINISHED_MARKS, LOCK]
+                .map(|n| path.ends_with(n))
+                .contains(&true)
+        {
             let _ = std::fs::remove_file(path);
         }
     }
+    // Only if it is empty.
+    let _ = std::fs::remove_dir(dir);
 }
 
 /// Files of drives that have not been here for a long time.
@@ -110,10 +116,18 @@ fn discard_old(dir: &Path) {
     }
 }
 
-fn keep(store: &Store, cancel: &CancelToken, (look, bell): &(Mutex<()>, Condvar)) {
+/// `drives`: the folders to keep an index for.
+fn keep(
+    store: &Store,
+    cancel: &CancelToken,
+    (look, bell): &(Mutex<()>, Condvar),
+    first: Duration,
+    drives: &dyn Fn() -> Vec<PathBuf>,
+) {
     let _quiet = Quiet::new();
+    let _ = std::fs::create_dir_all(&store.dir);
     discard_old(&store.dir);
-    let mut wait = FIRST;
+    let mut wait = first;
     let mut kept: Vec<Kept> = Vec::new();
     loop {
         {
@@ -122,7 +136,8 @@ fn keep(store: &Store, cancel: &CancelToken, (look, bell): &(Mutex<()>, Condvar)
                 bell.wait_for(&mut look, wait);
             }
         }
-        if cancel.is_cancelled() {
+        // Without the folder: switched off in another window.
+        if cancel.is_cancelled() || !store.dir.is_dir() {
             return;
         }
         wait = SELDOM;
@@ -261,6 +276,49 @@ fn has_room(dir: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On a computer that has never had an index, up to the moment it is switched off in another window.
+    #[test]
+    fn from_the_first_start_to_the_end() {
+        if is_saving_power() {
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("root");
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        let dir = t.path().join("app").join("index");
+        let store = Store::new(dir.clone());
+        let cancel = CancelToken::new();
+        let bell = Default::default();
+        let volume = locate(&root).unwrap().volume;
+        std::thread::scope(|scope| {
+            let keeper = scope.spawn(|| {
+                keep(&store, &cancel, &bell, Duration::ZERO, &|| {
+                    vec![root.clone()]
+                });
+            });
+            let start = Instant::now();
+            while store.files(volume).is_empty() && start.elapsed() < Duration::from_secs(30) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let known = store.snapshot(volume, &root).map(|s| s.index.folders());
+            std::fs::write(dir.join("not ours"), "").unwrap();
+            forget(&dir);
+            assert!(dir.is_dir());
+            std::fs::remove_file(dir.join("not ours")).unwrap();
+            forget(&dir);
+            let gone = !dir.exists();
+            while !keeper.is_finished() && start.elapsed() < Duration::from_secs(60) {
+                bell.1.notify_all();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let gave_up = keeper.is_finished();
+            cancel.cancel();
+            bell.1.notify_all();
+            assert_eq!(known, Some(3));
+            assert!(gone && gave_up && !dir.exists());
+        });
+    }
 
     #[test]
     fn looks_more_often_when_more_is_going_on() {

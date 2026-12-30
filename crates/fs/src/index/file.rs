@@ -10,13 +10,9 @@ use fx_core::entry::{ATTR_DIRECTORY, ATTR_REPARSE_POINT};
 use parking_lot::Mutex;
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom, Write};
-use std::os::windows::io::AsRawHandle;
-use std::path::Path;
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
-use windows::Win32::System::Memory::{
-    CreateFileMappingW, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READONLY,
-    UnmapViewOfFile,
-};
+use std::os::windows::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// To be changed together with the format.
 const MAGIC: u64 = u64::from_le_bytes(*b"FFEindx1");
@@ -385,77 +381,112 @@ impl Writer {
 // ---------------------------------------------------------------------------------------------------------------------
 // Reading
 
-/// A file in memory, as long as it is needed. Pages are read when they are touched and can be dropped at any time, so this
-/// costs hardly any memory of our own.
-struct Mapped {
-    start: *const u8,
-    len: usize,
+pub(super) struct Index {
+    path: PathBuf,
+    pub origin: Origin,
+    rows_at: u64,
+    rows: usize,
+    /// The first folder of every `BLOCK` rows.
+    first: Vec<u64>,
 }
 
-// SAFETY: read-only memory that lives as long as the value.
-unsafe impl Send for Mapped {}
-// SAFETY: as above.
-unsafe impl Sync for Mapped {}
+/// So many rows are searched at a time.
+const BLOCK: usize = 128;
 
-impl Mapped {
-    fn new(file: &File) -> io::Result<Self> {
-        let len = usize::try_from(file.metadata()?.len()).map_err(io::Error::other)?;
-        // SAFETY: the file is open; a successful view covers all of it and stays valid after the handles are closed.
-        unsafe {
-            let mapping = CreateFileMappingW(
-                HANDLE(file.as_raw_handle()),
-                None,
-                PAGE_READONLY,
-                0,
-                0,
-                None,
-            )?;
-            let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
-            let failed = io::Error::last_os_error();
-            let _ = CloseHandle(mapping);
-            if view.Value.is_null() {
-                return Err(failed);
-            }
-            Ok(Self {
-                start: view.Value.cast::<u8>(),
-                len,
-            })
+/// What has been read of a file, piece by piece as it is needed, for all threads of a search. The file is not mapped into
+/// memory: a damaged spot on the drive is then an error like any other, and not the end of the program.
+pub(super) struct Content {
+    file: OnceLock<Option<File>>,
+    pieces: Vec<OnceLock<Option<Box<[u8]>>>>,
+}
+
+const PIECE: usize = 256 << 10;
+
+impl Content {
+    pub fn new(index: &Index) -> Self {
+        let pieces = index.len().div_ceil(PIECE as u64);
+        Self {
+            file: OnceLock::new(),
+            pieces: (0..pieces).map(|_| OnceLock::new()).collect(),
         }
     }
 
-    fn bytes(&self) -> &[u8] {
-        // SAFETY: the view has this length. Nobody writes to it: index files are complete before they get their name, and
-        // Windows does not let anybody shorten a mapped file.
-        unsafe { std::slice::from_raw_parts(self.start, self.len) }
-    }
-}
-
-impl Drop for Mapped {
-    fn drop(&mut self) {
-        // SAFETY: our own view, no longer used by anybody.
-        let _ = unsafe {
-            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
-                Value: self.start.cast_mut().cast(),
-            })
+    fn piece(&self, index: &Index, number: usize) -> Option<&[u8]> {
+        let read = || {
+            let file = self.file.get_or_init(|| File::open(&index.path).ok());
+            let at = (number * PIECE) as u64;
+            let len = index.len().checked_sub(at)?.min(PIECE as u64);
+            let mut bytes = vec![0; len as usize];
+            read_at(file.as_ref()?, at, &mut bytes).ok()?;
+            Some(bytes.into_boxed_slice())
         };
+        self.pieces.get(number)?.get_or_init(read).as_deref()
+    }
+
+    /// `scratch` is only used for what is not in one piece.
+    fn get<'a>(
+        &'a self,
+        index: &Index,
+        at: u64,
+        len: usize,
+        scratch: &'a mut Vec<u8>,
+    ) -> Option<&'a [u8]> {
+        let at = usize::try_from(at).ok()?;
+        let (mut number, start) = (at / PIECE, at % PIECE);
+        let first = self.piece(index, number)?;
+        if start + len <= PIECE {
+            return first.get(start..start + len);
+        }
+        scratch.clear();
+        scratch.extend(first.get(start..)?);
+        while scratch.len() < len {
+            number += 1;
+            let next = self.piece(index, number)?;
+            scratch.extend(next.get(..(len - scratch.len()).min(PIECE))?);
+        }
+        Some(scratch)
     }
 }
 
-pub(super) struct Index {
-    file: Mapped,
-    pub origin: Origin,
-    rows: std::ops::Range<usize>,
+fn read_at(file: &File, mut at: u64, mut into: &mut [u8]) -> io::Result<()> {
+    while !into.is_empty() {
+        match file.seek_read(into, at)? {
+            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+            n => {
+                at += n as u64;
+                into = &mut into[n..];
+            }
+        }
+    }
+    Ok(())
 }
 
 impl Index {
     pub fn open(path: &Path) -> io::Result<Self> {
-        let file = Mapped::new(&File::open(path)?)?;
-        Self::check(file).ok_or_else(|| io::ErrorKind::InvalidData.into())
+        let file = File::open(path)?;
+        let mut header = [0; HEADER];
+        read_at(&file, 0, &mut header)?;
+        let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+        let (origin, rows_at, len) =
+            Self::header(&header, file.metadata()?.len()).ok_or_else(invalid)?;
+        let mut rows = vec![0; len];
+        read_at(&file, rows_at, &mut rows)?;
+        if hash(&rows).to_le_bytes() != header[HEADER - 8..HEADER - 4] {
+            return Err(invalid());
+        }
+        let first = rows.chunks(BLOCK * ROW);
+        let first = first.map(|block| Bytes(block).u64().unwrap_or_default());
+        Ok(Self {
+            path: path.to_path_buf(),
+            origin,
+            rows_at,
+            rows: len / ROW,
+            first: first.collect(),
+        })
     }
 
-    fn check(file: Mapped) -> Option<Self> {
-        let bytes = file.bytes();
-        let header = bytes.get(..HEADER)?;
+    /// Also returns where the rows are, and their length.
+    fn header(header: &[u8; HEADER], file: u64) -> Option<(Origin, u64, usize)> {
         if hash(&header[..HEADER - 4]).to_le_bytes() != header[HEADER - 4..] {
             return None;
         }
@@ -472,31 +503,45 @@ impl Index {
             begun: field()?,
             elevated: field()? != 0,
         };
-        let start = usize::try_from(field()?).ok()?;
-        let len = usize::try_from(field()?).ok()?.checked_mul(ROW)?;
-        let rows = start..start.checked_add(len)?;
-        if hash(bytes.get(rows.clone())?).to_le_bytes() != header[HEADER - 8..HEADER - 4] {
-            return None;
-        }
-        Some(Self { origin, rows, file })
+        let start = field()?;
+        let len = field()?.checked_mul(ROW as u64)?;
+        (start.checked_add(len)? <= file).then_some(())?;
+        Some((origin, start, usize::try_from(len).ok()?))
     }
 
     pub fn folders(&self) -> usize {
-        self.rows.len() / ROW
+        self.rows
+    }
+
+    fn len(&self) -> u64 {
+        self.rows_at + (self.rows * ROW) as u64
     }
 
     /// What `encode` has written for the items of this folder.
-    pub fn listing(&self, folder: u64) -> Option<&[u8]> {
-        let bytes = self.file.bytes();
-        let rows = bytes[self.rows.clone()].as_chunks::<ROW>().0;
+    pub fn listing<'a>(
+        &self,
+        folder: u64,
+        content: &'a Content,
+        scratch: &'a mut Vec<u8>,
+    ) -> Option<&'a [u8]> {
+        let block = self
+            .first
+            .partition_point(|&first| first <= folder)
+            .checked_sub(1)?;
+        let len = BLOCK.min(self.rows - block * BLOCK) * ROW;
+        let at = self.rows_at + (block * BLOCK * ROW) as u64;
+        let rows = content.get(self, at, len, scratch)?.as_chunks::<ROW>().0;
         let row = rows
             .binary_search_by_key(&folder, |row| Bytes(row).u64().unwrap_or_default())
             .ok()?;
         let mut row = Bytes(&rows[row][8..]);
-        let at = usize::try_from(row.u64()?).ok()?;
-        let len = u32::from_le_bytes(row.take(4)?.try_into().ok()?) as usize;
-        let listing = bytes.get(at..at.checked_add(len)?)?;
-        (hash(listing).to_le_bytes() == *row.0).then_some(listing)
+        let at = row.u64()?;
+        let len = u32::from_le_bytes(row.take(4)?.try_into().ok()?);
+        let expected: [u8; 4] = row.0.try_into().ok()?;
+        // The listings are in front of the rows.
+        (at.checked_add(len.into())? <= self.rows_at).then_some(())?;
+        let listing = content.get(self, at, len as usize, scratch)?;
+        (hash(listing).to_le_bytes() == expected).then_some(listing)
     }
 }
 
@@ -572,12 +617,82 @@ mod tests {
         let index = Index::open(&path).unwrap();
         assert_eq!((index.origin, index.folders()), (ORIGIN, 4));
         let mut listing = Listing::default();
+        let content = Content::new(&index);
+        let mut scratch = Vec::new();
         for folder in [5, 6, 70, u64::MAX] {
-            assert!(listing.decode(index.listing(folder).unwrap()));
+            assert!(listing.decode(index.listing(folder, &content, &mut scratch).unwrap()));
             assert_eq!(listing.items().collect::<Vec<_>>(), items);
         }
-        assert!(index.listing(99).is_none());
-        assert!(index.listing(0).is_none());
+        assert!(index.listing(99, &content, &mut scratch).is_none());
+        assert!(index.listing(0, &content, &mut scratch).is_none());
+    }
+
+    #[test]
+    fn listings_across_the_borders_of_pieces() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x");
+        let writer = Writer::new(File::create(&path).unwrap()).unwrap();
+        let lens = [PIECE - HEADER, PIECE, 1, PIECE - 2, 2, 0, 5 * PIECE / 2, 7];
+        let listing = |i: usize| (0..lens[i]).map(move |n| (n * 7 + n / PIECE + i) as u8);
+        let mut page = Page::default();
+        for i in 0..lens.len() {
+            page.add(i as u64, |out| {
+                out.extend(listing(i));
+                true
+            });
+        }
+        writer.write(&mut page).unwrap();
+        writer.finish(ORIGIN).unwrap();
+        let index = Index::open(&path).unwrap();
+        let content = Content::new(&index);
+        let mut scratch = Vec::new();
+        for i in (0..lens.len()).chain((0..lens.len()).rev()) {
+            let found = index.listing(i as u64, &content, &mut scratch).unwrap();
+            assert!(found.iter().copied().eq(listing(i)), "{i}");
+        }
+    }
+
+    #[test]
+    fn many_folders_of_several_drives() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = names();
+        let items = sample(&names);
+        let indexes = [1, 2].map(|drive: u64| {
+            let path = dir.path().join(drive.to_string());
+            let writer = Writer::new(File::create(&path).unwrap()).unwrap();
+            let mut page = Page::default();
+            for folder in (1..=1000).rev() {
+                let item = &items[((folder + drive) % 2) as usize];
+                page.add(folder * 3, |out| {
+                    encode(out, item);
+                    true
+                });
+            }
+            writer.write(&mut page).unwrap();
+            let origin = Origin {
+                volume: drive,
+                ..ORIGIN
+            };
+            writer.finish(origin).unwrap();
+            Index::open(&path).unwrap()
+        });
+        let mut listing = Listing::default();
+        let contents = indexes.each_ref().map(Content::new);
+        let mut scratch = Vec::new();
+        for folder in 0..3010 {
+            for ((index, content), drive) in indexes.iter().zip(&contents).zip([1, 2]) {
+                let found = index.listing(folder, content, &mut scratch);
+                assert_eq!(
+                    found.is_some(),
+                    folder % 3 == 0 && (3..=3000).contains(&folder)
+                );
+                if let Some(found) = found {
+                    assert!(listing.decode(found));
+                    let item = &items[((folder / 3 + drive) % 2) as usize];
+                    assert!(listing.items().eq([*item]));
+                }
+            }
+        }
     }
 
     /// Whatever has happened to the file: either a folder is as it was, or it is not in there.
@@ -596,13 +711,17 @@ mod tests {
                 return 0;
             };
             assert_eq!(index.origin, ORIGIN);
-            let intact = [5, 6].into_iter().filter_map(|f| index.listing(f));
-            intact
-                .inspect(|bytes| {
+            let content = Content::new(&index);
+            let mut scratch = Vec::new();
+            let mut intact = 0;
+            for folder in [5, 6] {
+                if let Some(bytes) = index.listing(folder, &content, &mut scratch) {
                     assert!(listing.decode(bytes));
                     assert_eq!(listing.items().collect::<Vec<_>>(), items);
-                })
-                .count()
+                    intact += 1;
+                }
+            }
+            intact
         };
         assert_eq!(check(&good), 2);
         for at in 0..good.len() {

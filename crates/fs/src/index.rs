@@ -6,8 +6,10 @@
 //! ever. If the list does not reach back far enough, or anything else is not as expected, the whole index is dropped.
 //! Folders are known by their numbers, so moving or renaming one does not touch what is known about those in it.
 //!
+//! The date of a folder is not on the list: it changes with every item in it. So it is never taken from the index.
+//!
 //! Known limits: other systems that write to the drive (dual boot) may leave no trace in the list, therefore everything is
-//! read anew after some days. The size that a folder shows for a file with several names (hard links) can lag behind, as it
+//! read anew after some days, and external drives have no index. The size that a folder shows for a file with several names (hard links) can lag behind, as it
 //! does without an index. The same goes for a file that a program has kept open since before the list begins: NTFS itself
 //! brings the size in the folder up to date late, and the list has it only when the file is closed.
 mod build;
@@ -15,6 +17,8 @@ mod file;
 mod journal;
 mod keeper;
 
+pub use build::{Pause, pause};
+use file::Content;
 pub(crate) use file::{Items, Listing};
 pub use keeper::{forget, start, stop};
 
@@ -31,8 +35,14 @@ use std::sync::{Arc, OnceLock};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::Storage::FileSystem::{
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FileIdInfo, GetDriveTypeW,
-    GetFileInformationByHandleEx, GetVolumeInformationByHandleW, GetVolumePathNameW,
+    BusType1394, BusTypeSd, BusTypeUsb, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FileIdInfo,
+    GetDriveTypeW, GetFileInformationByHandleEx, GetVolumeInformationByHandleW,
+    GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
+};
+use windows::Win32::System::IO::DeviceIoControl;
+use windows::Win32::System::Ioctl::{
+    IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_ADAPTER_DESCRIPTOR,
+    STORAGE_PROPERTY_QUERY, StorageAdapterProperty,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::PCWSTR;
@@ -95,7 +105,7 @@ pub(crate) fn identity(folder: &Handle) -> io::Result<Identity> {
 }
 
 /// `None` if there cannot be an index for this folder: only drives in this computer with NTFS have a list of changes that
-/// can be relied on.
+/// can be relied on. An external one may have been written to by other systems in the meantime.
 fn locate(folder: &Path) -> Option<Identity> {
     let handle = win::open_existing(folder, 0, FILE_FLAG_BACKUP_SEMANTICS).ok()?;
     let mut system = [0u16; 16];
@@ -115,7 +125,59 @@ fn locate(folder: &Path) -> Option<Identity> {
         GetVolumePathNameW(PCWSTR(path.as_ptr()), &mut volume).ok()?;
         GetDriveTypeW(PCWSTR(volume.as_ptr()))
     };
-    (kind == DRIVE_FIXED).then(|| identity(&handle).ok())?
+    if kind != DRIVE_FIXED {
+        return None;
+    }
+    let mut name = [0u16; 64];
+    // Fails for letters that stand for a folder (`subst`).
+    // SAFETY: as above.
+    unsafe { GetVolumeNameForVolumeMountPointW(PCWSTR(volume.as_ptr()), &mut name) }.ok()?;
+    let name = String::from_utf16_lossy(&name[..name.iter().position(|&c| c == 0)?]);
+    if is_external(&name) {
+        return None;
+    }
+    let Identity { volume, id } = identity(&handle).ok()?;
+    // A copy of a drive has the same serial number.
+    let mut key = IdHasher(volume);
+    key.write(name.as_bytes());
+    Some(Identity {
+        volume: key.finish(),
+        id,
+    })
+}
+
+/// Whether the drive is connected in a way that is meant for unplugging. Windows calls large ones "fixed" as well.
+/// `volume`: its name, \\?\Volume{...}\
+fn is_external(volume: &str) -> bool {
+    // Without the backslash it is the drive and not its root folder.
+    let device = Path::new(volume.trim_end_matches('\\'));
+    let Ok(device) = win::open_existing(device, 0, Default::default()) else {
+        return false;
+    };
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageAdapterProperty,
+        QueryType: PropertyStandardQuery,
+        ..Default::default()
+    };
+    let mut answer = STORAGE_ADAPTER_DESCRIPTOR::default();
+    let mut len = 0;
+    // SAFETY: both structures are passed with their sizes.
+    let result = unsafe {
+        DeviceIoControl(
+            device.raw(),
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            Some((&raw const query).cast()),
+            size_of_val(&query) as u32,
+            Some((&raw mut answer).cast()),
+            size_of_val(&answer) as u32,
+            Some(&mut len),
+            None,
+        )
+    };
+    let external = [BusTypeUsb, BusType1394, BusTypeSd].map(|b| b.0);
+    result.is_ok()
+        && len as usize >= size_of_val(&answer)
+        && external.contains(&i32::from(answer.BusType))
 }
 
 fn is_elevated() -> bool {
@@ -210,6 +272,7 @@ struct State(Option<(Arc<Index>, Changes)>);
 /// The same at a certain moment.
 struct Snapshot {
     index: Arc<Index>,
+    content: Content,
     changes: Changes,
     /// Folders with files that are being written.
     busy: IdSet,
@@ -217,11 +280,11 @@ struct Snapshot {
 
 impl Snapshot {
     /// `None`: it has to be read from the drive.
-    fn listing(&self, folder: u64) -> Option<&[u8]> {
+    fn listing<'a>(&'a self, folder: u64, scratch: &'a mut Vec<u8>) -> Option<&'a [u8]> {
         if self.changes.changed.contains(&folder) || self.busy.contains(&folder) {
             return None;
         }
-        self.index.listing(folder)
+        self.index.listing(folder, &self.content, scratch)
     }
 }
 
@@ -301,6 +364,7 @@ impl Store {
         let (index, changes) = state.0.insert(now?);
         Some(Snapshot {
             index: index.clone(),
+            content: Content::new(index),
             busy: changes.open.values().copied().collect(),
             changes: changes.clone(),
         })
@@ -382,7 +446,7 @@ impl Known {
     ) -> io::Result<()> {
         let known = at.and_then(|at| {
             let volume = self.0.get(usize::from(at.volume))?;
-            volume.get()?.listing(at.folder)
+            volume.get()?.listing(at.folder, &mut buffers.scratch)
         });
         if let Some(listing) = known
             && buffers.listing.decode(listing)
@@ -417,6 +481,7 @@ impl Known {
 pub(crate) struct Buffers {
     dir: DirBuffer,
     listing: Listing,
+    scratch: Vec<u8>,
 }
 
 impl Buffers {
@@ -424,6 +489,7 @@ impl Buffers {
         Self {
             dir: DirBuffer::new(),
             listing: Listing::default(),
+            scratch: Vec::new(),
         }
     }
 }

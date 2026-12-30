@@ -80,6 +80,7 @@ pub(crate) fn search_in(
         starts: &roots,
         query,
         needles: Needles::new(query.content.iter().map(String::as_str)),
+        dated: query.has_date(),
         opts,
         cancel,
         roots: keys,
@@ -119,6 +120,8 @@ struct Searcher<'a> {
     starts: &'a [PathBuf],
     query: &'a Query,
     needles: Needles,
+    /// Whether the query asks for dates.
+    dated: bool,
     opts: SearchOptions,
     cancel: &'a CancelToken,
     /// `path_key`s of the roots if there are several: each is walked once on its own, never as part of another one.
@@ -183,7 +186,9 @@ impl Searcher<'_> {
                         tasks.push(Task::Folder(path.into(), at));
                     }
                 }
-                if !self.matches(&entry) {
+                // Nobody tells the index when the date of a folder changes.
+                let undated = from_index && self.dated && raw.is_dir();
+                if !(self.matches(&entry) || undated && self.query.may_match(&entry)) {
                     continue;
                 }
                 if from_index {

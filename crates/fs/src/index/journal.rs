@@ -95,8 +95,9 @@ impl Journal {
             }?;
             let words = &buffer[..(len as usize).div_ceil(8).min(BUFFER_WORDS)];
             let next = parse(words, each).ok_or(io::ErrorKind::InvalidData)?;
+            // Something is still missing.
             if next <= at {
-                break;
+                return Err(io::ErrorKind::InvalidData.into());
             }
             at = next;
         }

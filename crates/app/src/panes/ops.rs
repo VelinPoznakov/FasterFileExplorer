@@ -62,6 +62,8 @@ pub struct OpInner {
     pub(super) entry: Option<UndoEntry>,
     /// `PaneInner::moves` of every pane when the operation was started.
     pub(super) moves: Vec<(u64, u64)>,
+    /// Until it has ended.
+    pub(super) pause: Option<fx_fs::index::Pause>,
 }
 
 pub(super) type Finish = Box<dyn FnOnce(&mut App, &OpOutcome) + Send>;
@@ -97,8 +99,9 @@ pub fn launch(app: &mut App, op: Prepared) {
     let Prepared {
         label,
         request,
-        inner,
+        mut inner,
     } = op;
+    inner.pause = Some(fx_fs::index::pause());
     let wake = paced_wake(&app.ctx);
     let handle = match request {
         OpRequest::Compress { sources, zip } => fx_fs::archive::start_compress(sources, zip, wake),

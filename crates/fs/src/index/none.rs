@@ -7,6 +7,13 @@ pub fn start(_dir: PathBuf) {}
 pub fn stop() {}
 pub fn forget(_dir: &Path) {}
 
+#[derive(Debug)]
+pub struct Pause(());
+
+pub fn pause() -> Pause {
+    Pause(())
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum At {}
 
