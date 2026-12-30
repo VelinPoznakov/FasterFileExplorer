@@ -363,6 +363,21 @@ fn view_shortcuts() {
     assert_eq!(app(&ui).settings.side_pane, SidePane::Preview);
 }
 
+/// What only Windows can do is not offered anywhere else.
+#[test]
+fn commands_fit_the_system() {
+    let dir = temp();
+    let mut ui = open(&[dir.path()]);
+    for (typed, everywhere) in [("Map network drive", false), ("New window", true)] {
+        press(&mut ui, CTRL | Modifiers::SHIFT, Key::P);
+        type_text(&mut ui, typed);
+        ui.run_steps(2);
+        let offered = ui.query_all_by_label(typed).next().is_some();
+        assert_eq!(offered, everywhere || cfg!(windows), "{typed}");
+        press(&mut ui, Modifiers::NONE, Key::Escape);
+    }
+}
+
 #[test]
 fn palette_finds_and_runs_commands() {
     let dir = temp();

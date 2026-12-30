@@ -356,6 +356,10 @@ fn single_entries(ui: &mut Ui, app: &mut App, t: &Theme, s: &Single) {
         );
         return;
     }
+    // The rest is only there on Windows so far.
+    if !cfg!(windows) {
+        return;
+    }
     entry(
         ui,
         app,
@@ -487,6 +491,9 @@ fn background(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, pos: Pos2) {
 }
 
 fn more(ui: &mut Ui, app: &mut App, t: &Theme, background: bool, pos: Pos2) {
+    if !cfg!(windows) {
+        return;
+    }
     menu_separator(ui, t);
     if MenuItem::new(Icon::More, tr("Show more options"))
         .shortcut("Shift+F10")

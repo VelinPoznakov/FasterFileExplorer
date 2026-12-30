@@ -670,7 +670,7 @@ fn eject_button(ui: &Ui, app: &mut App, t: &Theme, row: &Row, rect: Rect) -> boo
     let Some(drive) = app.chrome.places.drives.get(i) else {
         return false;
     };
-    if !matches!(drive.kind, DriveKind::Removable | DriveKind::Optical) {
+    if !cfg!(windows) || !matches!(drive.kind, DriveKind::Removable | DriveKind::Optical) {
         return false;
     }
     let root = drive.root.clone();
@@ -734,7 +734,7 @@ fn row_menu(app: &mut App, t: &Theme, row: &Row, resp: &Response) {
                 app.push(Action::ConfirmEmptyRecycleBin);
             }
         }
-        if matches!(loc, Location::ThisPc | Location::Network) {
+        if cfg!(windows) && matches!(loc, Location::ThisPc | Location::Network) {
             menu_separator(ui, t);
             if MenuItem::new(Icon::MapDrive, tr("Map network drive"))
                 .show(ui, t)
