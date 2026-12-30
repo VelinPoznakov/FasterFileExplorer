@@ -594,6 +594,83 @@ fn in_the_middle(action: impl Fn() + Send + Sync + 'static) -> Wake {
     })
 }
 
+fn overwrite(mut file: &File, at: u64) {
+    use std::io::{Seek, SeekFrom};
+    file.seek(SeekFrom::Start(at)).unwrap();
+    file.write_all(b"new").unwrap();
+}
+
+/// Compressed in memory, and directly into the archive.
+#[test]
+fn files_that_change_while_they_are_compressed_are_left_out_and_reported() {
+    let t = tempfile::tempdir().unwrap();
+    let (src, other) = (t.path().join("src"), t.path().join("other"));
+    fs::write(&other, noise(5 << 20)).unwrap();
+    let changes: [fn(&File); 3] = [
+        |f| f.set_len(300_000).unwrap(),
+        |f| f.set_len(20 << 20).unwrap(),
+        |f| overwrite(f, 2 << 20),
+    ];
+    for (size, sources) in [
+        (3 << 20, vec![src.clone()]),
+        (10 << 20, vec![src.clone(), other.clone()]),
+    ] {
+        for (i, change) in changes.into_iter().enumerate() {
+            fs::write(&src, noise(size)).unwrap();
+            let zip = t.path().join(format!("{size} {i}.zip"));
+            let path = src.clone();
+            let wake = in_the_middle(move || {
+                change(&fs::OpenOptions::new().write(true).open(&path).unwrap());
+            });
+            let out = finish(&start_compress(sources.clone(), zip.clone(), wake));
+            assert_eq!(out.errors[0].path, src, "{size} {i}: {out:?}");
+            assert!(out.errors[0].message.contains("changed"), "{out:?}");
+            if sources.len() > 1 {
+                assert_eq!(out.errors.len(), 1, "{out:?}");
+                assert_eq!(listed(&zip, ""), ["other"]);
+                // Nothing in the archive is in the way of other programs.
+                #[cfg(target_os = "macos")]
+                macos::run("/usr/bin/unzip", &["-tq"], &zip);
+                let dest = t.path().join(format!("{i}"));
+                assert!(extract(&zip, &dest, None).errors.is_empty());
+                assert!(fs::read(dest.join("other")).unwrap() == fs::read(&other).unwrap());
+            } else {
+                assert!(!zip.exists(), "nothing is left to compress");
+            }
+        }
+    }
+}
+
+#[test]
+fn files_that_others_only_look_at_are_not_reported_as_changed() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("src");
+    for size in [3 << 20, 10 << 20] {
+        let data = noise(size);
+        fs::write(&src, &data).unwrap();
+        let path = src.clone();
+        // Read by somebody else, who also changes what does not belong to the content.
+        let wake = in_the_middle(move || {
+            assert_eq!(fs::read(&path).unwrap().len(), size);
+            let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+            let accessed = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+            file.set_times(fs::FileTimes::new().set_accessed(accessed))
+                .unwrap();
+            let mut permissions = path.metadata().unwrap().permissions();
+            permissions.set_readonly(true);
+            fs::set_permissions(&path, permissions).unwrap();
+        });
+        let zip = t.path().join(format!("{size}.zip"));
+        let out = finish(&start_compress(vec![src.clone()], zip.clone(), wake));
+        assert!(out.errors.is_empty(), "{out:?}");
+        let dest = t.path().join(format!("{size}"));
+        assert!(extract(&zip, &dest, None).errors.is_empty());
+        assert!(fs::read(dest.join("src")).unwrap() == data);
+        assert!(src.metadata().unwrap().permissions().readonly());
+        fs::remove_file(&src).unwrap();
+    }
+}
+
 const CHILD_JOB: &str = "FX_FS_TEST_JOB";
 const CHILD_DIR: &str = "FX_FS_TEST_DIR";
 
