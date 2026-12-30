@@ -8,6 +8,7 @@
 //!   and then nothing is guessed.
 use crate::Action;
 use crate::state::App;
+use eframe::egui::text_selection::LabelSelectionState;
 use eframe::egui::{self, Event, InputState, Key, Modifiers, PointerButton, Ui, ViewportCommand};
 use fx_core::view::ViewMode;
 
@@ -238,6 +239,35 @@ const OUTSIDE_TEXT: [(Modifiers, Key, Action); 9] = [
     ),
 ];
 
+/// Text marked with the mouse goes before files.
+#[derive(Debug, PartialEq, Eq)]
+enum Mark {
+    None,
+    Preview(String),
+    /// Such as the path in the details.
+    Label,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Take {
+    Text(String),
+    Event,
+    Nothing,
+}
+
+impl Mark {
+    /// `None`: the shortcut is meant for the files. Marked text can only be copied, and what would take something away must
+    /// not hit the files instead.
+    fn takes(&self, clip: Clip) -> Option<Take> {
+        match (self, clip) {
+            (Self::None, _) | (_, Clip::Paste) => None,
+            (Self::Preview(text), Clip::Copy) => Some(Take::Text(text.clone())),
+            (Self::Label, Clip::Copy) => Some(Take::Event),
+            (_, Clip::Cut | Clip::Erase) => Some(Take::Nothing),
+        }
+    }
+}
+
 pub fn handle(ui: &Ui, app: &mut App) {
     let ctx = ui.ctx().clone();
     // A dialog, the palette or an open menu has the keyboard for itself.
@@ -251,7 +281,32 @@ pub fn handle(ui: &Ui, app: &mut App) {
     if menu && !text {
         return;
     }
+    let reading = !text && app.chrome.side.is_read(&ctx);
+    let marked = reading.then(|| app.chrome.side.marked_text()).flatten();
+    let has_selection = |l: &mut LabelSelectionState| l.has_selection();
+    let label = !text && !reading && ctx.with_plugin(has_selection).unwrap_or(false);
+    let mark = match marked {
+        Some(text) => Mark::Preview(text),
+        None if label => Mark::Label,
+        None => Mark::None,
+    };
+    if mark != Mark::None {
+        ctx.input_mut(|i| press(i, NONE, Key::Delete));
+    }
     for clip in clips {
+        match mark.takes(clip) {
+            Some(Take::Text(text)) => {
+                ctx.copy_text(text);
+                continue;
+            }
+            // egui copies the text of its labels itself.
+            Some(Take::Event) => {
+                ctx.input_mut(|i| i.events.push(Event::Copy));
+                continue;
+            }
+            Some(Take::Nothing) => continue,
+            None => {}
+        }
         app.push(match clip {
             Clip::Copy => Action::Copy,
             Clip::Cut => Action::Cut,
@@ -281,6 +336,9 @@ pub fn handle(ui: &Ui, app: &mut App) {
                     hits.push(Action::ActivateTab(if n == 8 { last } else { n }));
                 }
             }
+        }
+        if reading && press(i, CTRL, Key::A) {
+            app.chrome.side.mark_all();
         }
         if !text {
             hits.extend(
@@ -346,6 +404,21 @@ mod tests {
             pressed,
             repeat: false,
             modifiers,
+        }
+    }
+
+    #[test]
+    fn marked_text_goes_before_files() {
+        let text = Mark::Preview("abc".into());
+        assert_eq!(text.takes(Clip::Copy), Some(Take::Text("abc".into())));
+        assert_eq!(Mark::Label.takes(Clip::Copy), Some(Take::Event));
+        for mark in [text, Mark::Label] {
+            assert_eq!(mark.takes(Clip::Cut), Some(Take::Nothing));
+            assert_eq!(mark.takes(Clip::Erase), Some(Take::Nothing));
+            assert_eq!(mark.takes(Clip::Paste), None);
+        }
+        for clip in [Clip::Copy, Clip::Cut, Clip::Paste, Clip::Erase] {
+            assert_eq!(Mark::None.takes(clip), None);
         }
     }
 

@@ -1,7 +1,7 @@
 //! Our own icons for files, folders, drives and places. The pictures are part of the program; each is scaled once to exactly the
 //! size it is drawn in and then kept as a texture.
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
+use eframe::egui::{self, Color32, ColorImage, TextureHandle, TextureOptions};
 use fx_core::ops::Wake;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -127,7 +127,7 @@ impl Pictures {
             .load_texture("picture", image, TextureOptions::LINEAR)
     }
 
-    /// The picture with an edge of `px` physical pixels; `None` while a worker prepares it.
+    /// The picture with an edge of `px` physical pixels; an unsharp one while a worker prepares it.
     pub fn get(&mut self, pic: Pic, px: u32) -> Option<TextureHandle> {
         self.request(pic, px, 0)
     }
@@ -157,15 +157,16 @@ impl Pictures {
             self.ready.insert(key, texture.clone());
             return texture;
         }
-        // Asked for only once: `None` until it arrives.
-        self.ready.insert(key, None);
+        // Asked for only once: the stand-in stays until the right one arrives.
+        let texture = stand_in(key).map(|i| self.upload(i));
+        self.ready.insert(key, texture.clone());
         let (tx, wake) = (self.tx.clone(), self.wake.clone());
         rayon::spawn(move || {
             if tx.send((key, render(key))).is_ok() {
                 wake();
             }
         });
-        None
+        texture
     }
 }
 
@@ -183,6 +184,48 @@ fn render(key: Key) -> Option<ColorImage> {
         0 => image,
         width => outline(&image, width as usize),
     })
+}
+
+/// Something to draw at once: the picture from a small one, in the right size but unsharp. Takes a fraction of the time.
+fn stand_in(key: Key) -> Option<ColorImage> {
+    let small = render(Key {
+        px: key.px.min(32),
+        simple: true,
+        outline: 0,
+        ..key
+    })?;
+    Some(enlarge(&small, key.px as usize, key.outline as usize))
+}
+
+/// Linear interpolation, with an empty border.
+fn enlarge(image: &ColorImage, to: usize, border: usize) -> ColorImage {
+    let from = image.width();
+    // The two neighbours of a target pixel, and how much of 256 the second one counts.
+    let near: Vec<(usize, usize, u32)> = (0..to)
+        .map(|i| {
+            let at = ((i as f32 + 0.5) * from as f32 / to as f32 - 0.5).max(0.0);
+            let first = (at as usize).min(from - 1);
+            let share = ((at - first as f32) * 256.0) as u32;
+            (first, (first + 1).min(from - 1), share)
+        })
+        .collect();
+    let mix = |a: Color32, b: Color32, share: u32| {
+        let (a, b) = (a.to_array(), b.to_array());
+        let c = |i: usize| ((u32::from(a[i]) * (256 - share) + u32::from(b[i]) * share) >> 8) as u8;
+        Color32::from_rgba_premultiplied(c(0), c(1), c(2), c(3))
+    };
+    let edge = to + 2 * border;
+    let mut out = vec![Color32::TRANSPARENT; edge * edge];
+    let source = image.pixels();
+    for (y, &(up, down, low)) in near.iter().enumerate() {
+        let (up, down) = (&source[up * from..][..from], &source[down * from..][..from]);
+        let row: Vec<Color32> = up.iter().zip(down).map(|(a, b)| mix(*a, *b, low)).collect();
+        let start = (y + border) * edge + border;
+        for (pixel, &(left, right, share)) in out[start..][..to].iter_mut().zip(&near) {
+            *pixel = mix(row[left], row[right], share);
+        }
+    }
+    ColorImage::new([edge, edge], out)
 }
 
 /// The picture on a light shape that is `width` pixels larger on every side.
@@ -310,6 +353,60 @@ mod tests {
             px,
             simple,
             outline: 0,
+        }
+    }
+
+    /// On a busy PC, and for the largest icons always, the picture in the right size comes some frames later.
+    #[test]
+    fn nothing_is_blank_while_a_picture_is_prepared() {
+        let ctx = egui::Context::default();
+        let mut pictures = Pictures::new(&ctx, std::sync::Arc::new(|| {}));
+        for (px, outlined) in [(48, false), (48, true), (256, false), (256, true)] {
+            for pic in [Pic::Folder, Pic::Text] {
+                // This frame has no time left.
+                pictures.spent = PER_FRAME;
+                let mut get = || match outlined {
+                    true => pictures.outlined(pic, px),
+                    false => pictures.get(pic, px),
+                };
+                assert!(get().is_some(), "{pic:?} {px} {outlined}");
+            }
+        }
+        // The right ones take over as soon as they are there.
+        let stand_ins = (
+            pictures.get(Pic::Folder, 256).unwrap().id(),
+            pictures.outlined(Pic::Folder, 256).unwrap().id(),
+        );
+        let begin = Instant::now();
+        loop {
+            pictures.begin_frame(&ctx);
+            pictures.spent = PER_FRAME;
+            let plain = pictures.get(Pic::Folder, 256).unwrap().id();
+            let around = pictures.outlined(Pic::Folder, 256).unwrap().id();
+            if plain != stand_ins.0 && around != stand_ins.1 {
+                break;
+            }
+            assert!(begin.elapsed().as_secs() < 20);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn stand_ins_have_the_size_and_look_of_the_right_picture() {
+        for (px, outline) in [(20, 0), (48, 2), (256, 9)] {
+            let key = Key {
+                pic: Pic::Folder,
+                px,
+                simple: false,
+                outline,
+            };
+            let (rough, right) = (stand_in(key).unwrap(), render(key).unwrap());
+            assert_eq!(rough.resolution(), right.resolution());
+            let middle = right.pixels().len() / 2 + right.width() / 2;
+            let (a, b) = (rough.pixels()[middle], right.pixels()[middle]);
+            let far = |a: u8, b: u8| a.abs_diff(b) > 40;
+            assert!(!far(a.r(), b.r()) && !far(a.b(), b.b()), "{a:?} {b:?}");
+            assert!(rough.pixels().iter().all(|p| p.r() <= p.a()));
         }
     }
 

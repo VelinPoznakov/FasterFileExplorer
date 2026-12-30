@@ -69,6 +69,18 @@ pub enum Language {
     Bulgarian,
 }
 
+/// What was open next to a location of `Settings::last_session`, in a tab with two panes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SecondPane {
+    /// Index into `last_session`.
+    pub tab: usize,
+    /// The location there. If it is another one, the two do not belong together: other windows may have saved in between.
+    pub beside: Location,
+    pub location: Location,
+    /// This one was the left one.
+    pub left: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -104,6 +116,10 @@ pub struct Settings {
     pub last_session: Vec<Location>,
     /// Which of them was in front.
     pub last_tab: usize,
+    /// `last_session` has the pane with the focus of each tab; these are the others.
+    pub second_panes: Vec<SecondPane>,
+    /// Share of the left one of two panes.
+    pub pane_split: f32,
     /// Size of the whole interface, 1 = as Windows wants it.
     pub zoom: f32,
     /// x, y, w, h, maximized
@@ -145,6 +161,8 @@ impl Default for Settings {
             recent_folders: Vec::new(),
             last_session: Vec::new(),
             last_tab: 0,
+            second_panes: Vec::new(),
+            pane_split: 0.5,
             zoom: 1.0,
             window: None,
             origin: Origin::default(),
@@ -204,6 +222,10 @@ impl Settings {
         self.zoom = match self.zoom.is_finite() {
             true => self.zoom.clamp(*ZOOM.start(), *ZOOM.end()),
             false => 1.0,
+        };
+        self.pane_split = match self.pane_split.is_finite() {
+            true => self.pane_split.clamp(0.0, 1.0),
+            false => 0.5,
         };
 
         let mut recent: Vec<PathBuf> = Vec::new();
@@ -274,6 +296,8 @@ impl Settings {
         copy.recent_folders.retain(|p| p.to_str().is_some());
         copy.last_session
             .retain(|l| serde_json::to_value(l).is_ok());
+        copy.second_panes
+            .retain(|p| serde_json::to_value(p).is_ok());
         copy
     }
 
@@ -478,6 +502,8 @@ mod tests {
               \"columns\": [[\"Size\", 80], [\"Rating\", 100], [\"Name\", 200], [\"Type\", null], [\"Size\", 90], [\"Created\", 1e9]],
               \"pinned\": [\"C:\\\\a\", 5, \"C:\\\\b\"],
               \"last_session\": [\"Home\", \"Nowhere\", {\"Folder\": \"C:\\\\a\"}],
+              \"second_panes\": [{\"tab\": 0}, {\"tab\": 0, \"beside\": \"Home\", \"location\": \"ThisPc\", \"left\": true}],
+              \"pane_split\": 7,
               \"folder_views\": {\"c:\\\\a\": {\"mode\": \"List\"}, \"c:\\\\b\": {\"mode\": \"Hologram\"}}}",
         );
         assert_eq!(files(&dir), ["settings.json"]);
@@ -492,6 +518,13 @@ mod tests {
             ],
             pinned: vec![r"C:\a".into(), r"C:\b".into()],
             last_session: vec![Location::Home, Location::Folder(r"C:\a".into())],
+            second_panes: vec![SecondPane {
+                tab: 0,
+                beside: Location::Home,
+                location: Location::ThisPc,
+                left: true,
+            }],
+            pane_split: 1.0,
             folder_views: HashMap::from([(r"c:\a".into(), view(ViewMode::List))]),
             folder_view_order: vec![r"c:\a".into()],
             ..Settings::default()

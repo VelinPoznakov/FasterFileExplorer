@@ -31,12 +31,6 @@ const SAME_EVERYWHERE: &[&str] = &[
     "Computer",
     "My Computer",
     "RecycleBin",
-    // Names of new files: they are typed over at once, and the engine finds a free one.
-    "New Text Document.txt",
-    "New Document.md",
-    "New Table.csv",
-    "New File.json",
-    "New File",
     // English names of the places, by which the palette finds them as well.
     "Home",
     "This PC",

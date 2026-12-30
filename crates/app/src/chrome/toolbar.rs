@@ -549,11 +549,11 @@ pub fn new_menu(ui: &mut Ui, app: &mut App, t: &Theme) {
     }
     menu_separator(ui, t);
     for (label, name) in [
-        (tr("Text document"), "New Text Document.txt"),
-        (tr("Markdown document"), "New Document.md"),
-        (tr("CSV table"), "New Table.csv"),
-        (tr("JSON file"), "New File.json"),
-        (tr("Empty file"), "New File"),
+        (tr("Text document"), tr("New Text Document.txt")),
+        (tr("Markdown document"), tr("New Document.md")),
+        (tr("CSV table"), tr("New Table.csv")),
+        (tr("JSON file"), tr("New File.json")),
+        (tr("Empty file"), tr("New File")),
     ] {
         if MenuItem::new(Icon::Document, label).show(ui, t).clicked() {
             app.push(Action::NewFile(name.into()));

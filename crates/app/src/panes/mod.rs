@@ -1,6 +1,7 @@
 //! Everything inside a file pane: loading, live refresh, views, selection, rename, drag & drop and the execution of file
 //! and navigation actions. `state.rs`, `lib.rs` and `chrome` use only the functions of this file.
 mod body;
+mod columns;
 mod details;
 mod dnd;
 mod entry;
@@ -129,6 +130,8 @@ pub struct PaneInner {
     /// Counts what the user does to selection, focus, scroll position and location. A finishing operation selects its
     /// items only if nothing of that has happened since it was started.
     moves: u64,
+    /// The focus has come from a deleted item: it is shown, although nothing is selected.
+    handed_on: bool,
     /// "Select all" was chosen while the listing is still coming in: applies to what is yet to come as well.
     all: bool,
     places: Vec<(Location, Place)>,
@@ -149,6 +152,8 @@ pub struct PaneInner {
     reveal: Option<u32>,
     collapsed: HashSet<String>,
     list_chars: Option<usize>,
+    /// Columns of the List view.
+    columns: Option<columns::Columns>,
     marks: Option<(String, Vec<String>)>,
     drag_column: Option<(Column, f32)>,
 
@@ -169,6 +174,7 @@ impl PaneInner {
         self.user_moved();
         self.orphans.clear();
         self.all = false;
+        self.handed_on = false;
         self.rename_wait = None;
     }
     /// The user is working with what is selected and visible now: leave it alone.
@@ -262,6 +268,13 @@ impl PanesState {
             deleted_width: 150.0,
         }
     }
+    /// Share of the left one of two panes.
+    pub fn split(&self) -> f32 {
+        self.split
+    }
+    pub fn set_split(&mut self, share: f32) {
+        self.split = share;
+    }
     /// Files being dragged inside the window (so tabs, sidebar and breadcrumbs can act as drop targets).
     pub fn dragging(&self) -> bool {
         self.dnd.dragging()
@@ -339,9 +352,11 @@ pub fn initial_view(settings: &Settings, loc: &Location) -> FolderView {
     }
 }
 
-/// For a new pane. The first one takes over the listing that was begun before there was a window.
+/// For a new pane. The first one with that location takes over the listing that was begun before there was a window.
 pub fn start_load(ctx: &egui::Context, settings: &Settings, st: &mut PanesState, pane: &mut Pane) {
-    sync::start_or_adopt(ctx, settings, pane, st.first.take());
+    let ours = |f: &mut First| f.is_for(pane.location());
+    let first = st.first.take_if(ours);
+    sync::start_or_adopt(ctx, settings, pane, first);
 }
 
 /// Settings that influence every list changed (hidden files, extensions, folders first...): rebuild all views.
