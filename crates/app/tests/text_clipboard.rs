@@ -1,15 +1,15 @@
 //! Text must get from the app to other programs and back. Everything else is tested without a real window, which would
-//! not notice if it did not. The clipboard of the user is not touched: a child process works with a window station of its
-//! own, and each of those has its own clipboard.
+//! not notice if it did not. The clipboard of the user is not touched: a child process works with the window station that
+//! Windows has for programs nobody sees, and each window station has its own clipboard.
 #![cfg(windows)]
 use eframe::egui::{Context, ViewportId};
 use raw_window_handle::DisplayHandle;
-use windows::Win32::Foundation::HGLOBAL;
+use windows::Win32::Foundation::{HANDLE, HGLOBAL};
 use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
 use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
 use windows::Win32::System::StationsAndDesktops::{
     CreateDesktopW, CreateWindowStationW, DESKTOP_CONTROL_FLAGS, GetProcessWindowStation,
-    SetProcessWindowStation, SetThreadDesktop,
+    GetUserObjectInformationW, HWINSTA, SetProcessWindowStation, SetThreadDesktop, UOI_NAME,
 };
 use windows::core::{PCWSTR, w};
 
@@ -43,24 +43,42 @@ fn with_own_clipboard() {
     unsafe {
         let station = CreateWindowStationW(PCWSTR::null(), 0, ALL, None).unwrap();
         SetProcessWindowStation(station).unwrap();
-        // Otherwise it would be the clipboard of the user.
-        assert_eq!(GetProcessWindowStation().unwrap(), station);
+        // The clipboard of the user is that of "WinSta0".
+        let name = name_of(GetProcessWindowStation().unwrap());
+        assert!(name.starts_with("Service-"), "{name}");
         let flags = DESKTOP_CONTROL_FLAGS(0);
         let desktop = CreateDesktopW(w!("test"), PCWSTR::null(), None, flags, ALL, None).unwrap();
         SetThreadDesktop(desktop).unwrap();
     }
-    assert_eq!(text_for_others(), None, "a new clipboard is empty");
     let display = DisplayHandle::windows();
     let root = ViewportId::ROOT;
     let mut window = egui_winit::State::new(Context::default(), root, &display, None, None, None);
 
-    let path = r"C:\Снимки\日本語 👍";
-    window.set_clipboard_text(path.into());
-    assert_eq!(text_for_others().as_deref(), Some(path));
+    // The clipboard may still hold the text of an earlier run.
+    let path = format!(r"C:\Снимки\日本語 👍 {}", std::process::id());
+    window.set_clipboard_text(path.clone());
+    assert_eq!(text_for_others(), Some(path));
 
-    fx_shell::clipboard::set_text("from elsewhere").unwrap();
-    assert_eq!(window.clipboard_text().as_deref(), Some("from elsewhere"));
+    let other = format!("from elsewhere {}", std::process::id());
+    fx_shell::clipboard::set_text(&other).unwrap();
+    assert_eq!(window.clipboard_text(), Some(other));
     println!("all of it was tried");
+}
+
+fn name_of(station: HWINSTA) -> String {
+    let mut name = [0u16; 128];
+    // SAFETY: the buffer is passed with its size in bytes and keeps a zero at its end.
+    unsafe {
+        GetUserObjectInformationW(
+            HANDLE(station.0),
+            UOI_NAME,
+            Some(name.as_mut_ptr().cast()),
+            (size_of_val(&name) - 2) as u32,
+            None,
+        )
+        .unwrap();
+        PCWSTR(name.as_ptr()).to_string().unwrap()
+    }
 }
 
 /// What another program would paste.
