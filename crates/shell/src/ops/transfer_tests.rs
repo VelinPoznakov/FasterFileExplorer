@@ -766,8 +766,10 @@ fn cancel_in_the_middle_of_a_folder() {
             start.elapsed()
         );
         assert!(out.aborted && out.errors.is_empty(), "{out:?}");
+        // On a very busy computer it may have been complete before the pause, with some of the small ones left.
+        let left = dest.join("dir/huge.bin");
         assert!(
-            !dest.join("dir/huge.bin").exists(),
+            !left.exists() || fs::read(&left).unwrap() == vec![1u8; size as usize],
             "unfinished file left behind"
         );
         // Recorded as a copy, because all originals are still there: undo can recycle what has arrived.

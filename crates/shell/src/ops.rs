@@ -2,6 +2,9 @@
 //! volume), `removing` (permanent deletion) and `exact` (rename, restore, undo). Windows' engine (IFileOperation) is only
 //! asked for what belongs to it: the Recycle Bin, registered folders such as Documents, and items that need
 //! administrator rights.
+#[cfg(test)]
+mod change_tests;
+mod clock;
 mod copying;
 mod crew;
 mod disk;
@@ -18,6 +21,7 @@ mod names;
 mod removing;
 #[cfg(test)]
 mod safety_tests;
+mod same;
 mod sink;
 #[cfg(test)]
 mod speed_tests;

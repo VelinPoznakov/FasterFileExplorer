@@ -6,9 +6,10 @@
 //! not safely at its new place.
 use super::crew::Crew;
 use super::disk::{self, Trouble, Volume};
-use super::held::{self, Entry, Facts, Holds, Id, Pinned, Temporary};
+use super::held::{self, Entry, Facts, Holds, Id, Lent, Pinned, Temporary, Unfinished};
 use super::large;
 use super::names::{NameSet, copy_name, free_name, taken_in};
+use super::same;
 use super::sink::Shared;
 use super::{Engine, How, Leftover, NOT_FOUND, Shown, real};
 use crate::util::{literal, plain, pump_pending};
@@ -22,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use windows::Win32::Storage::FileSystem::{
     COPYFILE2_CALLBACK_CHUNK_FINISHED, COPYFILE2_CALLBACK_STREAM_FINISHED, COPYFILE2_MESSAGE,
     COPYFILE2_MESSAGE_ACTION, COPYFILE2_PROGRESS_CANCEL, COPYFILE2_PROGRESS_CONTINUE,
@@ -35,6 +37,9 @@ const BIG_ALONE: u64 = 1 << 20;
 /// From this size on a file gets its final name only when it is complete. For smaller ones the extra step takes about as
 /// long as the copy itself (5000 small files: 3.8 s without, 5.9 s with it).
 const LARGE: u64 = 1 << 20;
+
+const NOT_SAFE: &str = "The item was copied, but it could not be made sure that the copy would survive a power failure. \
+     So the original was kept.";
 
 /// What to do about a name that is taken.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,8 +114,15 @@ struct File {
     fate: Fate,
     /// The file that is in the way, as it was shown to the user.
     shown: Option<Facts>,
-    /// Set once copied: what the original was like when it was.
-    done: OnceLock<Facts>,
+    done: OnceLock<Done>,
+}
+
+/// Set once a file has been copied.
+struct Done {
+    /// What the original was like then.
+    before: Facts,
+    /// The copy had another name until it was complete.
+    renamed: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -147,6 +159,8 @@ pub struct Copying<'a> {
     roots: Vec<Root>,
     folders: Vec<Folder>,
     files: Vec<File>,
+    /// By folder: the last file that got its place there with lent rights. Nobody may open it for writing any more.
+    last: Mutex<HashMap<usize, std::fs::File>>,
 }
 
 impl<'a> Copying<'a> {
@@ -182,6 +196,7 @@ impl<'a> Copying<'a> {
             roots: Vec::new(),
             folders: Vec::new(),
             files: Vec::new(),
+            last: Mutex::default(),
         };
         let collisions = this.scan(items, dest_id);
         if !shared.checkpoint() || !this.settle(collisions) || !this.fits() {
@@ -723,11 +738,11 @@ impl<'a> Copying<'a> {
                             .hold(file.folder)
                             .and_then(|()| self.copy_file(file, &crew, &board));
                         match result {
-                            Ok(before) => {
+                            Ok(done) => {
                                 if !self.moving && self.loses_streams(file) {
                                     without_streams.lock().push(i);
                                 }
-                                let _ = file.done.set(before);
+                                let _ = file.done.set(done);
                                 self.roots[file.root].touched.store(true, Ordering::Relaxed);
                             }
                             Err(trouble) => {
@@ -759,7 +774,8 @@ impl<'a> Copying<'a> {
                         let file = &self.files[i];
                         let target = self.folders[file.folder].target.join(file.target_name());
                         match held::occupant(&target) {
-                            Ok(Some(there)) => {
+                            Ok(Some(mut there)) => {
+                                held::asked_again(&mut there, file.shown.as_ref());
                                 let now = held::facts(
                                     &self.folders[file.folder].source.join(&file.name),
                                     false,
@@ -1041,34 +1057,47 @@ impl<'a> Copying<'a> {
         })
     }
 
-    /// Returns what the original was like when it was copied. The caller holds both folders.
-    fn copy_file(&self, file: &File, crew: &Crew, board: &Board) -> Result<Facts, Trouble> {
+    /// The caller holds both folders.
+    fn copy_file(&self, file: &File, crew: &Crew, board: &Board) -> Result<Done, Trouble> {
         let folder = &self.folders[file.folder];
         let (from, to) = (
             folder.source.join(&file.name),
             folder.target.join(file.target_name()),
         );
         // Taken before the copy: whatever is written to the file from now on makes it another one.
-        let mut before = held::facts(&from, false)?;
-        if self.moving {
+        let before = if self.moving {
             // The original is deleted later only if it still looks like this.
-            before = held::settled(&from, before)?;
-        }
+            held::before_copying(&from)?
+        } else {
+            held::facts(&from, false)?
+        };
+        let done = |renamed| Done { before, renamed };
         if before.is_dir() {
             return Err(Trouble::Other(held::CHANGED.into()));
         }
         if file.is_link {
-            self.copy_link(file, &from, &to)?;
-            return Ok(before);
+            return Ok(done(self.copy_link(file, &from, &to)?));
         }
         let shown = file.shown.as_ref().filter(|_| file.fate == Fate::Replace);
         if let Some(shown) = shown {
             held::may_replace(&from, &to, shown)?;
         }
-        if shown.is_none() && (before.size < LARGE || !board.allows_temporary(file.folder)) {
+        // A small one as well where nobody could remove it if it stayed incomplete.
+        let is_small = shown.is_none() && before.size < LARGE;
+        let unfinished = if is_small && board.may_clear(file.folder) {
+            Unfinished::Removable
+        } else {
+            board.unfinished(file.folder)
+        };
+        let (direct, lent) = match &unfinished {
+            Unfinished::Removable => (is_small, None),
+            Unfinished::WithLentRights(lent) => (false, Some(lent)),
+            Unfinished::Stuck => (shown.is_none(), None),
+        };
+        if direct {
             self.copy_data(file, &from, &to, crew)?;
             if self.moving {
-                disk::flush(&to).inspect_err(|_| {
+                held::patiently(|| disk::flush(&to)).inspect_err(|_| {
                     // Created by us just now, and not worth anything if it may be incomplete.
                     if let Ok(facts) = held::facts(&to, false) {
                         let _ = held::delete(&to, &facts.id);
@@ -1076,23 +1105,41 @@ impl<'a> Copying<'a> {
                     crew.take_back(file.size);
                 })?;
             }
-            return Ok(before);
+            return Ok(done(false));
         }
-        if !board.allows_temporary(file.folder) {
+        // What is there could not be deleted either.
+        if shown.is_some() && !matches!(unfinished, Unfinished::Removable) {
             return Err(Trouble::Denied);
         }
         // Next to its place first; what is there stays intact until the new file is complete.
         let temporary = folder.target.join(held::temporary_name());
-        self.copy_data(file, &from, &temporary, crew)
-            .inspect_err(|_| {
-                // Normally the system has done this already.
-                let _ = std::fs::remove_file(&temporary);
-            })?;
+        let copied = match lent {
+            Some(lent) => self
+                .copy_lent(file, &from, &temporary, lent, crew)
+                .map(Some),
+            None => self.copy_data(file, &from, &temporary, crew).map(|()| None),
+        };
+        let id = copied.inspect_err(|_| {
+            // Normally the system has done this already.
+            let _ = std::fs::remove_file(&temporary);
+        })?;
         let place = || {
-            let temporary = Temporary::adopt(temporary.clone())?;
-            if self.moving {
-                disk::flush(temporary.path())?;
+            let temporary = match &id {
+                Some(id) => Temporary::adopt_lent(temporary.clone(), id)?,
+                None => Temporary::adopt(temporary.clone())?,
+            };
+            let flushed = self
+                .moving
+                .then(|| held::patiently(|| disk::flush_open(temporary.path())))
+                .transpose()?;
+            if let Some(lent) = lent {
+                temporary.place_lent(&to, lent)?;
+                if let Some(flushed) = flushed {
+                    self.last.lock().insert(file.folder, flushed);
+                }
+                return Ok(());
             }
+            drop(flushed);
             match shown {
                 None => temporary.place_new(&to),
                 Some(shown) => {
@@ -1107,76 +1154,124 @@ impl<'a> Copying<'a> {
             }
         };
         place().inspect_err(|_| crew.take_back(file.size))?;
-        Ok(before)
+        Ok(done(true))
     }
 
-    /// Moves of links to another volume.
-    fn copy_link(&self, file: &File, from: &Path, to: &Path) -> Result<(), Trouble> {
+    /// Moves of links to another volume. Returns whether it had another name first.
+    fn copy_link(&self, file: &File, from: &Path, to: &Path) -> Result<bool, Trouble> {
         let Some(shown) = file.shown.as_ref().filter(|_| file.fate == Fate::Replace) else {
-            return disk::clone_link(from, to, false);
+            return disk::clone_link(from, to, false).map(|()| false);
         };
         held::may_replace(from, to, shown)?;
         let temporary = self.folders[file.folder]
             .target
             .join(held::temporary_name());
         disk::clone_link(from, &temporary, false)?;
-        Temporary::adopt(temporary)?.place_over(to, shown, false)
+        Temporary::adopt(temporary)?.place_over(to, shown, false)?;
+        Ok(true)
     }
 
     fn copy_data(&self, file: &File, from: &Path, to: &Path, crew: &Crew) -> Result<(), Trouble> {
-        if file.size >= large::WORTH && large::copy(from, to, crew)? {
+        if file.size >= large::WORTH && large::copy(from, to, false, crew)? {
             return Ok(());
         }
-        let mut current = Current { crew, counted: 0 };
-        let result = disk::copy_new(
-            from,
-            to,
-            &crew.stop,
-            Some(progress),
-            (&raw mut current).cast(),
-        );
-        match &result {
-            Ok(()) => current.count(file.size),
-            Err(_) => crew.take_back(current.counted),
+        copy_by_system(file, from, to, false, crew)
+    }
+
+    /// Same with rights to have until the copy is complete. Returns what was created.
+    fn copy_lent(
+        &self,
+        file: &File,
+        from: &Path,
+        to: &Path,
+        lent: &Lent,
+        crew: &Crew,
+    ) -> Result<Id, Trouble> {
+        // Closed again at once: the system wants to have the file for itself.
+        let create = || -> Result<Id, Trouble> { Ok(held::id_of(&lent.create(to)?)?) };
+        let mut id = create()?;
+        if file.size >= large::WORTH && large::copy(from, to, true, crew)? {
+            return Ok(id);
         }
-        result
+        // In that gap a virus scanner may have opened it. The system does not say which of the two files is in use, so that
+        // is tried out. A scanner may also have gone by then, hence a few more attempts.
+        let (start, mut more) = (Instant::now(), 5);
+        loop {
+            if held::is_gone(to) {
+                id = create()?;
+            }
+            match copy_by_system(file, from, to, true, crew) {
+                Err(e) if e.is_in_use() && start.elapsed() < held::PATIENCE && crew.go_on() => {
+                    if !held::is_busy(to) {
+                        if more == 0 {
+                            return Err(e);
+                        }
+                        more -= 1;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                other => return other.map(|()| id),
+            }
+        }
     }
 
     // --- Afterwards ---
 
     /// The contents are on the disk already. Before the originals go the new names have to be as well: after a power failure
-    /// a copy could still have its temporary name, and `held::clean_up` would take it for an unfinished one.
+    /// a copy could still have its temporary name, and `held::clean_up` would take it for an unfinished one. Returns the
+    /// folders for which that cannot be had. Their originals must stay.
     ///
     /// Not right after each file, where it would be in the way of another one that is to replace the same target. One file
-    /// is enough for its folder, as the system writes down such changes in their order. If somebody prevents it for all of
-    /// them that is no reason to call the move a failure.
-    fn make_names_last(&self, copied: &[usize]) {
-        let mut safe = HashSet::new();
+    /// is enough for its folder, as the system writes down such changes in their order.
+    fn make_names_last(&self, copied: &[usize]) -> HashSet<usize> {
+        /// So many files are tried per folder. They can be in use, or we may not write to them.
+        const SOME: usize = 5;
+        let last = std::mem::take(&mut *self.last.lock());
+        let mut open: HashMap<usize, Vec<&File>> = HashMap::new();
         for file in copied.iter().rev().map(|&i| &self.files[i]) {
-            let renamed = |before: &held::Facts| {
-                !before.is_link && (before.size >= LARGE || file.fate == Fate::Replace)
-            };
-            if file.done.get().is_some_and(renamed) && !safe.contains(&file.folder) {
-                let target = self.folders[file.folder].target.join(file.target_name());
-                if disk::flush(&target).is_ok() {
-                    safe.insert(file.folder);
+            if file.done.get().is_some_and(|d| d.renamed) {
+                let files = open.entry(file.folder).or_default();
+                if files.len() < SOME {
+                    files.push(file);
                 }
             }
         }
+        open.retain(|&i, files| {
+            let folder = &self.folders[i];
+            // Opening a link that way would lead to something else.
+            let flush = |file: &&File| {
+                !file.is_link && disk::flush(&folder.target.join(file.target_name())).is_ok()
+            };
+            let is_safe = last.get(&i).is_some_and(|file| file.sync_all().is_ok())
+                || (0..5).any(|round| {
+                    std::thread::sleep(Duration::from_millis(20 * round));
+                    files.iter().any(flush) || disk::flush_folder(&folder.target).is_ok()
+                });
+            !is_safe
+        });
+        open.into_keys().collect()
     }
 
     /// Deletes what has arrived safely at the other volume; returns which roots are gone completely.
     fn delete_sources(&self) -> Vec<bool> {
+        #[cfg(test)]
+        super::change_tests::copied(&self.roots[0].source);
         let shared = self.shared;
-        let crew = Crew::new(shared, 0, false);
         let copied: Vec<usize> = (0..self.files.len())
             .filter(|&i| self.files[i].done.get().is_some())
             .collect();
-        self.make_names_last(&copied);
+        let not_safe = self.make_names_last(&copied);
+        // Reading both files again takes long, everything else is a matter of moments. Where the drive does not tell about
+        // changes that is clear from the start.
+        let is_to_be_compared =
+            |file: &&File| !file.is_link && file.done.get().is_some_and(|d| d.before.changed == 0);
+        let files = copied.iter().map(|&i| &self.files[i]);
+        let to_compare = files.filter(is_to_be_compared).map(|f| f.size).sum();
+        let crew = Crew::new(shared, to_compare, true);
         let board = Board::new(self, copied.iter().copied());
-        crew.each(self.threads, copied.len(), |n| {
+        crew.each_apart(self.threads, copied.len(), |n| {
             let file = &self.files[copied[n]];
-            let Some(before) = file.done.get() else {
+            let Some(Done { before, .. }) = file.done.get() else {
                 return;
             };
             let folder = &self.folders[file.folder];
@@ -1189,11 +1284,28 @@ impl<'a> Copying<'a> {
                 )
             };
             let problem = match board.hold(file.folder) {
+                Ok(()) if not_safe.contains(&file.folder) => Some(NOT_SAFE.to_owned()),
                 Ok(()) => match self.arrived(file, before, &source, &target) {
-                    Ok(()) => held::delete_unchanged(&source, before)
-                        .inspect(|()| self.roots[file.root].shrunk.store(true, Ordering::Relaxed))
-                        .err()
-                        .map(kept),
+                    Ok(()) => {
+                        let is_copied = || {
+                            if file.is_link {
+                                Ok(disk::link_data(&target)? == disk::link_data(&source)?)
+                            } else {
+                                crew.starting(&file.name);
+                                if before.changed != 0 {
+                                    crew.expect(file.size);
+                                }
+                                same::has_contents_of(&target, &source, &crew)
+                            }
+                        };
+                        held::delete_unchanged(&source, before, is_copied)
+                            .inspect(|()| {
+                                self.roots[file.root].shrunk.store(true, Ordering::Relaxed)
+                            })
+                            .err()
+                            .filter(|e| *e != Trouble::Cancelled)
+                            .map(kept)
+                    }
                     Err(problem) => Some(problem.to_owned()),
                 },
                 Err(Trouble::Reported) => None,
@@ -1377,7 +1489,8 @@ struct Board<'a> {
     folders: &'a [Folder],
     /// Source and target.
     holds: Holds<(Pinned, Pinned)>,
-    temporary: Vec<OnceLock<bool>>,
+    may_clear: Vec<AtomicBool>,
+    unfinished: Vec<OnceLock<Unfinished>>,
 }
 
 impl<'a> Board<'a> {
@@ -1387,7 +1500,8 @@ impl<'a> Board<'a> {
         Self {
             folders,
             holds,
-            temporary: folders.iter().map(|_| OnceLock::new()).collect(),
+            may_clear: folders.iter().map(|_| AtomicBool::new(false)).collect(),
+            unfinished: folders.iter().map(|_| OnceLock::new()).collect(),
         }
     }
 
@@ -1395,10 +1509,10 @@ impl<'a> Board<'a> {
         self.holds.hold(folder, || {
             let place = &self.folders[folder];
             let id = place.target_id.ok_or(Trouble::Exists)?;
-            Ok((
-                held::pin_target(&place.source, &place.source_id)?,
-                held::pin_target(&place.target, &id)?,
-            ))
+            let source = held::pin_target(&place.source, &place.source_id)?;
+            let target = held::pin_for_new(&place.target, &id)?;
+            self.may_clear[folder].store(target.may_clear, Ordering::Relaxed);
+            Ok((source, target))
         })
     }
 
@@ -1406,14 +1520,20 @@ impl<'a> Board<'a> {
         self.holds.release(folder);
     }
 
-    /// Whether we could remove a temporary file from the target folder again. Asked once, when unfinished files of a
-    /// process of ours that no longer exists are removed as well.
-    fn allows_temporary(&self, folder: usize) -> bool {
-        *self.temporary[folder].get_or_init(|| {
+    /// We certainly may delete whatever is in the target folder. Costs nothing, unlike `unfinished`. The folder is held.
+    fn may_clear(&self, folder: usize) -> bool {
+        self.may_clear[folder].load(Ordering::Relaxed)
+    }
+
+    /// Whether we could remove an unfinished file from the target folder again. Asked once, when those of a process of ours
+    /// that no longer exists are removed as well.
+    fn unfinished(&self, folder: usize) -> Unfinished {
+        let find_out = || {
             let target = &self.folders[folder].target;
             held::clean_up(target);
-            held::can_undo_creation(target)
-        })
+            held::unfinished_in(target)
+        };
+        self.unfinished[folder].get_or_init(find_out).clone()
     }
 }
 
@@ -1478,11 +1598,35 @@ impl Current<'_> {
     }
 }
 
+/// `over`: what is there is an empty file of ours.
+fn copy_by_system(
+    file: &File,
+    from: &Path,
+    to: &Path,
+    over: bool,
+    crew: &Crew,
+) -> Result<(), Trouble> {
+    let mut current = Current { crew, counted: 0 };
+    let result = disk::copy_to(
+        from,
+        to,
+        over,
+        &crew.stop,
+        Some(progress),
+        (&raw mut current).cast(),
+    );
+    match &result {
+        Ok(()) => current.count(file.size),
+        Err(_) => crew.take_back(current.counted),
+    }
+    result
+}
+
 unsafe extern "system" fn progress(
     message: *const COPYFILE2_MESSAGE,
     context: *const c_void,
 ) -> COPYFILE2_MESSAGE_ACTION {
-    // SAFETY: the system passes a valid message and the context given to it, which `copy_data` keeps alive and does not
+    // SAFETY: the system passes a valid message and the context given to it, which `copy_by_system` keeps alive and does not
     // touch meanwhile. The union member read is the one that belongs to the message type.
     unsafe {
         let Some(current) = context.cast_mut().cast::<Current>().as_mut() else {

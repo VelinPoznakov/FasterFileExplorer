@@ -16,6 +16,7 @@ use fx_core::rename::validate_name;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use windows::Win32::UI::Shell::{
     FOF_RENAMEONCOLLISION, FOF_SILENT, SHCNE_RENAMEFOLDER, SHCNE_RENAMEITEM, SHCNF_PATHW,
     SHChangeNotify,
@@ -38,8 +39,10 @@ fn rename_on_disk(from: &Path, to: &Path) -> Result<(), Trouble> {
     }
     let parked = folder.join(held::temporary_name().replace("copy", "rename"));
     disk::rename_new(to, &parked)?;
-    // Virus scanners like to open whatever is new for a moment.
-    let mut tries = 0;
+    // Virus scanners like to open whatever is new for a moment. On a busy computer that can be a long one, and giving up
+    // would leave the item with a name that means nothing to anybody.
+    const PATIENCE: Duration = Duration::from_secs(5);
+    let start = Instant::now();
     loop {
         let Err(e) = disk::rename_new(&parked, to) else {
             return Ok(());
@@ -47,7 +50,8 @@ fn rename_on_disk(from: &Path, to: &Path) -> Result<(), Trouble> {
         if disk::rename_new(&parked, from).is_ok() {
             return Err(e);
         }
-        if !held::try_again(&mut tries) {
+        std::thread::sleep(Duration::from_millis(20));
+        if start.elapsed() > PATIENCE {
             let name = parked.file_name().unwrap_or_default().display();
             return Err(Trouble::Other(format!(
                 "The item had to keep the temporary name \u{201c}{name}\u{201d}: {}",
