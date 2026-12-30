@@ -19,6 +19,14 @@ pub struct Cut {
 }
 
 impl Cut {
+    /// Just put on the clipboard.
+    pub fn new(paths: &[PathBuf]) -> Self {
+        Self {
+            paths: paths.iter().map(|p| merge::key(p.as_os_str())).collect(),
+            sequence: clipboard::sequence(),
+        }
+    }
+
     pub fn contains(&self, path: &Path) -> bool {
         self.paths.contains(&merge::key(path.as_os_str()))
     }
@@ -134,15 +142,15 @@ pub fn cut(app: &mut App, paths: &[PathBuf]) {
 fn put_files(app: &mut App, paths: &[PathBuf], cut: bool) {
     app.panes.archive_clip = None;
     match clipboard::set_files(paths, cut) {
-        Ok(()) => {
-            let keys = || paths.iter().map(|p| merge::key(p.as_os_str())).collect();
-            app.panes.cut = cut.then(|| Cut {
-                paths: keys(),
-                sequence: clipboard::sequence(),
-            });
-        }
+        Ok(()) => app.panes.cut = cut.then(|| Cut::new(paths)),
         Err(e) => app.push(toast(e)),
     }
+}
+
+/// This cut has been pasted. The user may have cut other files in the meantime, which stay cut.
+pub fn finish_cut(app: &mut App, cut: u32) {
+    clipboard::finish_cut(cut);
+    app.panes.cut.take_if(|c| c.sequence == cut);
 }
 
 /// Folder of the active pane if files can be created there.
@@ -176,10 +184,9 @@ pub fn paste(app: &mut App) {
     let Some(dest) = target_folder(app) else {
         return;
     };
-    let action = if clip.cut {
-        Transfer::Move { cut: true }
-    } else {
-        Transfer::Copy
+    let action = match clip.cut {
+        cut @ Some(_) => Transfer::Move { cut },
+        None => Transfer::Copy,
     };
     transfer(app, clip.paths, dest, action);
 }
@@ -231,7 +238,10 @@ pub fn extract(app: &mut App, zip: PathBuf, dest_dir: PathBuf, entries: Option<V
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Transfer {
     Copy,
-    Move { cut: bool },
+    /// `cut`: what `FileClip::cut` says, if the files come from the clipboard.
+    Move {
+        cut: Option<u32>,
+    },
 }
 
 /// Copy or move into a folder, leaving out what makes no sense.
@@ -273,8 +283,12 @@ pub fn transfer(app: &mut App, sources: Vec<PathBuf>, dest_dir: PathBuf, kind: T
             keep_both,
         }
     };
+    let cut = match kind {
+        Transfer::Move { cut } => cut,
+        Transfer::Copy => None,
+    };
     let inner = OpInner {
-        cut: kind == Transfer::Move { cut: true },
+        cut,
         ..OpInner::for_pane(app.pane().id)
     };
     ops::start(app, label, request, inner);
