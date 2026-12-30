@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width">
-<title>Faster File Explorer: a quick, free file manager for Windows 11</title>
-<meta name="description" content="A free, open-source desktop file manager for Windows 11, written in Rust. Instant folders, tabs, dual pane, fast search and no tracking.">
+<title>Faster File Explorer: a quick, free file manager for Windows 11 and Mac</title>
+<meta name="description" content="A free, open-source desktop file manager for Windows 11 and macOS, written in Rust. Instant folders, tabs, dual pane, fast search and no tracking.">
 <meta name="theme-color" content="#04121d">
 <meta property="og:title" content="Faster File Explorer">
 <meta property="og:description" content="Your files, without the wait. Free and open source, written in Rust.">
@@ -39,7 +39,7 @@
     <g fill="none" stroke-width="19" stroke-linecap="round" stroke-linejoin="round"><path d="m174 144 34 34-34 34" stroke="#bfeafd"/><path d="m228 144 34 34-34 34" stroke="#fff"/></g>
   </svg>
   <h1>Your files, without the wait.</h1>
-  <p>A desktop file manager for Windows 11, written from scratch in Rust. It does what File Explorer does, and is built to do it faster.</p>
+  <p>A desktop file manager for Windows 11, and now for Macs, written from scratch in Rust. It does what File Explorer does, and is built to do it faster.</p>
   <div class="actions">
     <a class="btn main" data-get href="#download">Get the app</a>
     <a class="btn" href="https://github.com/VelinPoznakov/FasterFileExplorer">View source on GitHub</a>
@@ -76,21 +76,21 @@
   <h2>Measured against Windows File Explorer</h2>
   <p>Seconds on the same PC with the same files. Shorter is better.</p>
   <div class="race">
-    <div class="lap"><h3>Copy one 2 GB file</h3><p class="us"><i style="width:64%"></i><b>0.44 s</b></p><p><i style="width:100%"></i><span>Explorer 0.69 s</span></p></div>
-    <div class="lap"><h3>Unzip 20,000 files</h3><p class="us"><i style="width:5%"></i><b>3.7 s</b></p><p><i style="width:100%"></i><span>Explorer 69.6 s</span></p></div>
-    <div class="lap"><h3>Copy a folder with 20,000 files</h3><p class="us"><i style="width:6%"></i><b>4.6 s</b></p><p><i style="width:100%"></i><span>Explorer 76.2 s</span></p></div>
-    <div class="lap"><h3>Copy 400 photos (2.1 GB)</h3><p class="us"><i style="width:30%"></i><b>0.64 s</b></p><p><i style="width:100%"></i><span>Explorer 2.1 s</span></p></div>
-    <div class="lap"><h3>Move 20,000 files</h3><p class="us"><i style="width:20%"></i><b>12 s</b></p><p><i style="width:100%"></i><span>Explorer 58.6 s</span></p></div>
-    <div class="lap"><h3>Zip 20,000 files</h3><p class="us"><i style="width:8%"></i><b>1.5 s</b></p><p><i style="width:100%"></i><span>Explorer 18.8 s</span></p></div>
-    <div class="lap"><h3>Permanently delete 20,000 files</h3><p class="us"><i style="width:15%"></i><b>1.4 s</b></p><p><i style="width:100%"></i><span>Explorer 9.1 s</span></p></div>
-    <div class="lap"><h3>Open a folder with 100,000 files</h3><p class="us"><i style="width:37%"></i><b>0.44 s</b></p><p><i style="width:100%"></i><span>Explorer 1.2 s</span></p></div>
-    <div class="lap"><h3>Open a folder with 10,000 files</h3><p class="us"><i style="width:46%"></i><b>0.43 s</b></p><p><i style="width:100%"></i><span>Explorer 0.93 s</span></p></div>
-    <div class="lap"><h3>Search names in 100,000 files</h3><p class="us"><i style="width:3%"></i><b>0.03 s</b></p><p><i style="width:100%"></i><span>Explorer 1.1 s</span></p></div>
-    <div class="lap"><h3>Search text in 10,000 files</h3><p class="us"><i style="width:2%"></i><b>0.14 s</b></p><p><i style="width:100%"></i><span>Explorer 7.1 s</span></p></div>
-    <div class="lap"><h3>Copy one 5 GB file</h3><p class="us"><i style="width:100%"></i><b>1.7 s</b></p><p><i style="width:100%"></i><span>Explorer 1.7 s</span></p></div>
-    <div class="lap"><h3>Copy 380 MB to a USB stick</h3><p class="us"><i style="width:100%"></i><b>49 s</b></p><p><i style="width:88%"></i><span>Explorer 43 s</span></p></div>
+    <div class="lap"><h3>Copy one 2 GB file</h3><p class="us"><i style="width:73%"></i><b>0.55 s</b></p><p><i style="width:100%"></i><span>Explorer 0.75 s</span></p></div>
+    <div class="lap"><h3>Unzip 20,000 files</h3><p class="us"><i style="width:7%"></i><b>6.3 s</b></p><p><i style="width:100%"></i><span>Explorer 88 s</span></p></div>
+    <div class="lap"><h3>Copy a folder with 20,000 files</h3><p class="us"><i style="width:8%"></i><b>7.3 s</b></p><p><i style="width:100%"></i><span>Explorer 94 s</span></p></div>
+    <div class="lap"><h3>Copy 400 photos (2.1 GB)</h3><p class="us"><i style="width:35%"></i><b>0.94 s</b></p><p><i style="width:100%"></i><span>Explorer 2.7 s</span></p></div>
+    <div class="lap"><h3>Move 20,000 files</h3><p class="us"><i style="width:21%"></i><b>15.4 s</b></p><p><i style="width:100%"></i><span>Explorer 73 s</span></p></div>
+    <div class="lap"><h3>Zip 20,000 files</h3><p class="us"><i style="width:7%"></i><b>1.5 s</b></p><p><i style="width:100%"></i><span>Explorer 23 s</span></p></div>
+    <div class="lap"><h3>Permanently delete 20,000 files</h3><p class="us"><i style="width:19%"></i><b>2.0 s</b></p><p><i style="width:100%"></i><span>Explorer 10.3 s</span></p></div>
+    <div class="lap"><h3>Open a folder with 100,000 files</h3><p class="us"><i style="width:17%"></i><b>0.25 s</b></p><p><i style="width:100%"></i><span>Explorer 1.5 s</span></p></div>
+    <div class="lap"><h3>Open a folder with 10,000 files</h3><p class="us"><i style="width:20%"></i><b>0.24 s</b></p><p><i style="width:100%"></i><span>Explorer 1.2 s</span></p></div>
+    <div class="lap"><h3>Search names in 100,000 files</h3><p class="us"><i style="width:3%"></i><b>0.04 s</b></p><p><i style="width:100%"></i><span>Explorer 1.3 s</span></p></div>
+    <div class="lap"><h3>Search text in 10,000 files</h3><p class="us"><i style="width:2%"></i><b>0.29 s</b></p><p><i style="width:100%"></i><span>Explorer 16.6 s</span></p></div>
+    <div class="lap"><h3>Copy one 5 GB file</h3><p class="us"><i style="width:76%"></i><b>1.3 s</b></p><p><i style="width:100%"></i><span>Explorer 1.7 s</span></p></div>
+    <div class="lap"><h3>Copy 380 MB to a USB stick</h3><p class="us"><i style="width:74%"></i><b>28 s</b></p><p><i style="width:100%"></i><span>Explorer 38 s</span></p></div>
   </div>
-  <p class="fine">Version 0.2, measured in the night to 30 December 2026 on one laptop (Ryzen 7 8845HS, 28 GB of memory, NVMe SSD, Windows 11 Pro, Microsoft Defender on, mains power), files already in the system cache. Middle values of five runs each; seven for the 2 GB file, three for the 5 GB file, zipping, the text search and the USB stick. After every copy, move and unzip the number and total size of the files were compared. File operations used the copy engine behind File Explorer without its progress window. For opening folders our app started from nothing while File Explorer was already running. File Explorer's search times include opening its window; ours are for the search alone. With the 5 GB file the drive sets the pace, and results varied between 1.1 and 2.1 seconds. On the USB stick (exFAT) Windows was slightly ahead.</p>
+  <p class="fine">Version 0.3 for Windows, measured on 30 December 2026 on one laptop (Ryzen 7 8845HS, 28 GB of memory, NVMe SSD, Windows 11 Pro, Microsoft Defender on, mains power) in everyday use with other programs open, files already in the system cache. Middle values of five runs each; three for the tests with 20,000 files, the text search and the USB stick (exFAT). The drive rested for six seconds before every copy, zip and unzip on it. Without these rests, large copies one after the other can take several times as long, with either program. After every copy, move and unzip the number and total size of the files were compared. File operations used the copy engine behind File Explorer without its progress window. For opening folders our app started from nothing while File Explorer was already running. File Explorer's search times include opening its window; ours are for the search alone. With the 5 GB file the drive sets the pace: our times were between 1.1 and 2.7 seconds, File Explorer's between 1.7 and 1.8.</p>
 </section>
 
 <section id="features">
@@ -128,26 +128,34 @@
 <section id="privacy">
   <h2>Your files are nobody else's business</h2>
   <p class="lead">No account, no ads, no tracking. The app sends nothing about you or your files to us or anyone else.</p>
-  <p>The only thing it does on the internet by itself, from version 0.2 on: about once a day it asks GitHub whether there is a new version. GitHub sees your IP address, as with every website, and nothing else about you. You can switch this off in the settings.</p>
-  <p>Settings and recent folders are stored on your own PC. The source code is public, so anyone can check. Read the <a href="privacy.html">privacy policy</a> and the <a href="terms.html">terms of use</a>.</p>
+  <p>The only thing it does on the internet by itself, on Windows from version 0.2 on: about once a day it asks GitHub whether there is a new version. The Mac app does not look for new versions at all. GitHub sees your IP address, as with every website, and nothing else about you. You can switch this off in the settings.</p>
+  <p>Settings and recent folders are stored on your own computer. The source code is public, so anyone can check. Read the <a href="privacy.html">privacy policy</a> and the <a href="terms.html">terms of use</a>.</p>
 </section>
 
 <section id="download">
   <h2>Download</h2>
-  <div class="actions"><a class="btn main" data-get-file href="https://github.com/VelinPoznakov/FasterFileExplorer/releases">See releases on GitHub</a></div>
+  <div class="actions"><a class="btn main" data-get-file href="https://github.com/VelinPoznakov/FasterFileExplorer/releases">See releases on GitHub</a><a class="btn" data-get-mac href="https://github.com/VelinPoznakov/FasterFileExplorer/releases">Releases for Mac</a></div>
   <p data-release>Free and open source. First release in preparation.</p>
+  <h3>On Windows</h3>
   <ol>
     <li><strong>Download the .exe</strong> from this page or from the project's GitHub releases, and nowhere else.</li>
     <li><strong>Run it.</strong> There is nothing to install and no administrator rights are needed. It isn't code-signed, so Windows may show a warning first.</li>
     <li><strong>To remove it,</strong> delete the .exe and the folders <code>%APPDATA%\FasterFileExplorer</code> and <code>%LOCALAPPDATA%\FasterFileExplorer</code>.</li>
   </ol>
+  <h3>On a Mac</h3>
+  <ol>
+    <li><strong>Download the .zip,</strong> open it and move the app to your Applications folder.</li>
+    <li><strong>Allow the first start.</strong> The app is not registered with Apple, so macOS blocks it at first. If you want to run it anyway, try to open it once, then open System Settings, Privacy &amp; Security, scroll down and click “Open Anyway”.</li>
+    <li><strong>To remove it,</strong> move the app to the Trash, and the folder <code>~/Library/Application Support/FasterFileExplorer</code> too.</li>
+  </ol>
+  <p>This is the first version for Macs. It has been tested by programs on Macs at GitHub, not yet by people in everyday use, so please try it with files of which you have a backup.</p>
   <h3>This is a beta</h3>
-  <p>Keep backups of important files. Copying, moving and deleting are tested thousands of times over, also on an exFAT USB stick, but not yet on network drives and in many different PCs. Please <a href="https://github.com/VelinPoznakov/FasterFileExplorer/issues">report anything odd</a>.</p>
+  <p>Keep backups of important files. Copying, moving and deleting are tested thousands of times over, also on an exFAT USB stick, but not yet on network drives and on many different computers. Please <a href="https://github.com/VelinPoznakov/FasterFileExplorer/issues">report anything odd</a>.</p>
   <h3>Updates</h3>
-  <p>From version 0.2 on, the app downloads new versions by itself, checks their digital signature and installs them at the next start. If a new version does not work properly, the previous one comes back. You can switch this off in the settings.</p>
+  <p>On Windows, from version 0.2 on, the app downloads new versions by itself, checks their digital signature and installs them at the next start. If a new version does not work properly, the previous one comes back. You can switch this off in the settings. On a Mac, please download new versions here.</p>
   <p><strong>Still using version 0.1?</strong> It cannot update itself. Please download the new version here once and replace the old .exe with it.</p>
   <h3>Prefer to build it yourself?</h3>
-  <p>You need stable Rust, the Visual Studio C++ build tools and the Windows SDK.</p>
+  <p>You need stable Rust, and on Windows the Visual Studio C++ build tools and the Windows SDK. On a Mac, <code>tools/macos/bundle.sh</code> makes the app.</p>
   <pre><code>git clone -b dev https://github.com/VelinPoznakov/FasterFileExplorer
 cd FasterFileExplorer
 cargo build --release</code></pre>
@@ -155,7 +163,7 @@ cargo build --release</code></pre>
 </main>
 <footer>
   <nav aria-label="Policies"><a href="privacy.html">Privacy policy</a><a href="terms.html">Terms of use</a><a href="open-source.html">Open source</a><a href="https://github.com/VelinPoznakov/FasterFileExplorer/issues">Report a problem</a></nav>
-  <p>MIT licensed. An independent project, not affiliated with or endorsed by Microsoft. Windows is a trademark of the Microsoft group of companies.</p>
+  <p>MIT licensed. An independent project, not affiliated with or endorsed by Microsoft or Apple. Windows is a trademark of the Microsoft group of companies. Mac, macOS and Finder are trademarks of Apple Inc.</p>
 </footer>
 </div>
 </div>
