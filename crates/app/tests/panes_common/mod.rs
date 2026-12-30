@@ -70,6 +70,12 @@ impl T {
             );
         let mut t = Self { h };
         t.ready();
+        if cfg!(target_os = "macos") {
+            // The system reports late how the test has made the folder. It is read again then, at some moment.
+            let begin = Instant::now();
+            t.wait("quiet", |_| begin.elapsed() > Duration::from_millis(700));
+            t.ready();
+        }
         t
     }
 
