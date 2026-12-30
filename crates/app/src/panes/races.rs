@@ -853,7 +853,7 @@ fn work_goes_on_and_is_not_cut_off_while_the_window_is_covered() {
     assert!(!covered(&mut t, false).contains(&CancelClose));
     assert!(covered(&mut t, true).contains(&CancelClose), "asks first");
     t.h.run_steps(3);
-    t.h.get_by_label("Close when done");
+    t.h.get_by_label("Cancel and close");
     tx.send(OpOutcome::default()).unwrap();
     covered(&mut t, false);
     assert!(t.app().ops.is_empty());
