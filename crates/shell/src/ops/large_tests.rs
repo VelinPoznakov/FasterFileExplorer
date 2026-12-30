@@ -77,13 +77,18 @@ fn attempt(from: &Path, to: &Path, patience: Patience, cancel_after: Option<Dura
 }
 
 /// For files that are certainly suited.
-fn attempt_suited(from: &Path, to: &Path, patience: Patience) -> Tried {
-    let mut tried = attempt(from, to, patience, None);
+fn attempt_suited(
+    from: &Path,
+    to: &Path,
+    patience: Patience,
+    cancel_after: Option<Duration>,
+) -> Tried {
+    let mut tried = attempt(from, to, patience, cancel_after);
     // A virus scanner that has one of them open for a moment makes it a case for the system.
     for _ in 0..5 {
         if tried.result == Ok(false) {
             std::thread::sleep(Duration::from_millis(100));
-            tried = attempt(from, to, patience, None);
+            tried = attempt(from, to, patience, cancel_after);
         }
     }
     tried
@@ -106,7 +111,13 @@ fn noise(len: usize) -> Vec<u8> {
 fn suited() -> bool {
     let (_t, d) = temp();
     fs::write(d.join("x"), "x").unwrap();
-    let suited = Source::open(&d.join("x")).is_ok() && !missing(SPARSE | STREAMS);
+    // Not to be skipped only because a virus scanner has the file open for a moment.
+    let opens = || Source::open(&d.join("x")).is_ok();
+    let later = |_| {
+        std::thread::sleep(Duration::from_millis(50));
+        opens()
+    };
+    let suited = !missing(SPARSE | STREAMS) && (opens() || (0..5).any(later));
     if !suited {
         println!("not tested: this drive is not used for the fast way");
     }
@@ -128,7 +139,7 @@ fn contents_arrive_whatever_the_size() {
         let data = noise(size);
         fs::write(&from, &data).unwrap();
         for patience in [DIRECT, CHANGING] {
-            let tried = attempt_suited(&from, &to, patience);
+            let tried = attempt_suited(&from, &to, patience, None);
             assert_eq!(tried.result, Ok(true), "{size}");
             assert_eq!(tried.counted, size as u64);
             assert!(fs::read(&to).unwrap() == data, "{size} bytes differ");
@@ -159,7 +170,7 @@ fn a_piece_that_arrives_in_part_is_never_taken_for_complete() {
             assert_eq!(tried.counted, 0);
             assert!(!to.exists());
             // Read in part: the rest is read from the right place.
-            let tried = attempt(&from, &to, cut(false), None);
+            let tried = attempt_suited(&from, &to, cut(false), None);
             assert_eq!(tried.result, Ok(true), "{at}");
             assert!(fs::read(&to).unwrap() == data, "differs at {at}");
             fs::remove_file(&to).unwrap();
@@ -206,7 +217,10 @@ fn everything_else_is_as_the_system_copies_it() {
             let stop = std::sync::atomic::AtomicI32::new(0);
             disk::copy_to(&from, &theirs, false, &stop, None, std::ptr::null_mut()).unwrap();
             for patience in [DIRECT, CHANGING] {
-                assert_eq!(attempt_suited(&from, &ours, patience).result, Ok(true));
+                assert_eq!(
+                    attempt_suited(&from, &ours, patience, None).result,
+                    Ok(true)
+                );
                 let look = |path: &Path| {
                     let m = fs::metadata(path).unwrap();
                     let created_now = m.created().unwrap() > start;
@@ -325,14 +339,14 @@ fn a_source_that_shrinks_or_grows_is_not_taken_for_complete() {
         let control = Arc::new(OpControl::default());
         let shared = Shared::new(Arc::default(), control, quiet());
         let crew = Crew::new(&shared, 0, true);
-        let mut source = Source::open(&from).unwrap();
+        let mut source = soon(|| Source::open(&from));
         // Nobody could do that with the handle it comes with; the check has to work all the same.
         source.file = OpenOptions::new()
             .read(true)
             .custom_flags(FILE_FLAG_OVERLAPPED.0)
             .open(&from)
             .unwrap();
-        let target = Target::create(&to, false, source.size).unwrap();
+        let target = soon(|| Target::create(&to, false, source.size));
         let writer = OpenOptions::new().write(true).open(&from).unwrap();
         writer.set_len((size as i64 + change) as u64).unwrap();
         let counted = AtomicU64::new(0);
@@ -356,7 +370,7 @@ fn nobody_writes_to_the_source_meanwhile() {
     let (from, to) = (d.join("from"), d.join("to"));
     fs::write(&from, noise(PIECE + 5)).unwrap();
     let write = || OpenOptions::new().write(true).open(&from);
-    let source = Source::open(&from).unwrap();
+    let source = soon(|| Source::open(&from));
     assert!(write().is_err());
     // Reading does not disturb.
     assert!(fs::File::open(&from).is_ok());
@@ -366,7 +380,7 @@ fn nobody_writes_to_the_source_meanwhile() {
     assert_eq!(attempt(&from, &to, DIRECT, None).result, Ok(false));
     assert!(!to.exists());
     drop(writer);
-    assert_eq!(attempt_suited(&from, &to, DIRECT).result, Ok(true));
+    assert_eq!(attempt_suited(&from, &to, DIRECT, None).result, Ok(true));
 }
 
 #[test]
@@ -380,7 +394,7 @@ fn cancelling_is_quick_and_leaves_nothing() {
     fs::File::create(&from).unwrap().set_len(3 << 30).unwrap();
     for patience in [DIRECT, CHANGING] {
         for after in [0, 5, 40] {
-            let tried = attempt(&from, &to, patience, Some(Duration::from_millis(after)));
+            let tried = attempt_suited(&from, &to, patience, Some(Duration::from_millis(after)));
             assert_eq!(tried.result, Err(Trouble::Cancelled));
             assert_eq!((tried.counted, names(&d)), (0, vec!["from".to_owned()]));
             println!("stopped after {:?}", tried.taken);
@@ -485,7 +499,7 @@ fn a_piece_that_cannot_be_read_leaves_the_file_to_the_system() {
         assert_eq!(names(&d), ["from"]);
     }
     drop(other);
-    assert_eq!(attempt_suited(&from, &to, DIRECT).result, Ok(true));
+    assert_eq!(attempt_suited(&from, &to, DIRECT, None).result, Ok(true));
 }
 
 /// Encrypting a file would create a key for the user, so only the decision is tested.
@@ -554,7 +568,7 @@ fn files_that_have_to_be_read_from_the_drive_are_recognised() {
     disk::flush(&from).unwrap();
     let shared = Shared::new(Arc::default(), Arc::default(), quiet());
     let crew = Crew::new(&shared, 0, true);
-    let cached = || Source::open(&from).unwrap().is_cached(&crew).unwrap();
+    let cached = || soon(|| Source::open(&from)).is_cached(&crew).unwrap();
     fs::read(&from).unwrap();
     // On a busy processor it may go unnoticed, but not every time.
     let noticed = (0..50).any(|_| {
