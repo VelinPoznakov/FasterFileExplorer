@@ -45,9 +45,9 @@ pub struct ImageLoader {
 
 impl ImageLoader {
     pub fn new(wake: Wake) -> Self {
-        // Decoding keeps a processor core busy; most of them are left to other programs.
+        // Decoding keeps a processor core busy. Half of them are left to other programs, which also go first.
         let decoders =
-            std::thread::available_parallelism().map_or(2, |n| (n.get() / 4).clamp(1, 4));
+            std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(1, 8));
         Self {
             icons: Pool::new("fx-icons", 2, Work::Shell, wake.clone()),
             thumbs: Pool::new("fx-thumbs", decoders, Work::Decoding, wake.clone()),
@@ -134,8 +134,8 @@ impl Work {
     }
 }
 
-/// Including those written off.
-const MAX_THREADS: usize = 4;
+/// How many more threads than intended there can be: those written off.
+const MAX_STUCK: usize = 2;
 
 struct Pool {
     name: &'static str,
@@ -244,7 +244,7 @@ impl Pool {
             return;
         }
         state.queue.push(key);
-        while state.healthy(self.work) < self.size && state.workers.len() < MAX_THREADS {
+        while state.healthy(self.work) < self.size && state.workers.len() < self.size + MAX_STUCK {
             let id = state.next_id;
             state.next_id += 1;
             state.workers.push(Worker {

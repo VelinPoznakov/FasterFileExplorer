@@ -81,9 +81,10 @@ const PATIENCE: Patience = Patience {
     too_slow: 2.5e9,
     behind: Duration::from_millis(40),
     or_system: true,
-    // After the system has copied a very large file, 530 MB are left for one or two seconds. Of what other programs write, 100
-    // to 300 can be left for much longer, without the drive having much to do.
-    unwritten: 384 << 20,
+    // After the system has copied a very large file, 530 MB are left for one or two seconds (2 GB: ours 1400 ms, the system's
+    // 1160). Right after 256 MB from another program it is similar (1560 against 1010), but the 200 that are left of them after
+    // four seconds do no harm (920 against 1300).
+    unwritten: 240 << 20,
     #[cfg(test)]
     cut: None,
 };
@@ -152,7 +153,7 @@ fn copy_by(
     crew: &Crew,
     patience: Patience,
 ) -> Result<bool, Trouble> {
-    // Writing past the cache and writing out the cache would only hold each other up (2 GB: 1400 against 1160 ms).
+    // Writing past the cache and writing out the cache would only hold each other up.
     if patience.or_system && unwritten() > patience.unwritten {
         return Ok(false);
     }

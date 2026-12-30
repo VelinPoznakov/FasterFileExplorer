@@ -8,7 +8,7 @@ use crate::images::Image;
 use fx_core::entry::{ATTR_OFFLINE, ATTR_RECALL_ON_DATA_ACCESS, ATTR_RECALL_ON_OPEN};
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage, imageops};
-use parking_lot::{Mutex, MutexGuard};
+use parking_lot::{Condvar, Mutex};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Cursor, Read, Seek};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -18,8 +18,6 @@ use zune_core::bytestream::ZCursor;
 
 /// Pictures larger than this are not worth the time and memory (a decoded pixel takes three to eight bytes).
 const MAX_MEMORY: u64 = 400 << 20;
-/// Only one picture that takes more than this is decoded at a time.
-const LARGE_MEMORY: u64 = 100 << 20;
 const MAX_SIDE: u32 = 40_000;
 const MAX_FILE: u64 = 500 << 20;
 /// Up to this size a file is read at once, so that it is open only for a moment.
@@ -174,13 +172,9 @@ fn reduced_jpeg(data: &[u8], px: u32, stopped: &dyn Fn() -> bool) -> Reduced {
     let picture = if let Some(small) = small {
         small
     } else {
-        let mut _turn = None;
-        if memory > LARGE_MEMORY {
-            _turn = wait_for_turn(stopped);
-        }
-        if stopped() {
+        let Some(_memory) = MEMORY.take(memory, stopped) else {
             return Reduced::Stopped;
-        }
+        };
         let gray = colors == ColorSpace::Luma;
         let output = if gray {
             ColorSpace::Luma
@@ -228,16 +222,42 @@ fn scale_for(largest: usize, px: usize) -> Option<zune_core::options::JpegScale>
         .map(|(scale, _)| scale)
 }
 
-/// Several threads decode at the same time, but only one of them a very large picture. `None` = stopped.
-fn wait_for_turn(stopped: &dyn Fn() -> bool) -> Option<MutexGuard<'static, ()>> {
-    static LARGE: Mutex<()> = Mutex::new(());
-    loop {
-        if let Some(turn) = LARGE.try_lock_for(Duration::from_millis(50)) {
-            return Some(turn);
+/// What all threads that decode at the same time may take together.
+static MEMORY: Memory = Memory {
+    taken: Mutex::new(0),
+    given_back: Condvar::new(),
+};
+
+struct Memory {
+    taken: Mutex<u64>,
+    given_back: Condvar,
+}
+
+struct Taken<'a>(&'a Memory, u64);
+
+impl Memory {
+    /// Waits until there is enough, which is always the case if nobody else has any. `None` = stopped.
+    fn take(&self, bytes: u64, stopped: &dyn Fn() -> bool) -> Option<Taken<'_>> {
+        let mut taken = self.taken.lock();
+        while *taken > 0 && *taken + bytes > MAX_MEMORY {
+            self.given_back
+                .wait_for(&mut taken, Duration::from_millis(50));
+            if stopped() {
+                return None;
+            }
         }
         if stopped() {
             return None;
         }
+        *taken += bytes;
+        Some(Taken(self, bytes))
+    }
+}
+
+impl Drop for Taken<'_> {
+    fn drop(&mut self) {
+        *self.0.taken.lock() -= self.1;
+        self.0.given_back.notify_all();
     }
 }
 
@@ -298,13 +318,13 @@ fn decode(source: impl BufRead + Seek, px: u32, stopped: &dyn Fn() -> bool) -> O
     if stopped() {
         return None;
     }
-    let mut _turn = None;
-    if small.is_none() && decoder.total_bytes() > LARGE_MEMORY {
-        _turn = Some(wait_for_turn(stopped)?);
-    }
+    let _memory;
     let picture = match small {
         Some(small) => small,
-        None => DynamicImage::from_decoder(decoder).ok()?,
+        None => {
+            _memory = MEMORY.take(decoder.total_bytes(), stopped)?;
+            DynamicImage::from_decoder(decoder).ok()?
+        }
     };
     if stopped() {
         return None;
@@ -431,7 +451,9 @@ mod tests {
     use super::*;
     use image::codecs::jpeg::JpegEncoder;
     use image::{ExtendedColorType, ImageEncoder, Rgb, RgbImage, Rgba};
+    use std::cell::Cell;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     const RED: [u8; 3] = [220, 20, 20];
     const BLUE: [u8; 3] = [20, 20, 220];
@@ -625,6 +647,37 @@ mod tests {
                 "letterboxed preview used"
             );
         }
+    }
+
+    #[test]
+    fn many_large_pictures_wait_for_each_other() {
+        let memory = Memory {
+            taken: Mutex::new(0),
+            given_back: Condvar::new(),
+        };
+        let most = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let (memory, most) = (&memory, &most);
+                scope.spawn(move || {
+                    for round in 0..20 {
+                        let bytes = (1 + (i + round) % 5) * MAX_MEMORY / 6;
+                        let _mine = memory.take(bytes, &always()).unwrap();
+                        most.fetch_max(*memory.taken.lock(), Ordering::Relaxed);
+                        std::thread::sleep(Duration::from_micros(200));
+                    }
+                });
+            }
+        });
+        assert!((MAX_MEMORY / 2..=MAX_MEMORY).contains(&most.into_inner()));
+        assert_eq!(*memory.taken.lock(), 0);
+        // More than there is can be had alone, and nobody waits after the end.
+        let all = memory.take(MAX_MEMORY * 2, &always()).unwrap();
+        let asked = Cell::new(0);
+        let soon = || asked.replace(asked.get() + 1) > 1;
+        assert!(memory.take(1, &soon).is_none());
+        drop(all);
+        assert!(memory.take(1, &always()).is_some());
     }
 
     #[test]
