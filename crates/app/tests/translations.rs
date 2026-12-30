@@ -27,6 +27,7 @@ const SAME_EVERYWHERE: &[&str] = &[
     "control panel\\",
     "UNC",
     "\\\\?\\UNC\\",
+    "/Volumes",
     // Understood when typed, in any language.
     "Quick access",
     "ThisPC",

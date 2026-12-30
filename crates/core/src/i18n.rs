@@ -5,7 +5,7 @@
 //! * `msg("New tab")` marks a text in a constant that goes through `tr` later;
 //! * `tr_msg` translates finished messages from other crates.
 //!
-//! The tables are plain files (`i18n/bg.txt`) that are compiled in. The language belongs to the whole process; only the start
+//! The tables are plain files (`i18n/bg.txt`, and `mac-*.txt` for what is called otherwise on macOS) that are compiled in. The language belongs to the whole process; only the start
 //! of the program and the settings dialog set it, everything else (tests above all) runs in English.
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -71,6 +71,12 @@ pub struct Record {
 }
 
 pub const BULGARIAN: &str = include_str!("i18n/bg.txt");
+/// What is called otherwise on macOS, such as the Trash.
+const ON_MAC: [&str; 2] = [
+    include_str!("i18n/mac-en.txt"),
+    include_str!("i18n/mac-bg.txt"),
+];
+const MAC: bool = cfg!(target_os = "macos");
 
 /// Read a table: records separated by blank lines, each line `field: text`, `#` starts a comment line.
 pub fn parse(table: &str) -> Result<Vec<Record>, String> {
@@ -119,53 +125,61 @@ struct Table {
     messages: Vec<(Box<str>, Box<str>)>,
 }
 
-static TABLE: LazyLock<Table> = LazyLock::new(|| {
-    let mut t = Table {
-        plain: HashMap::new(),
-        special: HashMap::new(),
-        messages: Vec::new(),
-    };
-    // A test makes sure that the table can be read; without it there is still English.
-    for r in parse(BULGARIAN).unwrap_or_default() {
-        if r.message && r.english.contains('{') {
-            t.messages
-                .push((r.english.as_str().into(), r.text.as_str().into()));
-        }
-        let map = if r.context.is_empty() {
-            &mut t.plain
-        } else {
-            t.special.entry(r.context.into()).or_default()
-        };
-        let text = Text {
-            one: r.one.map(Into::into),
-            other: r.text.into(),
-        };
-        map.insert(r.english.into(), text);
-    }
-    t
+static BULGARIAN_TABLE: LazyLock<Table> = LazyLock::new(|| match MAC {
+    true => Table::new(&[ON_MAC[1], BULGARIAN]),
+    false => Table::new(&[BULGARIAN]),
 });
+/// Only for macOS: the texts in the program are those for Windows.
+static ENGLISH_TABLE: LazyLock<Table> = LazyLock::new(|| Table::new(&[ON_MAC[0]]));
+
+impl Table {
+    /// What an earlier list has goes before the same text in a later one.
+    fn new(lists: &[&str]) -> Self {
+        let mut t = Self {
+            plain: HashMap::new(),
+            special: HashMap::new(),
+            messages: Vec::new(),
+        };
+        // A test makes sure that the lists can be read; without them there is still English.
+        for r in lists.iter().flat_map(|l| parse(l).unwrap_or_default()) {
+            if r.message && r.english.contains('{') {
+                t.messages
+                    .push((r.english.as_str().into(), r.text.as_str().into()));
+            }
+            let map = if r.context.is_empty() {
+                &mut t.plain
+            } else {
+                t.special.entry(r.context.into()).or_default()
+            };
+            map.entry(r.english.into()).or_insert(Text {
+                one: r.one.map(Into::into),
+                other: r.text.into(),
+            });
+        }
+        t
+    }
+
+    /// `None`: all texts are shown as they are in the program.
+    fn chosen() -> Option<&'static Self> {
+        match language() {
+            Lang::English => MAC.then(|| LazyLock::force(&ENGLISH_TABLE)),
+            Lang::Bulgarian => Some(&BULGARIAN_TABLE),
+        }
+    }
+}
 
 fn find(english: &str) -> Option<&'static Text> {
-    let table = LazyLock::force(&TABLE);
-    (language() != Lang::English)
-        .then(|| table.plain.get(english))
-        .flatten()
+    Table::chosen()?.plain.get(english)
 }
 
 /// The text in the chosen language.
 pub fn tr(english: &'static str) -> &'static str {
-    if language() == Lang::English {
-        return english;
-    }
     find(english).map_or(english, |t| &t.other)
 }
 
 /// The same for a word that needs different translations depending on where it stands.
 pub fn trc(english: &'static str, context: &str) -> &'static str {
-    if language() == Lang::English {
-        return english;
-    }
-    let special = TABLE.special.get(context).and_then(|m| m.get(english));
+    let special = Table::chosen().and_then(|t| t.special.get(context)?.get(english));
     special.map_or_else(|| tr(english), |t| &t.other)
 }
 
@@ -187,7 +201,7 @@ pub fn trn(
     other: &'static str,
     args: &[(&str, &dyn Display)],
 ) -> String {
-    let text = match find(other).filter(|_| language() != Lang::English) {
+    let text = match find(other) {
         Some(t) => match &t.one {
             Some(one) if n == 1 => one,
             _ => &t.other,
@@ -231,13 +245,13 @@ fn fill(text: &str, args: &[(&str, &dyn Display)]) -> String {
 /// Translate a finished message, for example an error from the file engine. Unknown ones stay as they are; those of Windows
 /// already come in the language of Windows.
 pub fn tr_msg(message: &str) -> Cow<'_, str> {
-    if language() == Lang::English {
+    let Some(table) = Table::chosen() else {
         return message.into();
-    }
-    if let Some(t) = find(message) {
+    };
+    if let Some(t) = table.plain.get(message) {
         return Cow::Borrowed(&t.other);
     }
-    for (pattern, text) in &TABLE.messages {
+    for (pattern, text) in &table.messages {
         if let Some(values) = matches(pattern, message) {
             let values: Vec<(&str, Cow<str>)> = values
                 .into_iter()
@@ -305,6 +319,32 @@ mod tests {
         assert_eq!(trn(1, "{n} item", "{n} items", &[]), "1 item");
         assert_eq!(trn(1234, "{n} item", "{n} items", &[]), "1,234 items");
         assert_eq!(tr_msg("anything"), "anything");
+    }
+
+    /// Lists for macOS only change texts that exist, and none is forgotten.
+    #[test]
+    fn a_mac_has_a_trash() {
+        let all = parse(BULGARIAN).unwrap();
+        let [english, bulgarian] = ON_MAC.map(|l| parse(l).unwrap());
+        for r in english.iter().chain(&bulgarian) {
+            let same = |a: &&Record| {
+                (&a.english, &a.english_one, &a.context, a.message)
+                    == (&r.english, &r.english_one, &r.context, r.message)
+            };
+            assert!(all.iter().any(|a| same(&a)), "{r:?}");
+            assert_eq!(placeholders(&r.text), placeholders(&r.english), "{r:?}");
+            assert_eq!(r.one.is_some(), r.english_one.is_some(), "{r:?}");
+            for windows in ["Recycle", "Windows", "Explorer", "Ctrl", " PC"] {
+                assert!(!r.text.contains(windows), "{r:?}");
+            }
+        }
+        for r in all.iter().filter(|r| r.english.contains("Recycle Bin")) {
+            assert!(english.iter().any(|m| m.english == r.english), "{r:?}");
+        }
+        // The first list wins.
+        let table = Table::new(&[ON_MAC[1], BULGARIAN]);
+        assert!(table.special["language"]["System"].other.contains("macOS"));
+        assert_eq!(&*table.plain["Recycle Bin"].other, "Кошче");
     }
 
     #[test]

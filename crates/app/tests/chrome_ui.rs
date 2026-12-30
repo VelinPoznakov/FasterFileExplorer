@@ -22,6 +22,18 @@ type Ui = Harness<'static, Option<App>>;
 
 const CTRL: Modifiers = Modifiers::COMMAND;
 
+/// What these places are called.
+const BIN: &str = if cfg!(target_os = "macos") {
+    "Trash"
+} else {
+    "Recycle Bin"
+};
+const PC: &str = if cfg!(target_os = "macos") {
+    "This Mac"
+} else {
+    "This PC"
+};
+
 fn settings() -> Settings {
     // A stored window means "not the first start": pins of the real user are not taken over.
     Settings {
@@ -1197,8 +1209,8 @@ fn first_shift() -> Option<&'static str> {
         |ui: &Ui, role, label: &str| ui.query_by_role_and_label(role, label).map(|n| n.rect());
     let watched = [
         (Role::TreeItem, "alpha"),
-        (Role::TreeItem, "Recycle Bin"),
-        (Role::TreeItem, "This PC"),
+        (Role::TreeItem, BIN),
+        (Role::TreeItem, PC),
         (Role::Button, "beta"),
     ];
     let mut first = [None; 4];
@@ -1418,9 +1430,7 @@ fn the_second_start_shows_the_sidebar_at_once() {
         ui.query_by_role_and_label(Role::TreeItem, label)
             .map(|n| n.rect())
     };
-    let first: Vec<_> = ["Recycle Bin", "This PC", "Network"]
-        .map(|l| place(&ui, l))
-        .into();
+    let first: Vec<_> = [BIN, PC, "Network"].map(|l| place(&ui, l)).into();
     assert!(
         first.iter().all(Option::is_some),
         "not in the first frame: {first:?}"
@@ -1430,9 +1440,7 @@ fn the_second_start_shows_the_sidebar_at_once() {
     let begin = Instant::now();
     while begin.elapsed() < Duration::from_millis(2500) {
         ui.run_steps(1);
-        let now: Vec<_> = ["Recycle Bin", "This PC", "Network"]
-            .map(|l| place(&ui, l))
-            .into();
+        let now: Vec<_> = [BIN, PC, "Network"].map(|l| place(&ui, l)).into();
         assert_eq!(now, first);
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -1487,7 +1495,7 @@ fn narrow_windows_lay_the_sidebar_over_the_list() {
     press(&mut ui, Modifiers::NONE, Key::Escape);
     assert_eq!(tree(&ui), 0);
     click(&mut ui, "Sidebar");
-    ui.query_by_role_and_label(Role::TreeItem, "This PC")
+    ui.query_by_role_and_label(Role::TreeItem, PC)
         .expect("This PC")
         .click();
     ui.run_steps(4);

@@ -202,6 +202,10 @@ impl eframe::App for App {
             self.frame_unseen(ctx);
         }
     }
+    #[cfg(target_os = "macos")]
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        native::control_clicks(&mut input.events);
+    }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.shutdown();
     }

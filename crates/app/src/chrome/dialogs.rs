@@ -1,5 +1,6 @@
 //! Modal dialogs.
 use super::bulk::BulkRename;
+use super::combos;
 use super::conflicts::Conflicts;
 use super::fonts::medium;
 use super::icons::{self, Icon};
@@ -12,6 +13,7 @@ use eframe::egui::{self, Id, Key, Modal, Modifiers, Response, Ui, ViewportComman
 use fx_core::format;
 use fx_core::i18n::{msg, tr, tr_msg, trf, trn};
 use fx_core::ops::OpError;
+use fx_core::text::LINE_END;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -588,7 +590,7 @@ fn show_errors(ui: &mut Ui, t: &Theme, fresh: bool, heading: &str, errors: &[OpE
             .iter()
             .map(|e| format!("{}\t{}", e.path.display(), tr_msg(&e.message)))
             .collect();
-        ui.ctx().copy_text(text.join("\r\n"));
+        ui.ctx().copy_text(text.join(LINE_END));
     }
     if close.clicked() {
         After::Close
@@ -736,7 +738,10 @@ fn shortcuts(ui: &mut Ui, t: &Theme, fresh: bool) -> After {
                     widgets::section(ui, t, tr(name));
                     for (key, what) in *keys {
                         ui.horizontal_wrapped(|ui| {
-                            let key = if *key == WHEEL { tr(WHEEL) } else { key };
+                            let key = match *key {
+                                WHEEL => tr(WHEEL).into(),
+                                key => combos::shown(key),
+                            };
                             ui.label(egui::RichText::new(key).color(t.accent_text));
                             widgets::dim(ui, t, tr(what));
                         });

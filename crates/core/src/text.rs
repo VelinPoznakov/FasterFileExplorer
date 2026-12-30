@@ -1,6 +1,9 @@
 //! Case folding. Two different notions are needed: *identity* of file names, which must agree with the file system
 //! exactly, and *searching*, which should be forgiving. Both map one char to one char, so no buffers are required.
 
+/// What ends a line in text for other programs.
+pub const LINE_END: &str = if cfg!(windows) { "\r\n" } else { "\n" };
+
 /// Upper-case mapping used by Windows to decide whether two file names are the same.
 /// It is Unicode's simple mapping minus letters Windows keeps distinct (for example `ı`/`I` and `ς`/`Σ`).
 pub fn fold_name(c: char) -> char {

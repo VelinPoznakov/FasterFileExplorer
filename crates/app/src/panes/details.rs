@@ -157,7 +157,7 @@ pub fn best_width(ui: &egui::Context, settings: &Settings, pane: &Pane, col: Col
     let bin = *pane.location() == Location::RecycleBin;
     let text = |e: &Entry| match col {
         Column::Name => super::rows::display_name(e, settings.show_extensions).to_owned(),
-        Column::Type => crate::kinds::name(e.ext(), e.is_dir()),
+        Column::Type => crate::kinds::of(e),
         Column::Size => {
             if e.is_dir() {
                 String::new()

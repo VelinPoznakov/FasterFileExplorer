@@ -1,0 +1,75 @@
+# English on macOS, where it differs from Windows. "en" is the text in the program, as in bg.txt, "tr" what a Mac shows.
+
+en: Move "{name}" to the Recycle Bin?
+tr: Move "{name}" to the Trash?
+
+en1: Move this item to the Recycle Bin?
+en: Move these {n} items to the Recycle Bin?
+tr1: Move this item to the Trash?
+tr: Move these {n} items to the Trash?
+
+en: Move to Recycle Bin
+tr: Move to Trash
+
+en: Move to the Recycle Bin
+tr: Move to the Trash
+
+en: Empty the Recycle Bin?
+tr: Empty the Trash?
+
+en: All items in the Recycle Bin will be deleted permanently.
+tr: All items in the Trash will be deleted permanently.
+
+en: Empty Recycle Bin
+tr: Empty Trash
+
+en: Ask before moving items to the Recycle Bin
+tr: Ask before moving items to the Trash
+
+en: Undo would move this newer content to the Recycle Bin or to another folder.
+tr: Undo would move this newer content to the Trash or to another folder.
+
+en: Redo would move this newer content to the Recycle Bin or to another folder.
+tr: Redo would move this newer content to the Trash or to another folder.
+
+en: Filter Recycle Bin
+tr: Filter Trash
+
+en: Recycle Bin
+tr: Trash
+
+msg: The item is already in the Recycle Bin.
+tr: The item is already in the Trash.
+
+msg: The item cannot be moved to the Recycle Bin.
+tr: The item cannot be moved to the Trash.
+
+en: The Recycle Bin is empty.
+tr: The Trash is empty.
+
+en: Restore items of the Recycle Bin first.
+tr: Restore items of the Trash first.
+
+en: Restore items of the Recycle Bin before copying them.
+tr: Restore items of the Trash before copying them.
+
+en: This PC
+tr: This Mac
+
+en: Close tab (Ctrl+W)
+tr: Close tab (⌘W)
+
+en: Ctrl + mouse wheel
+tr: ⌘ + mouse wheel
+
+en: Use the Windows accent colour
+tr: Use the accent colour of macOS
+
+en: A fast file manager for Windows, written in Rust.
+tr: A fast file manager for the Mac, written in Rust.
+
+msg: Windows could not start another thread.
+tr: macOS could not start another thread.
+
+msg: Windows needs this folder. It cannot be deleted or moved.
+tr: macOS needs this folder. It cannot be deleted or moved.

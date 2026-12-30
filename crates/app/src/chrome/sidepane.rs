@@ -348,7 +348,7 @@ fn picture_of(app: &App, entry: &Entry, path: Option<&Path>) -> Pic {
 }
 
 fn kind_text(entry: &Entry) -> String {
-    kinds::name(entry.ext(), entry.is_dir())
+    kinds::of(entry)
 }
 
 /// Big icon, name and type.
@@ -358,7 +358,7 @@ fn header(ui: &mut Ui, app: &mut App, t: &Theme, entry: &Entry, path: Option<&Pa
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), side), Sense::hover());
     let rect = Rect::from_center_size(rect.center(), egui::Vec2::splat(side));
     let ours = picture_of(app, entry, path);
-    match path.filter(|_| !entry.is_dir() && kinds::has_own_icon(entry.ext())) {
+    match path.filter(|_| kinds::brings_icon(entry)) {
         Some(path) => {
             let key = ImageKey::Item {
                 path: path.to_path_buf(),

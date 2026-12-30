@@ -37,7 +37,7 @@ sleep 5
 # The app that runs already is to open this one in another tab.
 open -a "$app" "$home/second" || fail "Cannot be opened again"
 sleep 5
-screencapture -x "$packed/window.png" || echo "::warning title=No screenshot::"
+screencapture -x -o -l "$("$tool" number "$program")" "$packed/window.png" || echo "::warning title=No screenshot::"
 "$tool" quit "$program" || fail "The app does not end"
 # What was open is remembered, and written only when the program ends in an orderly way.
 settings="$home/Library/Application Support/FasterFileExplorer/settings.json"

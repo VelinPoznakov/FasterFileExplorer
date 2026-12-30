@@ -1,5 +1,6 @@
 //! Command palette (Ctrl+Shift+P) and "go to folder" (Ctrl+P).
 use super::address;
+use super::combos;
 use super::icons::{self, Icon};
 use super::places::Places;
 use super::toolbar::{VIEW_MODES, can};
@@ -81,7 +82,7 @@ fn commands(app: &App) -> Vec<Command> {
             v.push(Command {
                 title: tr_msg(english).into_owned(),
                 english: english.into(),
-                detail: detail.into(),
+                detail: combos::shown(detail).into(),
                 icon,
                 action,
                 folder: false,

@@ -9,13 +9,14 @@ use super::{PanesState, Then, details, input, merge, nav, rename, sync, temps, u
 use crate::state::{App, LoadState, Pane};
 use crate::{Action, chrome};
 use eframe::egui;
-use fx_core::Location;
 use fx_core::entry::{ATTR_HIDDEN, ATTR_READONLY};
 use fx_core::i18n::{tr, tr_msg, trf, trn};
 use fx_core::ops::{OpRecord, OpRequest};
 use fx_core::rename::unique_name;
 use fx_core::settings::Settings;
+use fx_core::text::LINE_END;
 use fx_core::view::Column;
+use fx_core::{Entry, Location};
 use fx_shell::drag::DropAction;
 use fx_shell::{clipboard, launch};
 use std::path::{MAIN_SEPARATOR, MAIN_SEPARATOR_STR, Path, PathBuf};
@@ -215,7 +216,7 @@ fn open_selection(ctx: &egui::Context, app: &mut App) {
         let folder = pane
             .entries
             .get(one as usize)
-            .and_then(|e| input::folder_location(pane, e));
+            .and_then(|e| contents(pane, e));
         if let Some(loc) = folder {
             nav::navigate(ctx, app, id, loc);
             return;
@@ -226,7 +227,7 @@ fn open_selection(ctx: &egui::Context, app: &mut App) {
         let Some(e) = pane.entries.get(i as usize) else {
             continue;
         };
-        if let Some(loc) = input::folder_location(pane, e) {
+        if let Some(loc) = contents(pane, e) {
             new_tab(app, loc, false);
         } else if let Location::Archive { zip, inner } = pane.location() {
             let (zip, item) = (zip.clone(), input::join_inner(inner, &e.name));
@@ -235,6 +236,13 @@ fn open_selection(ctx: &egui::Context, app: &mut App) {
             open_path(app, id, path);
         }
     }
+}
+
+/// Where to go for the item, if it is to be looked into. Programs of macOS are folders and nevertheless started; only
+/// "Open in new tab" shows what is in them.
+fn contents(pane: &Pane, e: &Entry) -> Option<Location> {
+    let started = e.is_package() && !matches!(pane.location(), Location::Archive { .. });
+    input::folder_location(pane, e).filter(|_| !started)
 }
 
 fn is_zip(path: &Path) -> bool {
@@ -252,7 +260,10 @@ fn open_path(app: &mut App, pane: u64, path: PathBuf) {
             }))
         };
         // Follows links, so that a linked folder opens here as well.
-        let dir = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.is_dir());
+        let dir = |p: &Path| {
+            std::fs::metadata(p).is_ok_and(|m| m.is_dir())
+                && !fx_fs::list::stat(p).is_ok_and(|e| e.is_package())
+        };
         if is_server(&path) || dir(&path) {
             return go(Location::Folder(path));
         }
@@ -459,8 +470,11 @@ fn copy_path(app: &mut App) {
     if paths.is_empty() {
         return;
     }
-    let lines: Vec<String> = paths.iter().map(|p| format!("\"{p}\"")).collect();
-    if let Err(e) = clipboard::set_text(&lines.join("\r\n")) {
+    // Command lines of Windows need the quotes. On macOS they would become a part of the name, and the Finder has none.
+    if cfg!(windows) {
+        paths.iter_mut().for_each(|p| *p = format!("\"{p}\""));
+    }
+    if let Err(e) = clipboard::set_text(&paths.join(LINE_END)) {
         app.push(toast(e));
     }
 }

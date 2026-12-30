@@ -129,10 +129,6 @@ fn nothing_can_be_changed() {
         Action::Duplicate,
         Action::CopyTo(at("docs")),
         Action::MoveTo(at("docs")),
-        Action::Cut,
-        Action::Paste,
-        Action::Copy,
-        Action::Paste,
         Action::CreateShortcut,
         Action::CompressToZip,
         Action::ToggleHiddenAttribute,
@@ -160,10 +156,8 @@ fn nothing_can_be_changed() {
         t.steps(5);
         assert_eq!(state(dir.path()), before, "{name}");
         assert!(t.app().undo.undo_id().is_none(), "{name}");
-        if name != "Paste" {
-            let message = t.h.query_all_by_label_contains("macOS yet").next();
-            assert!(message.is_some(), "{name} says nothing");
-        }
+        let message = t.h.query_all_by_label_contains("macOS yet").next();
+        assert!(message.is_some(), "{name} says nothing");
     }
     let mut t = open(dir.path());
     t.click("docs.zip", Modifiers::NONE);

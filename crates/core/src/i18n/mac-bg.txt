@@ -1,0 +1,23 @@
+# Bulgarian on macOS, where it differs from bg.txt.
+
+en: Close tab (Ctrl+W)
+tr: Затваряне на раздела (⌘W)
+
+en: Ctrl + mouse wheel
+tr: ⌘ + колелцето на мишката
+
+en: Use the Windows accent colour
+tr: Използване на цвета за открояване на macOS
+
+en: System
+ctx: language
+tr: Както в macOS
+
+en: A fast file manager for Windows, written in Rust.
+tr: Бърз файлов мениджър за Mac, написан на Rust.
+
+msg: Windows could not start another thread.
+tr: macOS не можа да стартира нова нишка.
+
+msg: Windows needs this folder. It cannot be deleted or moved.
+tr: Тази папка е нужна на macOS. Тя не може да се изтрие или премести.

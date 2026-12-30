@@ -7,6 +7,7 @@
 //! * `theme`, `icons` (glyphs), `widgets`, `motion`: the look; `places`, `worker`: background work.
 mod address;
 mod bulk;
+mod combos;
 mod conflicts;
 mod dialogs;
 mod explorer_entry;
