@@ -31,12 +31,14 @@ Faster File Explorer is a native desktop file manager for Windows 11 and, new in
 - Drives are shown with their names in the address bar and in tabs
 
 ## First version for Macs
-It copies, moves, renames and deletes files, puts them into the Trash, undoes that, searches, opens and creates zip files, and works with the Finder through the clipboard and by dragging. It runs on macOS 11 or newer, with Apple and Intel processors.
+It copies, moves, renames and deletes files, puts them into the Trash, undoes that, searches, opens and creates zip files, and works with the Finder through the clipboard and by dragging. It runs on macOS 14 or newer, with Apple and Intel processors.
 
 - **It has been tested by programs on GitHub's Macs only, not yet by people in everyday use.** Please try it with files of which you have a backup
 - **macOS blocks it at the first start,** because it is not registered with Apple. If you want to run it anyway: try to open it once, then go to System Settings > Privacy & Security, scroll down and click "Open Anyway"
 - It does not update itself. New versions have to be downloaded by hand
 - Zip files made by the app leave out links between files and say so. Do not use them to pack Mac apps, which often contain such links
+- Not tried on a real Mac yet: files that are only in iCloud, network drives, and pulling out a USB stick during a move
+- If the app or the Mac crashes during a move to another drive, a file named `~remove-….tmp` can be left. It is an original whose complete copy has already arrived
 - Not possible yet: emptying the Trash, ejecting drives, "Open with" and connecting to servers. Please use the Finder for these
 
 ## Please note
