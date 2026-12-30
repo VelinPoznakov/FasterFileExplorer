@@ -520,3 +520,20 @@ fn every_column_of_the_list_view_is_as_wide_as_its_own_names() {
     t.key(Key::ArrowRight, NONE);
     assert_eq!(t.selected(), [last]);
 }
+
+#[test]
+fn a_missing_folder_is_shown_when_it_comes_back() {
+    let dir = folder(&["a"]);
+    let missing = dir.path().join("stick");
+    let mut t = T::open(dir.path());
+    t.act(Action::Navigate(loc(missing.clone())));
+    t.wait("failure", |a| matches!(a.pane().load, LoadState::Failed(_)));
+    std::fs::create_dir(&missing).unwrap();
+    std::fs::write(missing.join("inside"), "").unwrap();
+    t.wait("the folder", |a| a.pane().load == LoadState::Ready);
+    t.ready();
+    assert_eq!(t.names(), ["inside"]);
+    // From then on it is watched like any other.
+    std::fs::write(missing.join("later"), "").unwrap();
+    t.wait("the new file", |a| a.pane().view.order.len() == 2);
+}
