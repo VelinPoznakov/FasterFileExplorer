@@ -1,0 +1,5 @@
+"NSDesktopFolderUsageDescription" = "Faster File Explorer shows the files on your desktop and changes them only when you say so.";
+"NSDocumentsFolderUsageDescription" = "Faster File Explorer shows your documents and changes them only when you say so.";
+"NSDownloadsFolderUsageDescription" = "Faster File Explorer shows your downloads and changes them only when you say so.";
+"NSRemovableVolumesUsageDescription" = "Faster File Explorer shows the files on this drive and changes them only when you say so.";
+"NSNetworkVolumesUsageDescription" = "Faster File Explorer shows the files on this server and changes them only when you say so.";

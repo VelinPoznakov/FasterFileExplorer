@@ -524,11 +524,18 @@ pub fn keyboard(v: &mut View, ui: &Ui, f: &Frame) {
                 pressed: true,
                 modifiers,
                 ..
-            } if !modifiers.alt => key_down(v, f, key, modifiers, page, time),
+            } if !modifiers.alt || erases(key, modifiers) => {
+                key_down(v, f, key, modifiers, page, time)
+            }
             Event::Text(text) => type_ahead(v, &text, time),
             _ => {}
         }
     }
+}
+
+/// The key that is called "Delete" on a Mac: with Command it moves to the Trash, with Option as well it deletes at once.
+fn erases(key: Key, mods: Modifiers) -> bool {
+    cfg!(target_os = "macos") && key == Key::Backspace && mods.command && !mods.shift
 }
 
 fn key_down(v: &mut View, f: &Frame, key: Key, mods: Modifiers, page: f32, time: f64) {
@@ -580,6 +587,11 @@ fn command_key(v: &mut View, f: &Frame, key: Key, mods: Modifiers, time: f64) {
         Key::Enter if mods.command => v.actions.push(Action::OpenSelectionNewTab),
         Key::Enter => v.actions.push(Action::OpenSelection),
         Key::Backspace if plain => v.actions.push(Action::Back),
+        Key::Backspace if erases(key, mods) => v.actions.push(if mods.alt {
+            Action::DeletePermanently
+        } else {
+            Action::Delete
+        }),
         Key::Escape if plain && !v.pane.filter.is_empty() => {
             v.actions.push(Action::SetFilter(String::new()))
         }

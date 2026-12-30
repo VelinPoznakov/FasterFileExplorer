@@ -326,9 +326,14 @@ fn drag_into_folder_and_back() {
     t.act(Action::Undo);
     t.idle();
     t.wait("moved back", |a| a.pane().view.order.len() == 4);
-    // With Ctrl it is a copy.
+    // With Ctrl it is a copy, on a Mac with Option.
+    let copy = if cfg!(target_os = "macos") {
+        Modifiers::ALT
+    } else {
+        CTRL
+    };
     let (from, to) = (t.at("three.txt"), t.at("target"));
-    t.drag(from, to, CTRL);
+    t.drag(from, to, copy);
     t.idle();
     assert!(dir.path().join("three.txt").exists());
     assert!(dir.path().join("target").join("three.txt").exists());

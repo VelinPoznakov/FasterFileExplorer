@@ -2464,6 +2464,12 @@ tr: Последната проверка е неуспешна: {reason}.
 en: Updates are not set up in this build.
 tr: В тази версия обновяването не е настроено.
 
+en: On macOS this program does not look for updates. Download and install new versions by hand.
+tr: Под macOS програмата не проверява за нови версии. Изтегляйте ги и ги инсталирайте ръчно.
+
+en: Open the download page
+tr: Отваряне на страницата за изтегляне
+
 en: Updates are switched off in development builds.
 tr: Във версиите за разработка обновяването е изключено.
 
@@ -2607,3 +2613,9 @@ tr: Клипбордът не можа да бъде променен.
 
 msg: macOS could not open this: {error}
 tr: macOS не можа да отвори това: {error}
+
+msg: The window cannot take part in dragging.
+tr: Прозорецът не може да участва във влачене.
+
+msg: This name cannot be handed over.
+tr: Това име не може да бъде предадено.

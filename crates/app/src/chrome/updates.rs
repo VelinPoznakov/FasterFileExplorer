@@ -221,21 +221,28 @@ fn filetime(seconds: u64) -> u64 {
 pub fn settings_section(ui: &mut Ui, app: &mut App, t: &Theme) {
     widgets::section(ui, t, tr("Updates"));
     // Nobody is asked on other systems yet.
-    if cfg!(windows) {
-        widgets::check(
-            ui,
-            t,
-            &mut app.settings.auto_update,
-            tr("Download new versions and install them at the next start"),
-        );
-        widgets::dim(
-            ui,
-            t,
-            tr(
-                "Asks GitHub about once a day. GitHub sees your IP address, as with every website; nothing else about you or your files is sent.",
-            ),
-        );
+    if !cfg!(windows) {
+        ui.label(tr(
+            "On macOS this program does not look for updates. Download and install new versions by hand.",
+        ));
+        if plain_button(ui, tr("Open the download page"), true).clicked() {
+            app.push(Action::OpenInExplorer(DOWNLOAD_PAGE.into()));
+        }
+        return;
     }
+    widgets::check(
+        ui,
+        t,
+        &mut app.settings.auto_update,
+        tr("Download new versions and install them at the next start"),
+    );
+    widgets::dim(
+        ui,
+        t,
+        tr(
+            "Asks GitHub about once a day. GitHub sees your IP address, as with every website; nothing else about you or your files is sent.",
+        ),
+    );
     let automatic = automatic(app);
     let Some(updater) = &mut app.chrome.updates.updater else {
         return;

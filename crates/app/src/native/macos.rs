@@ -1,8 +1,48 @@
 //! What the program needs from macOS itself besides `fx_shell`, under the names of the Windows module.
-use eframe::egui::Color32;
+mod delegate;
+
+pub use delegate::{begin, set_busy, take_opened};
+
+use delegate::install;
+
+use eframe::egui::{Color32, Event, PointerButton};
+use eframe::{AppCreator, NativeOptions, UserEvent};
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::NSWorkspace;
 use objc2_foundation::NSLocale;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use winit::event_loop::EventLoop;
+
+/// Like `eframe::run_native`, with an event loop of our own, because the delegate has to be ready before it runs.
+pub fn run(name: &str, options: NativeOptions, creator: AppCreator) -> eframe::Result {
+    let events = EventLoop::<UserEvent>::with_user_event().build()?;
+    install();
+    let mut app = eframe::create_native(name, options, creator, &events);
+    Ok(events.run_app(&mut app)?)
+}
+
+/// A click with the Control key held is one with the right button, for everybody whose mouse has only one.
+pub fn control_clicks(events: &mut [Event]) {
+    /// The button counts that went down, whatever becomes of the key until it is released.
+    static HELD: AtomicBool = AtomicBool::new(false);
+    for event in events {
+        let Event::PointerButton {
+            button: button @ PointerButton::Primary,
+            pressed,
+            modifiers,
+            ..
+        } = event
+        else {
+            continue;
+        };
+        if *pressed {
+            HELD.store(modifiers.ctrl && !modifiers.command, Relaxed);
+        }
+        if HELD.load(Relaxed) {
+            *button = PointerButton::Secondary;
+        }
+    }
+}
 
 /// The title bar has the colours of the system.
 pub fn color_title_bar(_: isize, _: Color32, _: Color32, _: Color32) {}
@@ -37,6 +77,34 @@ pub fn animations() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_makes_it_the_other_button() {
+        use eframe::egui::{Modifiers, pos2};
+        let click = |button, pressed, modifiers| Event::PointerButton {
+            pos: pos2(1.0, 2.0),
+            button,
+            pressed,
+            modifiers,
+        };
+        use PointerButton::{Primary, Secondary};
+        let (control, none) = (Modifiers::CTRL, Modifiers::NONE);
+        let mut events = [
+            click(Primary, true, control),
+            // The key was let go first.
+            click(Primary, false, none),
+            click(Primary, true, none),
+            click(Primary, false, control),
+        ];
+        control_clicks(&mut events);
+        let expected = [
+            click(Secondary, true, control),
+            click(Secondary, false, none),
+            click(Primary, true, none),
+            click(Primary, false, control),
+        ];
+        assert_eq!(events, expected);
+    }
 
     #[test]
     fn the_system_answers() {

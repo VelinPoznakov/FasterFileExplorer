@@ -199,27 +199,9 @@ fn names_and_contents(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
 }
 
 #[test]
-fn what_does_not_work_yet_says_so() {
+fn files_in_archives_can_be_opened() {
     let dir = sample();
     let before = state(dir.path());
-    for action in [Action::Cut, Action::Copy, Action::CompressToZip] {
-        let name = format!("{action:?}");
-        let mut t = open(dir.path());
-        t.click("note.txt", Modifiers::NONE);
-        t.act(action);
-        t.idle();
-        t.steps(5);
-        assert_eq!(state(dir.path()), before, "{name}");
-        assert!(t.app().undo.undo_id().is_none(), "{name}");
-        let message = t.h.query_all_by_label_contains("macOS yet").next();
-        assert!(message.is_some(), "{name} says nothing");
-    }
-    let mut t = open(dir.path());
-    t.click("docs.zip", Modifiers::NONE);
-    t.act(Action::ExtractAll);
-    t.idle();
-    assert_eq!(state(dir.path()), before);
-    // A file inside of an archive would have to be written somewhere to be opened.
     let mut t = open(dir.path());
     t.double_click("docs.zip");
     t.wait("archive", |a| {
@@ -228,6 +210,23 @@ fn what_does_not_work_yet_says_so() {
     t.double_click("docs");
     t.ready();
     t.double_click("inside.txt");
+    let opened = t.h.state().opened.clone();
+    t.wait("opened", |_| !opened.lock().unwrap().is_empty());
+    let copy = opened.lock().unwrap()[0].clone();
+    // Changes to it would not get back into the archive.
+    assert!(!copy.starts_with(dir.path()) && copy.ends_with("inside.txt"));
+    assert!(copy.metadata().unwrap().permissions().readonly());
+    assert_eq!(state(dir.path()), before);
+}
+
+#[test]
+fn what_does_not_work_yet_says_so() {
+    let dir = sample();
+    let before = state(dir.path());
+    let mut t = open(dir.path());
+    t.click("note.txt", Modifiers::NONE);
+    t.act(Action::OpenWith);
+    t.idle();
     t.steps(20);
     assert!(t.h.query_all_by_label_contains(NOT_YET).next().is_some());
     assert_eq!(state(dir.path()), before);

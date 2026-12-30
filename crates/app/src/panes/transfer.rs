@@ -6,6 +6,7 @@ use fx_core::Location;
 use fx_core::i18n::{tr, trf, trn};
 use fx_core::location::same_path;
 use fx_core::ops::OpRequest;
+use fx_core::text::LINE_END;
 use fx_shell::clipboard;
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -101,7 +102,7 @@ pub fn copy(app: &mut App, cut: bool) {
             .iter()
             .map(|e| e.rsplit('/').next().unwrap_or(e))
             .collect();
-        if let Err(e) = clipboard::set_text(&names.join("\r\n")) {
+        if let Err(e) = clipboard::set_text(&names.join(LINE_END)) {
             app.push(toast(e));
             return;
         }

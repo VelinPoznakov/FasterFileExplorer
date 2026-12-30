@@ -1,5 +1,6 @@
 //! What to open at start, and what to remember at exit.
 use super::address::env;
+use crate::Action;
 use crate::state::{App, Tab};
 use eframe::egui;
 use fx_core::Location;
@@ -64,6 +65,17 @@ pub fn initial_selection(args: &[OsString]) -> Option<PathBuf> {
         .filter_map(|a| parse_arg(&a.to_string_lossy(), cwd.as_deref()));
     // Only the first tab is in front.
     found.next()?.1
+}
+
+/// The system asks to open this in the running program: a folder, or a file in its folder.
+pub fn open_in_new_tab(app: &mut App, path: &Path) {
+    let Some((loc, select)) = parse_arg(&path.to_string_lossy(), None) else {
+        return;
+    };
+    app.push(Action::NavigateNewTab(loc, true));
+    if let Some(file) = select {
+        app.push(Action::Reveal(file));
+    }
 }
 
 /// `"C:\"` on a command line arrives as `C:"`, because the backslash escapes the quote. Nothing after a quote belongs to a path.

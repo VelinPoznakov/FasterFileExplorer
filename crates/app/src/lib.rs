@@ -56,6 +56,8 @@ struct Opening {
 impl Opening {
     /// Called again only if the first window could not be used.
     fn app(&mut self, ctx: &egui::Context, hwnd: isize) -> App {
+        #[cfg(target_os = "macos")]
+        self.opened_by_system(ctx);
         let startup = self
             .startup
             .take()
@@ -64,6 +66,17 @@ impl Opening {
         let mut app = App::start(ctx, settings, file, hwnd, startup);
         app.update_notice = self.notice.clone();
         app
+    }
+
+    /// Folders that were opened with the program take the place of those on the command line. macOS names them only now.
+    #[cfg(target_os = "macos")]
+    fn opened_by_system(&mut self, ctx: &egui::Context) {
+        native::begin(ctx);
+        let opened = native::take_opened();
+        if !opened.is_empty() {
+            self.args = opened.into_iter().map(Into::into).collect();
+            self.startup = None;
+        }
     }
 
     /// The same for eframe; `started` tells whether it got so far.
@@ -147,7 +160,13 @@ fn viewport(settings: &Settings) -> egui::ViewportBuilder {
 }
 
 fn opengl_options(mut viewport: egui::ViewportBuilder) -> eframe::NativeOptions {
-    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
+    // On macOS the icon belongs to the app bundle, and an empty one here means to leave it alone.
+    let icon = if cfg!(target_os = "macos") {
+        Ok(egui::IconData::default())
+    } else {
+        eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
+    };
+    if let Ok(icon) = icon {
         viewport = viewport.with_icon(icon);
     }
     eframe::NativeOptions {
@@ -166,7 +185,12 @@ fn run_opengl(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut started = false;
     let creator = opening.creator(&mut started);
-    Ok(eframe::run_native(NAME, opengl_options(viewport), creator)?)
+    let options = opengl_options(viewport);
+    #[cfg(not(target_os = "macos"))]
+    let result = eframe::run_native(NAME, options, creator);
+    #[cfg(target_os = "macos")]
+    let result = native::run(NAME, options, creator);
+    Ok(result?)
 }
 
 impl eframe::App for App {
@@ -177,6 +201,10 @@ impl eframe::App for App {
         if ctx.input(|i| i.viewport().minimized) == Some(true) {
             self.frame_unseen(ctx);
         }
+    }
+    #[cfg(target_os = "macos")]
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        native::control_clicks(&mut input.events);
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.shutdown();
@@ -202,6 +230,8 @@ impl App {
         panes::drag_overlay(ui, self);
         chrome::overlays(ui, self);
         self.dispatch(ui.ctx());
+        #[cfg(target_os = "macos")]
+        native::set_busy(chrome::is_working(self));
     }
 
     /// What goes on while the window is minimised: operations are completed, and those that wait for them begin. Messages are
@@ -209,10 +239,16 @@ impl App {
     pub fn frame_unseen(&mut self, ctx: &egui::Context) {
         panes::pump_operations(ctx, self);
         chrome::taskbar::pump(self);
+        #[cfg(target_os = "macos")]
+        native::set_busy(chrome::is_working(self));
     }
 
     /// Collect results of background work.
     fn pump(&mut self, ctx: &egui::Context) {
+        #[cfg(target_os = "macos")]
+        for path in native::take_opened() {
+            chrome::open_in_new_tab(self, &path);
+        }
         self.images.pump(ctx);
         panes::pump(ctx, self);
         chrome::pump(ctx, self);

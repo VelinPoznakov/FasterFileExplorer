@@ -1,5 +1,6 @@
 //! What a file is, in words people use, and the picture that goes with it. Derived from the extension only.
 use crate::pictures::Pic;
+use fx_core::Entry;
 use fx_core::i18n::{msg, tr, trf};
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -285,11 +286,38 @@ pub fn name(ext: &str, is_dir: bool) -> String {
     }
 }
 
+/// The same for an item of a list. What a Mac shows as one file is not called a folder there.
+pub fn of(entry: &Entry) -> String {
+    if !entry.is_package() {
+        return name(entry.ext(), entry.is_dir());
+    }
+    match entry.ext().eq_ignore_ascii_case("app") {
+        true => tr("Application").into(),
+        false => tr("Package").into(),
+    }
+}
+
 /// The file brings its own picture: programs and what starts them, and pictures that are icons.
 pub fn has_own_icon(ext: &str) -> bool {
-    ["exe", "lnk", "ico", "cur", "scr", "msc"]
-        .iter()
-        .any(|e| ext.eq_ignore_ascii_case(e))
+    const OWN: &[&str] = if cfg!(target_os = "macos") {
+        &[
+            "app",
+            "photoslibrary",
+            "prefpane",
+            "saver",
+            "workflow",
+            "icns",
+            "ico",
+        ]
+    } else {
+        &["exe", "lnk", "ico", "cur", "scr", "msc"]
+    };
+    OWN.iter().any(|e| ext.eq_ignore_ascii_case(e))
+}
+
+/// The same for an item of a list. Folders never do, except those that are shown as one file on macOS.
+pub fn brings_icon(entry: &Entry) -> bool {
+    (!entry.is_dir() || entry.is_package()) && has_own_icon(entry.ext())
 }
 
 #[cfg(test)]

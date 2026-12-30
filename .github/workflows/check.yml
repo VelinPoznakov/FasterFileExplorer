@@ -45,3 +45,31 @@ jobs:
         run: |
           cargo build --locked
           bash .github/window.sh
+
+  # The app as users will download it.
+  macos-app:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: Build and pack the app
+        run: bash tools/macos/bundle.sh app > bundle.log 2>&1 || { echo "::error title=No app::$(tail -n 25 bundle.log | tr '\n' '|')"; exit 1; }
+      - name: Unpack and open it
+        run: bash .github/window.sh app
+      - name: Keep the app and a picture of it
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: macos-app
+          path: |
+            app/*.zip
+            app/*.sha256
+            app/*.png
+          retention-days: 7

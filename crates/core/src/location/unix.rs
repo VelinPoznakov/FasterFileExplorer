@@ -127,6 +127,11 @@ pub(super) fn literal_path(path: &Path) -> String {
     if let Some(text) = path.to_str().filter(is_plain) {
         return text.to_owned();
     }
+    file_url(path)
+}
+
+/// Keeps every byte: the functions of macOS would spell letters with accents in another way.
+pub fn file_url(path: &Path) -> String {
     let mut url = String::from("file://");
     for &b in path.as_os_str().as_bytes() {
         if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {
@@ -257,7 +262,8 @@ mod tests {
         assert_eq!(folder("/a/b/").parent(), Some(folder("/a")));
         assert_eq!(folder("/a").parent(), Some(folder("/")));
         assert_eq!(folder("/").parent(), Some(Location::ThisPc));
-        assert_eq!(labels(folder("/a/b")), ["This PC", "/", "a", "b"]);
+        let computer = crate::i18n::tr("This PC");
+        assert_eq!(labels(folder("/a/b")), [computer, "/", "a", "b"]);
         let archive = Location::Archive {
             zip: "/a/x.zip".into(),
             inner: "in".into(),
