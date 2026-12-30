@@ -9,9 +9,7 @@ use std::time::{Duration, Instant};
 #[cfg_attr(target_os = "macos", path = "list/macos.rs")]
 mod system;
 
-#[cfg(windows)]
-pub(crate) use system::Chunk;
-pub(crate) use system::{DirBuffer, enumerate};
+pub(crate) use system::{Chunk, DirBuffer, enumerate};
 #[cfg(windows)]
 pub(crate) use system::{Ids, ensure_dir, enumerate_with, find};
 pub use system::{stat, verbatim};

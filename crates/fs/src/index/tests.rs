@@ -163,7 +163,8 @@ fn every_kind_of_change_is_seen() {
     }
     f.build(false);
     assert_eq!(f.check(), 8);
-    let changes: &[(&str, &dyn Fn(&Path))] = &[
+    type Change<'a> = (&'a str, &'a dyn Fn(&Path));
+    let changes: &[Change] = &[
         ("write", &|r| {
             fs::write(r.join("a/1"), "longer text").unwrap()
         }),
