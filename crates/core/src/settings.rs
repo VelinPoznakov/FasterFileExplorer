@@ -100,6 +100,8 @@ pub struct Settings {
     pub compact: bool,
     pub confirm_recycle: bool,
     pub folder_sizes: bool,
+    /// Remember what is on the drives, so that searches need not read all of it (Windows).
+    pub search_index: bool,
     pub side_pane: SidePane,
     pub sidebar_visible: bool,
     pub default_view: FolderView,
@@ -146,6 +148,7 @@ impl Default for Settings {
             compact: false,
             confirm_recycle: false,
             folder_sizes: false,
+            search_index: true,
             side_pane: SidePane::None,
             sidebar_visible: true,
             default_view: FolderView::default(),

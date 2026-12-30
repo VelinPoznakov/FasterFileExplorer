@@ -81,7 +81,7 @@ impl T {
             tx.send(Msg::Done {
                 last: None,
                 result: Ok(()),
-                truncated: false
+                found: Default::default()
             })
             .is_ok()
         );
@@ -187,11 +187,11 @@ fn select_all_covers_what_is_still_coming() {
         view,
         spec,
     });
-    let (result, truncated) = (Ok(()), false);
+    let (result, found) = (Ok(()), Default::default());
     let end = Msg::Done {
         last,
         result,
-        truncated,
+        found,
     };
     assert!(tx.send(end).is_ok());
     t.h.run_steps(2);

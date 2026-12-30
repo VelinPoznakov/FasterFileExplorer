@@ -1,5 +1,6 @@
 use crate::content::{Buffers, Needles};
-use crate::list::{self, DirBuffer, RawEntry};
+use crate::index::{At, Buffers as Listings, Known};
+use crate::list::{self, RawEntry};
 use crate::walk::{self, Visitor};
 use fx_core::query::Query;
 use fx_core::text::name_key;
@@ -46,11 +47,30 @@ pub fn search(
     scanned: &AtomicU64,
     on_batch: &(dyn Fn(Vec<Entry>) + Sync),
 ) -> SearchStats {
+    search_in(Known::below, roots, query, opts, cancel, scanned, on_batch)
+}
+
+/// `known`: finds out what is known about the folders below the roots.
+fn search_in(
+    known: impl FnOnce(&[PathBuf]) -> (Known, Vec<Option<At>>),
+    roots: &[PathBuf],
+    query: &Query,
+    opts: SearchOptions,
+    cancel: &CancelToken,
+    scanned: &AtomicU64,
+    on_batch: &(dyn Fn(Vec<Entry>) + Sync),
+) -> SearchStats {
     let mut keys = HashSet::new();
-    let tasks: Vec<Task> = roots
+    let roots: Vec<PathBuf> = roots
         .iter()
         .filter(|r| keys.insert(path_key(r)))
-        .map(|r| Task::Folder(Arc::from(r.as_path())))
+        .cloned()
+        .collect();
+    let (known, places) = known(&roots);
+    let tasks: Vec<Task> = roots
+        .iter()
+        .zip(places)
+        .map(|(r, at)| Task::Folder(Arc::from(r.as_path()), at))
         .collect();
     if tasks.len() < 2 {
         keys.clear();
@@ -61,6 +81,7 @@ pub fn search(
         opts,
         cancel,
         roots: keys,
+        known,
         scanned,
         own_scanned: AtomicU64::new(0),
         hits: AtomicU64::new(0),
@@ -87,7 +108,7 @@ fn path_key(path: &Path) -> String {
 }
 
 enum Task {
-    Folder(Arc<Path>),
+    Folder(Arc<Path>, Option<At>),
     /// The metadata terms match, the content has to be looked at.
     Files(Vec<Entry>),
 }
@@ -99,6 +120,7 @@ struct Searcher<'a> {
     cancel: &'a CancelToken,
     /// `path_key`s of the roots if there are several: each is walked once on its own, never as part of another one.
     roots: HashSet<String>,
+    known: Known,
     scanned: &'a AtomicU64,
     own_scanned: AtomicU64,
     /// Also counts the hits beyond the limit.
@@ -109,7 +131,7 @@ struct Searcher<'a> {
 }
 
 struct Local {
-    dir: DirBuffer,
+    dir: Listings,
     content: Buffers,
     hits: Vec<Entry>,
     sent: Instant,
@@ -124,7 +146,13 @@ impl Searcher<'_> {
         self.opts.include_hidden && (self.opts.include_system || raw.attrs & ATTR_SYSTEM == 0)
     }
 
-    fn folder(&self, dir: Arc<Path>, local: &mut Local, spawn: &mut dyn FnMut(&mut Vec<Task>)) {
+    fn folder(
+        &self,
+        dir: Arc<Path>,
+        at: Option<At>,
+        local: &mut Local,
+        spawn: &mut dyn FnMut(&mut Vec<Task>),
+    ) {
         let Local {
             dir: buffer,
             hits,
@@ -133,42 +161,45 @@ impl Searcher<'_> {
         } = local;
         let mut tasks = Vec::new();
         let mut files = Vec::new();
-        let result = list::enumerate(&dir, buffer, &|| self.stopped(), &mut |chunk| {
-            let mut count = 0;
-            for raw in chunk {
-                count += 1;
-                if !self.is_visible(&raw) {
-                    continue;
-                }
-                let mut entry = raw.to_entry();
-                if raw.is_dir() && !raw.is_link() {
-                    let path = list::child(&dir, entry.os_name());
-                    if self.roots.is_empty() || !self.roots.contains(&path_key(&path)) {
-                        tasks.push(Task::Folder(path.into()));
+        let result = self
+            .known
+            .enumerate(&dir, at, buffer, &|| self.stopped(), &mut |chunk| {
+                let mut count = 0;
+                for raw in chunk {
+                    count += 1;
+                    if !self.is_visible(&raw) {
+                        continue;
+                    }
+                    let mut entry = raw.to_entry();
+                    if raw.is_dir() && !raw.is_link() {
+                        let path = list::child(&dir, entry.os_name());
+                        if self.roots.is_empty() || !self.roots.contains(&path_key(&path)) {
+                            let at = self.known.child(at, &raw);
+                            tasks.push(Task::Folder(path.into(), at));
+                        }
+                    }
+                    if !self.matches(&entry) {
+                        continue;
+                    }
+                    if self.needles.is_empty() {
+                        entry.parent = Some(dir.clone());
+                        self.hit(entry, hits);
+                    } else if !raw.is_dir() && !raw.is_link() && !entry.is_cloud_only() {
+                        entry.parent = Some(dir.clone());
+                        files.push(entry);
+                        if files.len() == FILES_PER_TASK {
+                            tasks.push(Task::Files(std::mem::take(&mut files)));
+                        }
                     }
                 }
-                if !self.matches(&entry) {
-                    continue;
+                self.scanned.fetch_add(count, Ordering::Relaxed);
+                self.own_scanned.fetch_add(count, Ordering::Relaxed);
+                if !files.is_empty() {
+                    tasks.push(Task::Files(std::mem::take(&mut files)));
                 }
-                if self.needles.is_empty() {
-                    entry.parent = Some(dir.clone());
-                    self.hit(entry, hits);
-                } else if !raw.is_dir() && !raw.is_link() && !entry.is_cloud_only() {
-                    entry.parent = Some(dir.clone());
-                    files.push(entry);
-                    if files.len() == FILES_PER_TASK {
-                        tasks.push(Task::Files(std::mem::take(&mut files)));
-                    }
-                }
-            }
-            self.scanned.fetch_add(count, Ordering::Relaxed);
-            self.own_scanned.fetch_add(count, Ordering::Relaxed);
-            if !files.is_empty() {
-                tasks.push(Task::Files(std::mem::take(&mut files)));
-            }
-            spawn(&mut tasks);
-            self.send_if_due(hits, sent);
-        });
+                spawn(&mut tasks);
+                self.send_if_due(hits, sent);
+            });
         if result.is_err() {
             self.inaccessible.fetch_add(1, Ordering::Relaxed);
         }
@@ -211,7 +242,7 @@ impl Visitor for Searcher<'_> {
             .checked_sub(BATCH_INTERVAL)
             .unwrap_or_else(Instant::now);
         Local {
-            dir: DirBuffer::new(),
+            dir: Listings::new(),
             content: Buffers::new(),
             hits: Vec::new(),
             sent,
@@ -220,7 +251,7 @@ impl Visitor for Searcher<'_> {
 
     fn run(&self, task: Task, local: &mut Local, spawn: &mut dyn FnMut(&mut Vec<Task>)) {
         match task {
-            Task::Folder(dir) => self.folder(dir, local, spawn),
+            Task::Folder(dir, at) => self.folder(dir, at, local, spawn),
             Task::Files(files) => {
                 for file in files {
                     if self.stopped() {

@@ -634,6 +634,7 @@ pub fn settings_changed(app: &mut App, before: &fx_core::settings::Settings) {
         || s.folder_sizes != before.folder_sizes
         || s.show_checkboxes != before.show_checkboxes;
     let language = s.language != before.language;
+    super::indexing::changed(s, before);
     if language {
         super::language::apply(s);
     }

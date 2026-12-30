@@ -9,9 +9,11 @@ use std::time::{Duration, Instant};
 #[cfg_attr(target_os = "macos", path = "list/macos.rs")]
 mod system;
 
+#[cfg(windows)]
+pub(crate) use system::Chunk;
 pub(crate) use system::{DirBuffer, enumerate};
 #[cfg(windows)]
-pub(crate) use system::{ensure_dir, find};
+pub(crate) use system::{Ids, ensure_dir, enumerate_with, find};
 pub use system::{stat, verbatim};
 
 /// Entries in the first batch: about a screenful, so the UI can paint right away.
@@ -78,6 +80,9 @@ pub(crate) struct RawEntry<'a> {
     pub modified: u64,
     pub created: u64,
     pub reparse_tag: u32,
+    /// The number that NTFS has given to the item. 0 = not asked for.
+    #[cfg(windows)]
+    pub id: u64,
 }
 
 impl RawEntry<'_> {

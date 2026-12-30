@@ -16,8 +16,9 @@ use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_STANDARD_INFO,
     FIND_FIRST_EX_FLAGS, FIND_FIRST_EX_LARGE_FETCH, FileAttributeTagInfo, FileBasicInfo,
-    FileFullDirectoryInfo, FileStandardInfo, FindClose, FindExInfoBasic, FindExSearchNameMatch,
-    FindFirstFileExW, FindNextFileW, GetFileInformationByHandleEx, WIN32_FIND_DATAW,
+    FileFullDirectoryInfo, FileIdExtdDirectoryInfo, FileStandardInfo, FindClose, FindExInfoBasic,
+    FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, GetFileInformationByHandleEx,
+    WIN32_FIND_DATAW,
 };
 use windows::core::PCWSTR;
 
@@ -230,6 +231,7 @@ impl<'a> RawEntry<'a> {
             } else {
                 0
             },
+            id: 0,
         }
     }
 
@@ -293,20 +295,36 @@ impl DirBuffer {
     }
 }
 
-/// Iterator over the FILE_FULL_DIR_INFO records of a query buffer. Stops at the end of the chain, or at the first record
+/// Which records to ask for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ids {
+    /// FILE_FULL_DIR_INFO, without the numbers of the items.
+    Without,
+    /// FILE_ID_EXTD_DIR_INFO.
+    With,
+    /// The same, but only if the folder itself still has this number.
+    Of(u64),
+}
+
+/// Iterator over the FILE_FULL_DIR_INFO or FILE_ID_EXTD_DIR_INFO records of a query buffer. Stops at the end of the chain, or at the first record
 /// that does not fit into the buffer.
 #[derive(Clone)]
 pub(crate) struct Records<'a> {
     rest: Option<&'a [u8]>,
+    ids: bool,
 }
 
 impl<'a> Records<'a> {
-    fn new(buffer: &'a [u8]) -> Self {
-        Self { rest: Some(buffer) }
+    fn new(buffer: &'a [u8], ids: bool) -> Self {
+        Self {
+            rest: Some(buffer),
+            ids,
+        }
     }
 
-    fn parse(record: &'a [u8]) -> Option<(RawEntry<'a>, usize)> {
-        // Offsets of FILE_FULL_DIR_INFO.
+    fn parse(record: &'a [u8], ids: bool) -> Option<(RawEntry<'a>, usize)> {
+        // Both begin alike; the other one has a tag of its own, then 16 bytes with the number, of which NTFS uses 8.
+        let (tag_at, id_at, name_at) = if ids { (68, 72, 88) } else { (64, 0, 68) };
         let u32_at = |at: usize| Some(u32::from_ne_bytes(record.get(at..at + 4)?.try_into().ok()?));
         let time_at = |at: usize| {
             Some(ticks(i64::from_ne_bytes(
@@ -314,7 +332,7 @@ impl<'a> Records<'a> {
             )))
         };
         let attrs = u32_at(56)?;
-        let name = record.get(68..68usize.checked_add(u32_at(60)? as usize)?)?;
+        let name = record.get(name_at..usize::checked_add(name_at, u32_at(60)? as usize)?)?;
         // SAFETY: any bit pattern is a valid u16; `align_to` takes care of alignment.
         let (before, name, after) = unsafe { name.align_to::<u16>() };
         if !before.is_empty() || !after.is_empty() {
@@ -332,7 +350,12 @@ impl<'a> Records<'a> {
             created: time_at(8)?,
             // For reparse points the EaSize field holds the reparse tag ([MS-FSCC] 2.4.14).
             reparse_tag: if attrs & ATTR_REPARSE_POINT != 0 {
-                u32_at(64)?
+                u32_at(tag_at)?
+            } else {
+                0
+            },
+            id: if ids {
+                u64::from_ne_bytes(record.get(id_at..id_at + 8)?.try_into().ok()?)
             } else {
                 0
             },
@@ -346,7 +369,7 @@ impl<'a> Iterator for Records<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             let record = self.rest.take()?;
-            let (entry, next) = Self::parse(record)?;
+            let (entry, next) = Self::parse(record, self.ids)?;
             if next != 0 {
                 self.rest = record.get(next..);
             }
@@ -360,12 +383,14 @@ impl<'a> Iterator for Records<'a> {
 /// The records delivered by one system call.
 pub(crate) enum Chunk<'a> {
     Records(Records<'a>),
+    /// Of a folder that has not changed since it was last read.
+    Known(crate::index::Items<'a>),
     One(Option<RawEntry<'a>>),
 }
 
 impl Chunk<'_> {
     pub fn is_bulk(&self) -> bool {
-        matches!(self, Self::Records(_))
+        !matches!(self, Self::One(_))
     }
 }
 
@@ -374,6 +399,7 @@ impl<'a> Iterator for Chunk<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             Self::Records(r) => r.next(),
+            Self::Known(items) => items.next(),
             Self::One(e) => e.take().filter(|e| !e.is_dot()),
         }
     }
@@ -386,10 +412,27 @@ pub(crate) fn enumerate(
     stop: &dyn Fn() -> bool,
     on_chunk: &mut dyn FnMut(Chunk<'_>),
 ) -> io::Result<()> {
+    enumerate_with(path, Ids::Without, buffer, stop, on_chunk)
+}
+
+/// `enumerate`, with the numbers of the items if asked for and if the file system has any.
+pub(crate) fn enumerate_with(
+    path: &Path,
+    ids: Ids,
+    buffer: &mut DirBuffer,
+    stop: &dyn Fn() -> bool,
+    on_chunk: &mut dyn FnMut(Chunk<'_>),
+) -> io::Result<()> {
     if stop() {
         return Ok(());
     }
     let dir = win::open_existing(path, FILE_LIST_DIRECTORY.0, FILE_FLAG_BACKUP_SEMANTICS)?;
+    if let Ids::Of(id) = ids
+        && crate::index::identity(&dir)?.id != id
+    {
+        return Err(io::Error::other("another folder has taken its place"));
+    }
+    let ids = ids != Ids::Without;
     let mut first = true;
     while !stop() {
         let size = if first {
@@ -401,18 +444,25 @@ pub(crate) fn enumerate(
         let result = unsafe {
             GetFileInformationByHandleEx(
                 dir.raw(),
-                FileFullDirectoryInfo,
+                if ids {
+                    FileIdExtdDirectoryInfo
+                } else {
+                    FileFullDirectoryInfo
+                },
                 buffer.0.as_mut_ptr().cast(),
                 size as u32,
             )
         };
         match result.map_err(io::Error::from) {
-            Ok(()) => on_chunk(Chunk::Records(Records::new(buffer.bytes()))),
+            Ok(()) => on_chunk(Chunk::Records(Records::new(buffer.bytes(), ids))),
             Err(e) if is_win32(&e, &[ERROR_NO_MORE_FILES]) => return Ok(()),
             // An empty root folder has not even the `.` entry.
             Err(e) if first && is_win32(&e, &[ERROR_FILE_NOT_FOUND]) => return Ok(()),
             Err(e) if first => {
                 ensure_dir(&dir)?;
+                if ids && is_win32(&e, &UNSUPPORTED) {
+                    return enumerate(path, buffer, stop, on_chunk);
+                }
                 return if is_win32(&e, &UNSUPPORTED) {
                     enumerate_find(path, stop, on_chunk)
                 } else {
@@ -588,7 +638,7 @@ mod tests {
             ("дир", 0x10, 4096, 0),
             ("link", 0x410, 0, 0xA000_0003),
         ]);
-        let got: Vec<_> = Records::new(b.bytes()).collect();
+        let got: Vec<_> = Records::new(b.bytes(), false).collect();
         assert_eq!(got.len(), 3);
         assert_eq!(String::from_utf16_lossy(got[0].name), "..x");
         assert_eq!(
@@ -606,26 +656,26 @@ mod tests {
 
     #[test]
     fn parser_survives_garbage() {
-        assert_eq!(Records::new(&[]).count(), 0);
+        assert_eq!(Records::new(&[], false).count(), 0);
         let name: Vec<u16> = "abc".encode_utf16().collect();
         // Name longer than the buffer.
         let mut r = record(&name, 0x20, 1, 0, 0);
         r[60..64].copy_from_slice(&u32::MAX.to_ne_bytes());
-        assert_eq!(Records::new(buffer(&r).bytes()).count(), 0);
+        assert_eq!(Records::new(buffer(&r).bytes(), false).count(), 0);
         // Next offset beyond the end: the record itself is still good.
         let r = record(&name, 0x20, 1, 0, 100_000);
-        assert_eq!(Records::new(buffer(&r).bytes()).count(), 1);
+        assert_eq!(Records::new(buffer(&r).bytes(), false).count(), 1);
         // Misaligned next offset and odd name length must not read unaligned.
         let r = record(&name, 0x20, 1, 0, 1);
-        assert!(Records::new(buffer(&r).bytes()).count() <= 2);
+        assert!(Records::new(buffer(&r).bytes(), false).count() <= 2);
         let mut r = record(&name, 0x20, 1, 0, 0);
         r[60..64].copy_from_slice(&5u32.to_ne_bytes());
-        assert_eq!(Records::new(buffer(&r).bytes()).count(), 0);
+        assert_eq!(Records::new(buffer(&r).bytes(), false).count(), 0);
         // Negative times and sizes.
         let mut r = record(&name, 0x20, -1, 0, 0);
         r[24..32].copy_from_slice(&(-5i64).to_ne_bytes());
         let b = buffer(&r);
-        let e = Records::new(b.bytes()).next().unwrap();
+        let e = Records::new(b.bytes(), false).next().unwrap();
         assert_eq!((e.size, e.modified), (0, 0));
     }
 

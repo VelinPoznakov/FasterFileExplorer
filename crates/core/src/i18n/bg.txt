@@ -2301,6 +2301,17 @@ tr: Четенето на това място беше неочаквано пр
 en: Only the first {n} results are shown.
 tr: Показани са само първите {n} резултата.
 
+en1: {n} folder could not be read
+en: {n} folders could not be read
+tr1: {n} папка не можа да бъде прочетена
+tr: {n} папки не можаха да бъдат прочетени
+
+en: You have no permission to look into them, so there may be more results.
+tr: Нямате право да ги отваряте, затова е възможно да има и други резултати.
+
+en: Keep a list of all files for fast searches
+tr: Поддържане на списък с всички файлове за бързо търсене
+
 en: There is already an item with this name.
 tr: Вече има елемент с това име.
 

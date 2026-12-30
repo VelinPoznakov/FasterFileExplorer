@@ -45,6 +45,11 @@ pub(crate) fn run<V: Visitor>(visitor: &V, tasks: Vec<V::Task>) {
     let max_threads = std::thread::available_parallelism()
         .map_or(4, usize::from)
         .clamp(2, 16);
+    run_on(visitor, tasks, max_threads);
+}
+
+/// The same on at most `max_threads` threads.
+pub(crate) fn run_on<V: Visitor>(visitor: &V, tasks: Vec<V::Task>, max_threads: usize) {
     let pool = Pool {
         visitor,
         state: Mutex::new(State {

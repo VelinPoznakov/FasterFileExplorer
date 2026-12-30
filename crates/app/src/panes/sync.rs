@@ -130,6 +130,7 @@ pub fn start_or_adopt(
     pane.selection = Default::default();
     pane.selected_bytes = 0;
     pane.scanned = 0;
+    pane.unread = 0;
     pane.searching = matches!(loc, Location::Search { .. });
     if matches!(loc, Location::Home | Location::ThisPc | Location::Network) {
         inner.ghost = None;
@@ -446,7 +447,7 @@ impl Pump<'_> {
                     // Without a report at the end, the worker did not get to it.
                     done = done.or_else(|| {
                         let text = tr("Reading this location was interrupted unexpectedly.").into();
-                        Some((Err(loader::Failure::other(text)), false))
+                        Some((Err(loader::Failure::other(text)), loader::Found::default()))
                     });
                     break;
                 }
@@ -458,12 +459,12 @@ impl Pump<'_> {
                 Msg::Done {
                     last,
                     result,
-                    truncated,
+                    found,
                 } => {
                     if let Some(s) = last {
                         replace_newest(&mut newest, s);
                     }
-                    done = Some((result, truncated));
+                    done = Some((result, found));
                 }
             }
         }
@@ -494,7 +495,7 @@ impl Pump<'_> {
             try_select(self.pane);
         }
         match done {
-            Some((result, truncated)) => self.loaded(result, truncated),
+            Some((result, found)) => self.loaded(result, found),
             None if !self.pane.inner.visible => {}
             None if self.pane.searching => {
                 self.ctx.request_repaint_after(Duration::from_millis(100))
@@ -504,7 +505,7 @@ impl Pump<'_> {
         }
     }
 
-    fn loaded(&mut self, result: Result<(), loader::Failure>, truncated: bool) {
+    fn loaded(&mut self, result: Result<(), loader::Failure>, found: loader::Found) {
         self.pane.inner.load = None;
         self.pane.inner.ghost = None;
         self.pane.searching = false;
@@ -520,7 +521,8 @@ impl Pump<'_> {
                     Some(kept) => bring_back(self.pane, kept),
                     None => restore_place(self.pane),
                 }
-                if truncated {
+                self.pane.unread = found.unread;
+                if found.truncated {
                     let count = fx_core::format::count(loader::MAX_RESULTS as u64);
                     self.actions.push(Action::Toast {
                         text: trf("Only the first {n} results are shown.", &[("n", &count)]),
