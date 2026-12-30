@@ -28,7 +28,38 @@ type Taken = HashMap<PathBuf, HashSet<String>>;
 
 struct Plan {
     rule: BulkRule,
+    names: Names,
+}
+
+/// Everything about the new names that takes a while with many items.
+struct Names {
     previews: Vec<BulkPreview>,
+    problems: usize,
+    changed: usize,
+    /// What has to be done, in order. Empty if there are problems.
+    renames: Vec<(PathBuf, String)>,
+}
+
+impl Names {
+    /// WORKER.
+    fn new(previews: Vec<BulkPreview>) -> Self {
+        let is_changed = |p: &&BulkPreview| {
+            let old = p.path.file_name();
+            old.is_none_or(|n| n.to_string_lossy() != p.new_name)
+        };
+        let problems = previews.iter().filter(|p| p.problem.is_some()).count();
+        let renames = if problems == 0 {
+            sequence(&previews)
+        } else {
+            Vec::new()
+        };
+        Self {
+            problems,
+            changed: previews.iter().filter(is_changed).count(),
+            renames,
+            previews,
+        }
+    }
 }
 
 pub struct BulkRename {
@@ -45,7 +76,7 @@ pub struct BulkRename {
     taken: Option<Arc<Result<Taken, String>>>,
     taken_job: Option<Job<Result<Taken, String>>>,
     plan: Option<Plan>,
-    plan_job: Option<(BulkRule, Job<Vec<BulkPreview>>)>,
+    plan_job: Option<(BulkRule, Job<Names>)>,
 }
 
 /// WORKER.
@@ -158,9 +189,9 @@ impl BulkRename {
         }
         let done = match &self.plan_job {
             Some((rule, job)) => match job.poll() {
-                Poll::Ready(previews) => Some(Some(Plan {
+                Poll::Ready(names) => Some(Some(Plan {
                     rule: rule.clone(),
-                    previews,
+                    names,
                 })),
                 Poll::Lost => Some(None),
                 Poll::Pending => None,
@@ -190,7 +221,7 @@ impl BulkRename {
                             .is_some_and(|names| names.contains(&name_key(name))),
                         Err(_) => true,
                     };
-                    plan_bulk(&items, &rule, offset, &exists)
+                    Names::new(plan_bulk(&items, &rule, offset, &exists))
                 }),
             ));
         }
@@ -202,11 +233,8 @@ impl BulkRename {
         self.plan.as_ref().filter(|p| p.rule == rule)
     }
 
-    fn renames(&self) -> Vec<(PathBuf, String)> {
-        match self.current() {
-            Some(p) if p.previews.iter().all(|x| x.problem.is_none()) => sequence(&p.previews),
-            _ => Vec::new(),
-        }
+    fn renames(&self) -> &[(PathBuf, String)] {
+        self.current().map_or(&[], |p| &p.names.renames)
     }
 
     /// Returns true when the dialog is done.
@@ -235,8 +263,7 @@ impl BulkRename {
         ui.add_space(8.0);
         self.preview(ui, t);
 
-        let renames = self.renames();
-        let ready = !renames.is_empty();
+        let ready = !self.renames().is_empty();
         let (ok, cancel) = buttons(ui, |ui| {
             let cancel = plain_button(ui, tr("Cancel"), true);
             (primary_button(ui, t, tr("Rename"), ready), cancel)
@@ -244,6 +271,7 @@ impl BulkRename {
         let enter =
             !cancel.has_focus() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
         if ready && (ok.clicked() || enter) {
+            let renames = self.renames().to_vec();
             let label = trn(
                 renames.len() as u64,
                 "Rename {n} item",
@@ -357,19 +385,15 @@ impl BulkRename {
                 });
             return;
         };
-        let problems = plan.previews.iter().filter(|p| p.problem.is_some()).count();
-        let changed = plan
-            .previews
-            .iter()
-            .filter(|p| {
-                p.path
-                    .file_name()
-                    .is_none_or(|n| n.to_string_lossy() != p.new_name)
-            })
-            .count();
-        if problems > 0 {
+        let Names {
+            previews,
+            problems,
+            changed,
+            ..
+        } = &plan.names;
+        if *problems > 0 {
             let text = trn(
-                problems as u64,
+                *problems as u64,
                 "{n} name has a problem",
                 "{n} names have problems",
                 &[],
@@ -380,7 +404,7 @@ impl BulkRename {
                 ui,
                 t,
                 trn(
-                    changed as u64,
+                    *changed as u64,
                     "{n} name will change",
                     "{n} names will change",
                     &[],
@@ -397,8 +421,8 @@ impl BulkRename {
                     .max_height(height)
                     .min_scrolled_height(height)
                     .auto_shrink([false, true])
-                    .show_rows(ui, row, plan.previews.len(), |ui, range| {
-                        for p in &plan.previews[range] {
+                    .show_rows(ui, row, previews.len(), |ui, range| {
+                        for p in &previews[range] {
                             let (rect, resp) = ui.allocate_exact_size(
                                 vec2(ui.available_width(), row),
                                 egui::Sense::hover(),
