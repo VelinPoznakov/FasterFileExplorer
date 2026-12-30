@@ -9,8 +9,13 @@ mod text;
 pub mod watch;
 
 mod content;
+#[cfg(target_os = "macos")]
+mod mac;
+#[cfg(windows)]
 mod overlapped;
+mod read;
 mod walk;
+#[cfg(windows)]
 mod win;
 
 #[cfg(test)]

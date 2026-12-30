@@ -1,13 +1,11 @@
 //! Case-insensitive search for several needles in the text of a file, streaming with bounded memory.
-use crate::list;
+use crate::read;
 use crate::text::{self, Bom};
 use fx_core::text::fold_search;
 use memchr::memmem::Finder;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
-use windows::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_SEQUENTIAL_SCAN};
 
 const CHUNK: usize = 256 * 1024;
 
@@ -67,10 +65,7 @@ impl Needles {
         buffers: &mut Buffers,
         stop: &dyn Fn() -> bool,
     ) -> io::Result<bool> {
-        let mut file = OpenOptions::new()
-            .read(true)
-            .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN.0 | FILE_FLAG_OPEN_NO_RECALL.0)
-            .open(list::verbatim(path))?;
+        let mut file = read::open_sequential(path)?;
         buffers.raw.resize(CHUNK, 0);
         let start = fill(&mut file, &mut buffers.raw)?;
         let head = &buffers.raw[..start];

@@ -1,6 +1,7 @@
 use super::job::Job;
+use super::output::{create_unique, message};
 use super::temporary::{self, Temporary};
-use super::{create_unique, message, time};
+use super::time;
 use crate::list::{self, DirBuffer, verbatim};
 use fx_core::Entry;
 use fx_core::entry::{ATTR_ARCHIVE, ATTR_DIRECTORY, ATTR_HIDDEN, ATTR_READONLY, ATTR_SYSTEM};

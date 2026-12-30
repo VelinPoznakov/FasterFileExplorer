@@ -5,7 +5,7 @@ use fx_core::query::Query;
 use fx_core::text::name_key;
 use fx_core::{CancelToken, Entry};
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -82,7 +82,7 @@ fn path_key(path: &Path) -> String {
     name_key(
         list::verbatim(path)
             .to_string_lossy()
-            .trim_end_matches('\\'),
+            .trim_end_matches(MAIN_SEPARATOR),
     )
 }
 
