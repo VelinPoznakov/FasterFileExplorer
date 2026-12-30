@@ -15,7 +15,7 @@ use eframe::egui::{
 use fx_core::Location;
 use fx_core::i18n::{tr, trf};
 use fx_core::location::ParseError;
-use std::path::{Path, PathBuf};
+use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 
 pub fn field_id() -> Id {
     Id::unique("chrome-address-edit")
@@ -399,7 +399,7 @@ pub fn show(ui: &mut Ui, app: &mut App, rect: Rect) {
     let mut changed = false;
     if tab && let Some(s) = edit.suggestions.get(edit.picked.unwrap_or(0)) {
         edit.text = if s.is_dir && s.text.contains(['\\', '/']) {
-            format!("{}\\", s.text)
+            format!("{}{MAIN_SEPARATOR}", s.text)
         } else {
             s.text.clone()
         };
@@ -519,10 +519,12 @@ fn suggestions(ui: &Ui, t: &Theme, anchor: Rect, edit: &mut Edit) -> Option<Stri
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     fn none(_: &str) -> Option<String> {
         None
     }
 
+    #[cfg(windows)]
     #[test]
     fn commands_and_shell_addresses() {
         assert_eq!(interpret("  ", None, &none), Target::Nothing);
@@ -542,6 +544,7 @@ mod tests {
         assert!(matches!(interpret("a<b*?", None, &none), Target::Error(_)));
     }
 
+    #[cfg(windows)]
     #[test]
     fn virtual_names_and_variables() {
         assert_eq!(
@@ -566,7 +569,7 @@ mod tests {
         let zip = dir.path().join("p.zip");
         std::fs::write(&zip, "").unwrap();
         assert_eq!(
-            verify(go(&zip.join("in\\ner")), ""),
+            verify(go(&zip.join("in").join("ner")), ""),
             Target::Go(Location::Archive {
                 zip,
                 inner: "in/ner".into()

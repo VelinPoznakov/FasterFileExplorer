@@ -11,6 +11,7 @@ use fx_core::ops::{
     Conflict, ConflictSide, OpError, OpHandle, OpOutcome, OpProgress, OpRecord, Resolution, Wake,
 };
 use fx_core::settings::{Settings, SidePane, StartWith, ThemeChoice};
+use fx_core::text::LINE_END;
 use std::ffi::OsString;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -21,6 +22,25 @@ mod fake;
 type Ui = Harness<'static, Option<App>>;
 
 const CTRL: Modifiers = Modifiers::COMMAND;
+
+/// Goes from tab to tab: Command+Tab belongs to macOS.
+const TABS: Modifiers = if cfg!(target_os = "macos") {
+    Modifiers::CTRL
+} else {
+    CTRL
+};
+
+/// What these places are called.
+const BIN: &str = if cfg!(target_os = "macos") {
+    "Trash"
+} else {
+    "Recycle Bin"
+};
+const PC: &str = if cfg!(target_os = "macos") {
+    "This Mac"
+} else {
+    "This PC"
+};
 
 fn settings() -> Settings {
     // A stored window means "not the first start": pins of the real user are not taken over.
@@ -158,9 +178,9 @@ fn tabs_open_close_move_and_reopen() {
     assert_eq!(app(&ui).active_tab, 0);
     press(&mut ui, CTRL, Key::Num9);
     assert_eq!(app(&ui).active_tab, 1);
-    press(&mut ui, CTRL, Key::Tab);
+    press(&mut ui, TABS, Key::Tab);
     assert_eq!(app(&ui).active_tab, 0);
-    press(&mut ui, CTRL | Modifiers::SHIFT, Key::Tab);
+    press(&mut ui, TABS | Modifiers::SHIFT, Key::Tab);
     assert_eq!(app(&ui).active_tab, 1);
 
     push(&mut ui, Action::MoveTab { from: 1, to: 0 });
@@ -240,7 +260,7 @@ fn address_is_edited_completed_and_checked() {
     assert_eq!(Path::new(&shown), dir.path());
 
     // Everything is selected, so typing replaces it. Tab completes from the disk.
-    type_text(&mut ui, &format!("{}\\alp", dir.path().display()));
+    type_text(&mut ui, &dir.path().join("alp").to_string_lossy());
     wait_ui(&mut ui, "completion", |ui| {
         ui.query_by_role_and_label(Role::ListBoxOption, "alpha")
             .is_some()
@@ -248,7 +268,7 @@ fn address_is_edited_completed_and_checked() {
     press(&mut ui, Modifiers::NONE, Key::Tab);
     assert_eq!(
         ui.get_by_label("Address").value().unwrap_or_default(),
-        format!("{}\\alpha\\", dir.path().display())
+        dir.path().join("alpha").join("").to_string_lossy()
     );
     press(&mut ui, Modifiers::NONE, Key::Enter);
     wait(&mut ui, "navigation", |a| {
@@ -361,6 +381,21 @@ fn view_shortcuts() {
     assert_eq!(app(&ui).pane().folder_view.mode, ViewMode::Details);
     press(&mut ui, Modifiers::ALT, Key::P);
     assert_eq!(app(&ui).settings.side_pane, SidePane::Preview);
+}
+
+/// What only Windows can do is not offered anywhere else.
+#[test]
+fn commands_fit_the_system() {
+    let dir = temp();
+    let mut ui = open(&[dir.path()]);
+    for (typed, everywhere) in [("Map network drive", false), ("New window", true)] {
+        press(&mut ui, CTRL | Modifiers::SHIFT, Key::P);
+        type_text(&mut ui, typed);
+        ui.run_steps(2);
+        let offered = ui.query_all_by_label(typed).next().is_some();
+        assert_eq!(offered, everywhere || cfg!(windows), "{typed}");
+        press(&mut ui, Modifiers::NONE, Key::Escape);
+    }
 }
 
 #[test]
@@ -931,8 +966,8 @@ fn conflict(name: &str, new: (u64, u64), old: (u64, u64), old_is_dir: bool) -> C
         modified: modified * 10_000_000 + 134_000_000_000_000_000,
     };
     Conflict {
-        source: side("C:\\from", new, false),
-        target: side("C:\\to", old, old_is_dir),
+        source: side("C:/from", new, false),
+        target: side("C:/to", old, old_is_dir),
     }
 }
 
@@ -1138,6 +1173,7 @@ fn properties_show_facts_without_moving_and_rename() {
     });
 }
 
+#[cfg(windows)]
 #[test]
 fn properties_change_attributes_of_several_items() {
     let dir = temp();
@@ -1181,8 +1217,8 @@ fn first_shift() -> Option<&'static str> {
         |ui: &Ui, role, label: &str| ui.query_by_role_and_label(role, label).map(|n| n.rect());
     let watched = [
         (Role::TreeItem, "alpha"),
-        (Role::TreeItem, "Recycle Bin"),
-        (Role::TreeItem, "This PC"),
+        (Role::TreeItem, BIN),
+        (Role::TreeItem, PC),
         (Role::Button, "beta"),
     ];
     let mut first = [None; 4];
@@ -1378,6 +1414,7 @@ fn long_lists_use_the_room_they_have() {
 
 // ---- what is remembered ----
 
+#[cfg(windows)]
 #[test]
 fn the_second_start_shows_the_sidebar_at_once() {
     let dir = temp();
@@ -1401,9 +1438,7 @@ fn the_second_start_shows_the_sidebar_at_once() {
         ui.query_by_role_and_label(Role::TreeItem, label)
             .map(|n| n.rect())
     };
-    let first: Vec<_> = ["Recycle Bin", "This PC", "Network"]
-        .map(|l| place(&ui, l))
-        .into();
+    let first: Vec<_> = [BIN, PC, "Network"].map(|l| place(&ui, l)).into();
     assert!(
         first.iter().all(Option::is_some),
         "not in the first frame: {first:?}"
@@ -1413,9 +1448,7 @@ fn the_second_start_shows_the_sidebar_at_once() {
     let begin = Instant::now();
     while begin.elapsed() < Duration::from_millis(2500) {
         ui.run_steps(1);
-        let now: Vec<_> = ["Recycle Bin", "This PC", "Network"]
-            .map(|l| place(&ui, l))
-            .into();
+        let now: Vec<_> = [BIN, PC, "Network"].map(|l| place(&ui, l)).into();
         assert_eq!(now, first);
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -1470,7 +1503,7 @@ fn narrow_windows_lay_the_sidebar_over_the_list() {
     press(&mut ui, Modifiers::NONE, Key::Escape);
     assert_eq!(tree(&ui), 0);
     click(&mut ui, "Sidebar");
-    ui.query_by_role_and_label(Role::TreeItem, "This PC")
+    ui.query_by_role_and_label(Role::TreeItem, PC)
         .expect("This PC")
         .click();
     ui.run_steps(4);
@@ -1605,7 +1638,12 @@ fn every_entry_of_a_menu_can_be_reached_in_a_small_window() {
     press(&mut ui, Modifiers::NONE, Key::ArrowDown);
     press(&mut ui, Modifiers::NONE, Key::ArrowUp);
     ui.run_steps(5);
-    let last = ui.get_by_label("Show more options");
+    let properties = ui.get_by_label("Properties");
+    let last = if cfg!(windows) {
+        ui.get_by_label("Show more options")
+    } else {
+        properties
+    };
     assert!(last.is_focused());
     let r = last.rect();
     assert!(r.top() >= 0.0 && r.bottom() <= size.y, "{r:?}");
@@ -1652,4 +1690,139 @@ fn the_side_pane_is_left_alone_where_there_is_none() {
     let mut ui = open(&[]);
     press(&mut ui, Modifiers::ALT, Key::P);
     assert_eq!(app(&ui).settings.side_pane, SidePane::None);
+}
+
+#[test]
+fn a_session_with_two_panes_comes_back_with_both() {
+    let dir = temp();
+    let file = dir.path().join("profile").join("settings.json");
+    let size = vec2(1000.0, 700.0);
+    let last = Settings {
+        start_with: StartWith::LastSession,
+        ..settings()
+    };
+    let mut ui = start(last, &[dir.path()], size, Some(file.clone()));
+    loaded(&mut ui, 1);
+    push(&mut ui, Action::ToggleDualPane);
+    push(&mut ui, Action::SwitchPane);
+    push(&mut ui, Action::Navigate(folder(&dir.path().join("alpha"))));
+    push(&mut ui, Action::NavigateNewTab(Location::ThisPc, false));
+    let both = [folder(dir.path()), folder(&dir.path().join("alpha"))];
+    ui.state_mut().as_mut().unwrap().shutdown();
+    drop(ui);
+
+    let mut ui = start(Settings::load(&file), &[], size, Some(file.clone()));
+    loaded(&mut ui, 1);
+    assert_eq!(app(&ui).tabs.len(), 2);
+    let tab = &app(&ui).tabs[0];
+    let shown: Vec<_> = tab.panes.iter().map(|p| p.location().clone()).collect();
+    assert_eq!((shown.as_slice(), tab.active), (&both[..], 1));
+    assert_eq!(app(&ui).tabs[1].panes.len(), 1);
+}
+
+#[test]
+fn text_in_the_preview_can_be_selected_and_copied() {
+    let dir = temp();
+    let long = format!("\tthird {}", "x".repeat(1500));
+    std::fs::write(
+        dir.path().join("one.txt"),
+        format!("first line\n\tsecond line\n{long}\nlast"),
+    )
+    .unwrap();
+    let mut ui = open_with(
+        Settings {
+            side_pane: SidePane::Preview,
+            ..settings()
+        },
+        &[dir.path()],
+        vec2(1100.0, 700.0),
+    );
+    push(&mut ui, Action::Reveal(dir.path().join("one.txt")));
+    wait_ui(&mut ui, "text preview", |ui| {
+        ui.query_by_label_contains("4 lines").is_some()
+    });
+    let text = ui
+        .query_by_role_and_label(Role::Document, "one.txt")
+        .expect("the text can be used")
+        .rect();
+    let font = egui::TextStyle::Monospace.resolve(&ui.ctx.global_style());
+    let row = ui.ctx.fonts_mut(|f| f.row_height(&font)) + 2.0;
+    let line = |n: usize| text.left_top() + vec2(0.0, row * (n as f32 + 0.5));
+    // From the start of the second line to the start of the last one.
+    ui.hover_at(line(1) + vec2(4.0, 0.0));
+    ui.drag_at(line(1) + vec2(4.0, 0.0));
+    ui.run_steps(2);
+    ui.hover_at(line(3) + vec2(4.0, 0.0));
+    ui.run_steps(2);
+    ui.drop_at(line(3) + vec2(4.0, 0.0));
+    ui.run_steps(2);
+    let want = format!("\tsecond line{LINE_END}{long}{LINE_END}");
+    // Its menu can only copy text. The shortcut would put the file on the user's clipboard if nothing were marked, so it
+    // comes after that.
+    let by_menu = |ui: &mut Ui| {
+        ui.get_by_role_and_label(Role::Document, "one.txt")
+            .click_secondary();
+        ui.run_steps(3);
+        ui.get_by_role_and_label(Role::MenuItem, "Copy").click();
+        let text = copied(ui);
+        ui.run_steps(3);
+        text
+    };
+    assert_eq!(by_menu(&mut ui), Some(want.clone()), "as in the file");
+    assert!(ui.ctx.memory(|m| m.focused()).is_some());
+    ui.event(Event::Copy);
+    assert_eq!(copied(&mut ui), Some(want.clone()));
+    // All of it.
+    press(&mut ui, CTRL, Key::A);
+    assert_eq!(app(&ui).pane().selection.len(), 1, "not all files");
+    let all = format!("first line{LINE_END}{want}last");
+    assert_eq!(by_menu(&mut ui), Some(all));
+    // Marked text is not a file to be deleted.
+    press(&mut ui, Modifiers::NONE, Key::Delete);
+    ui.run_steps(4);
+    assert!(dir.path().join("one.txt").exists());
+    assert_eq!(fx_app::panes::working(app(&ui)), 0);
+}
+
+/// What the queued events put on the clipboard; in tests it does not get there.
+fn copied(ui: &mut Ui) -> Option<String> {
+    for _ in 0..3 {
+        ui.step();
+        let commands = &ui.output().platform_output.commands;
+        let text = commands.iter().find_map(|c| match c {
+            egui::OutputCommand::CopyText(text) => Some(text.clone()),
+            _ => None,
+        });
+        if text.is_some() {
+            return text;
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+#[test]
+fn the_address_bar_has_the_names_of_the_drives() {
+    let dir = temp();
+    // Wide enough for the whole path.
+    let mut ui = open_with(settings(), &[dir.path()], vec2(1900.0, 700.0));
+    let letter = dir.path().to_str().unwrap()[..2].to_owned();
+    // "Windows (C:)" as in the sidebar; only "C:" while another test asks the same drive for its name.
+    let named = |ui: &Ui, role: Role| {
+        let fits = |l: String| l.contains(&letter) && !l.contains('\\');
+        ui.query_all_by(|n| n.role() == role && n.label().is_some_and(fits))
+            .count()
+    };
+    wait_ui(&mut ui, "name of the drive", |ui| {
+        named(ui, Role::TreeItem) == 1 && named(ui, Role::Link) == 1
+    });
+    // The tab of the drive itself has its name, too.
+    let root = format!("{letter}\\");
+    push(&mut ui, Action::Navigate(Location::Folder(root.into())));
+    wait_ui(&mut ui, "name of the tab", |ui| named(ui, Role::Tab) == 1);
+    push(&mut ui, Action::Back);
+    // To be typed, it is still the path.
+    push(&mut ui, Action::FocusAddress);
+    let field = ui.get_by_role(Role::TextInput).value().unwrap_or_default();
+    assert!(field.starts_with(&format!("{letter}\\")), "{field}");
 }

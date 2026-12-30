@@ -17,7 +17,7 @@ use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{MAIN_SEPARATOR, MAIN_SEPARATOR_STR, Path, PathBuf, is_separator};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -165,7 +165,7 @@ fn share_name(path: &Path) -> OsString {
 }
 
 pub fn build(entries: &[Entry], spec: &ViewSpec) -> ViewModel {
-    let type_name = |e: &Entry| crate::kinds::name(e.ext(), e.is_dir());
+    let type_name = crate::kinds::of;
     build_view(
         entries,
         spec,
@@ -594,7 +594,11 @@ fn stat_names(dir: &Path, names: HashSet<OsString>) -> Option<HashMap<OsString, 
 fn named(mut stat: impl FnMut() -> io::Result<Entry>) -> io::Result<Entry> {
     for _ in 0..5 {
         let entry = stat()?;
-        if !entry.os_name().as_encoded_bytes().contains(&b'\\') {
+        if !entry
+            .os_name()
+            .as_encoded_bytes()
+            .contains(&(MAIN_SEPARATOR as u8))
+        {
             return Ok(entry);
         }
     }
@@ -612,8 +616,9 @@ fn stat_result(path: &Path) -> Option<Entry> {
 /// Like `Path::join`, but never lets the leaf name replace the folder.
 pub fn join(dir: &Path, name: &std::ffi::OsStr) -> PathBuf {
     let mut s = OsString::from(dir);
-    if !matches!(s.as_encoded_bytes().last(), Some(b'\\' | b'/') | None) {
-        s.push("\\");
+    let last = s.as_encoded_bytes().last();
+    if last.is_some_and(|b| !is_separator(char::from(*b))) {
+        s.push(MAIN_SEPARATOR_STR);
     }
     s.push(name);
     PathBuf::from(s)
@@ -638,10 +643,11 @@ mod tests {
     #[test]
     fn an_item_that_appears_while_being_looked_up_keeps_its_own_name() {
         let entry = |name: &str| Ok(Entry::new(name.as_ref(), 0, 0, 0, 0));
-        let mut answers = [entry(r"C:\dir\new.txt"), entry("new.txt")].into_iter();
+        let whole = format!("dir{MAIN_SEPARATOR}new.txt");
+        let mut answers = [entry(&whole), entry("new.txt")].into_iter();
         let found = named(|| answers.next().unwrap()).unwrap();
         assert_eq!(found.os_name(), "new.txt");
-        assert!(named(|| entry(r"C:\dir\new.txt")).is_err());
+        assert!(named(|| entry(&whole)).is_err());
     }
 
     #[test]

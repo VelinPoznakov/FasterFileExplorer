@@ -58,12 +58,15 @@ pub(super) fn show(ui: &mut Ui, app: &mut App, t: &Theme, fresh: bool) -> After 
                 tr("Show file name extensions"),
             );
             widgets::check(ui, t, &mut s.show_hidden, tr("Show hidden items"));
-            widgets::check(
-                ui,
-                t,
-                &mut s.show_system,
-                tr("Show protected operating system files"),
-            );
+            // macOS does not mark any files in this way.
+            if cfg!(windows) {
+                widgets::check(
+                    ui,
+                    t,
+                    &mut s.show_system,
+                    tr("Show protected operating system files"),
+                );
+            }
             widgets::check(ui, t, &mut s.folders_first, tr("List folders before files"));
             widgets::check(
                 ui,
@@ -106,7 +109,9 @@ pub(super) fn show(ui: &mut Ui, app: &mut App, t: &Theme, fresh: bool) -> After 
             }
             // Each of these belongs to its own module.
             super::updates::settings_section(ui, app, t);
-            super::explorer_entry::settings_section(ui, app, t);
+            if cfg!(windows) {
+                super::explorer_entry::settings_section(ui, app, t);
+            }
         });
     if app.settings != before {
         settings_changed(app, &before);

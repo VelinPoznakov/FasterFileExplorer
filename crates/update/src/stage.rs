@@ -1,46 +1,15 @@
 //! Looking for a new version and fetching it. Nothing here touches the program itself.
-use crate::config::{Config, Inactive, Names};
-use crate::http::{self, Fetch};
+use crate::config::{Config, Names};
+use crate::http::{Error, Fetch};
 use crate::manifest::{self, Decision, MAX_ENVELOPE, Manifest, Version, decide};
+pub use crate::report::{Obstacle, Outcome};
 use crate::state::{Kept, State, highest_serial, now};
 use crate::win::{self, Drive, Token};
 use fx_core::cancel::CancelToken;
-use sha2::{Digest, Sha256};
+use sha2::Digest;
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::PathBuf;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Outcome {
-    UpToDate,
-    /// Downloaded and checked; installed at the next start.
-    Ready(Version),
-    /// Not downloaded, because the connection is metered or automatic updates are off.
-    Available {
-        version: Version,
-        size: u64,
-    },
-    /// There is one, but it did not start here.
-    Refused(Version),
-    /// There is one, but it has to be fetched by hand.
-    ByHand(Version, Obstacle),
-    /// Another window is at it.
-    Busy,
-    Cancelled,
-    Unavailable(Inactive),
-    /// For the settings; nobody is interrupted because of it.
-    Failed(String),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Obstacle {
-    /// The program is too old to change over by itself.
-    TooOld,
-    /// The user may not change files where the program is.
-    NotWritable,
-    /// A file that is not ours has a name we need.
-    InTheWay(PathBuf),
-}
 
 /// What to do about the connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +24,14 @@ pub enum Permission {
 
 fn staged_program(config: &Config) -> PathBuf {
     config.dir.join("staged.exe")
+}
+
+/// How often a download goes on at once after the connection broke.
+const MAX_BREAKS: u32 = 10;
+
+/// What has been downloaded so far.
+fn part(config: &Config) -> PathBuf {
+    config.dir.join("download.part")
 }
 
 /// What a look for a new version needs.
@@ -179,39 +156,67 @@ impl Look<'_> {
     fn download(&self, manifest: &Manifest) -> Result<(), Outcome> {
         let config = self.config;
         let newest = std::fs::read(Kept::Newest.file(config)).map_err(failed)?;
-        let part = config.dir.join("download.part");
         // Nobody else can open the file until it has its final name.
-        let mut file = win::patiently(|| win::create(&part, false, false)).map_err(failed)?;
-        let mut sha = Sha256::new();
-        let mut done = 0u64;
-        let mut sink = |bytes: &[u8]| {
-            file.write_all(bytes)?;
-            sha.update(bytes);
-            done += bytes.len() as u64;
-            (self.progress)(manifest.version, done, manifest.size);
-            Ok(())
-        };
-        let got = self
-            .fetch
-            .get(&manifest.url, manifest.size, &mut sink, self.cancel);
-        let sha256 = win::hex(&sha.finalize());
-        let finished = match got {
-            Err(e) => Err(e.into()),
-            Ok(size) if size != manifest.size || sha256 != manifest.sha256 => {
-                Err(failed("the downloaded file is not the published one"))
+        let mut file = win::patiently(|| win::go_on_with(&part(config))).map_err(failed)?;
+        let known = State::update(config, |s| {
+            std::mem::replace(&mut s.part, manifest.sha256.clone()) == manifest.sha256
+        });
+        if !known.map_err(failed)? {
+            file.set_len(0).map_err(failed)?;
+        }
+        let mut finished = self.fetch_rest(manifest, &mut file);
+        if let Ok(false) = finished {
+            // What was there may have been damaged, for example by a power cut.
+            file.set_len(0).map_err(failed)?;
+            finished = self.fetch_rest(manifest, &mut file);
+        }
+        let wrong = match finished {
+            Ok(true) => None,
+            Ok(false) => Some(failed("the downloaded file is not the published one")),
+            // Continued next time.
+            Err(e @ (Error::Connection(_) | Error::TooSlow | Error::Cancelled)) => {
+                return Err(e.into());
             }
-            Ok(_) => file.sync_all().map_err(failed),
+            Err(e) => Some(e.into()),
         };
-        if let Err(outcome) = finished {
+        if let Some(outcome) = wrong {
             drop(file);
-            let _ = win::remove(&part);
+            let _ = win::remove(&part(config));
             return Err(outcome);
         }
+        file.sync_all().map_err(failed)?;
         // In between, the old envelope must not lie next to the new program.
         win::remove(&Kept::Staged.file(config)).map_err(failed)?;
         win::patiently(|| win::rename(&file, &staged_program(config), true)).map_err(failed)?;
         drop(file);
         Kept::Staged.write(config, &newest).map_err(failed)
+    }
+
+    /// Add to the file what is missing. `false`: it is complete now, but not the published one.
+    fn fetch_rest(&self, manifest: &Manifest, file: &mut File) -> Result<bool, Error> {
+        if file.metadata().map_err(Error::Sink)?.len() > manifest.size {
+            file.set_len(0).map_err(Error::Sink)?;
+        }
+        let (mut sha, mut done) = win::begin_digest(file).map_err(Error::Sink)?;
+        let mut breaks = 0;
+        while done < manifest.size {
+            let have = done;
+            let mut sink = |bytes: &[u8]| {
+                file.write_all(bytes)?;
+                sha.update(bytes);
+                done += bytes.len() as u64;
+                (self.progress)(manifest.version, done, manifest.size);
+                Ok(())
+            };
+            let (url, max) = (&manifest.url, manifest.size);
+            match self.fetch.get_rest(url, have, max, &mut sink, self.cancel) {
+                Ok(_) => break,
+                // The connection broke, but it had brought something: go on at once.
+                Err(Error::Connection(_)) if done > have && breaks < MAX_BREAKS => breaks += 1,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(done == manifest.size && win::hex(&sha.finalize()) == manifest.sha256)
     }
 }
 
@@ -219,10 +224,10 @@ fn failed(what: impl ToString) -> Outcome {
     Outcome::Failed(what.to_string())
 }
 
-impl From<http::Error> for Outcome {
-    fn from(e: http::Error) -> Self {
+impl From<Error> for Outcome {
+    fn from(e: Error) -> Self {
         match e {
-            http::Error::Cancelled => Self::Cancelled,
+            Error::Cancelled => Self::Cancelled,
             e => failed(e),
         }
     }
@@ -288,6 +293,7 @@ pub fn discard(config: &Config) {
     // Without its envelope the program is of no use to anybody, so this order is safe.
     let _ = win::remove(&Kept::Staged.file(config));
     let _ = win::remove(&staged_program(config));
+    let _ = win::remove(&part(config));
 }
 
 /// A downloaded program that nobody can change as long as this exists.
@@ -316,6 +322,7 @@ pub fn is_staged(config: &Config) -> bool {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::config::Inactive;
     use crate::server::Server;
     use crate::testing::{Signer, manifest};
 
@@ -484,7 +491,9 @@ pub(crate) mod tests {
             assert!(matches!(w.look(), Outcome::Failed(_)), "{status} {head}");
             assert_eq!(w.staged(), None);
             assert!(!w.config.dir.join("staged.exe").exists());
-            assert!(!w.config.dir.join("download.part").exists());
+            // A part is kept if only the connection broke.
+            let broke = head.contains("Content-Length");
+            assert_eq!(w.config.dir.join("download.part").exists(), broke);
             assert!(State::load(&w.config).unwrap().failed);
         }
         // What was interrupted earlier does not matter.
@@ -494,6 +503,95 @@ pub(crate) mod tests {
             .add(get, 200, String::new(), b"new program".to_vec());
         assert_eq!(w.look(), Outcome::Ready(V3));
         assert_eq!(w.staged().unwrap(), b"new program");
+    }
+
+    #[test]
+    fn goes_on_where_it_stopped() {
+        let get = "/get/v0.3.0/X.exe";
+        let program = b"new program";
+        let ranges = |w: &World, from: usize| -> Vec<String> {
+            let line = |r: &String| {
+                let mut lines = r.lines().filter_map(|l| l.strip_prefix("Range: "));
+                lines.next().unwrap_or("all").to_owned()
+            };
+            let requests = w.server.requests();
+            let gets = requests.iter().filter(|r| r.contains("/get/"));
+            gets.map(line).skip(from).collect()
+        };
+        let part = |w: &World| std::fs::read(w.config.dir.join("download.part")).ok();
+        let add = |w: &World, head: &str| w.server.add(get, 200, head.into(), program.to_vec());
+
+        // The connection breaks after every 4 bytes.
+        let w = World::new();
+        w.publish(1, "0.3.0", program);
+        add(&w, "ranges, cut after 4");
+        assert_eq!(w.look(), Outcome::Ready(V3));
+        assert_eq!(w.staged().unwrap(), program);
+        assert_eq!(ranges(&w, 0), ["all", "bytes=4-", "bytes=8-"]);
+        assert_eq!(part(&w), None);
+
+        // It breaks for good, and the next start goes on.
+        let w = World::new();
+        w.publish(1, "0.3.0", program);
+        add(&w, "cut after 4");
+        assert!(matches!(w.look(), Outcome::Failed(_)));
+        assert_eq!(part(&w).unwrap(), b"new ");
+        add(&w, "ranges");
+        assert_eq!(w.look(), Outcome::Ready(V3));
+        assert_eq!(w.staged().unwrap(), program);
+        assert_eq!(ranges(&w, 0), ["all", "bytes=4-", "bytes=4-"]);
+
+        // A server that always sends everything, a damaged part, one that is too long, and one that is complete.
+        for (head, kept, asked) in [
+            ("", &b"new "[..], &["bytes=4-"][..]),
+            ("ranges", b"bad ", &["bytes=4-", "all"]),
+            ("", b"bad ", &["bytes=4-", "all"]),
+            ("ranges", b"new program and more", &["all"]),
+            ("ranges", program, &[]),
+        ] {
+            let w = World::new();
+            w.publish(1, "0.3.0", program);
+            add(&w, "cut after 4");
+            assert!(matches!(w.look(), Outcome::Failed(_)));
+            let before = ranges(&w, 0).len();
+            std::fs::write(w.config.dir.join("download.part"), kept).unwrap();
+            add(&w, head);
+            assert_eq!(w.look(), Outcome::Ready(V3), "{head} {kept:?}");
+            assert_eq!(w.staged().unwrap(), program);
+            assert_eq!(ranges(&w, before), asked, "{head} {kept:?}");
+        }
+    }
+
+    #[test]
+    fn a_part_of_another_version_is_not_used() {
+        let w = World::new();
+        w.publish(1, "0.3.0", b"new program");
+        w.server.add(
+            "/get/v0.3.0/X.exe",
+            200,
+            "cut after 4".into(),
+            b"new program".to_vec(),
+        );
+        assert!(matches!(w.look(), Outcome::Failed(_)));
+        w.publish(2, "0.3.1", b"new and better");
+        assert_eq!(w.look(), Outcome::Ready(Version(0, 3, 1)));
+        assert_eq!(w.staged().unwrap(), b"new and better");
+        assert!(!w.server.requests().last().unwrap().contains("Range"));
+
+        // Withdrawn: nothing stays behind.
+        let w = World::new();
+        w.publish(1, "0.3.0", b"new program");
+        w.server.add(
+            "/get/v0.3.0/X.exe",
+            200,
+            "cut after 4".into(),
+            b"new program".to_vec(),
+        );
+        assert!(matches!(w.look(), Outcome::Failed(_)));
+        assert!(w.config.dir.join("download.part").exists());
+        w.publish(2, "0.2.0", b"old");
+        assert_eq!(w.look(), Outcome::UpToDate);
+        assert!(!w.config.dir.join("download.part").exists());
     }
 
     #[test]

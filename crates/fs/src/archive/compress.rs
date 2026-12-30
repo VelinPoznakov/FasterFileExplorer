@@ -1,21 +1,27 @@
+use super::folder::Folder;
 use super::job::Job;
+use super::output::{create_unique, message};
 use super::temporary::{self, Temporary};
-use super::{create_unique, message, time};
+use super::time;
 use crate::list::{self, DirBuffer, verbatim};
 use fx_core::Entry;
-use fx_core::entry::{ATTR_ARCHIVE, ATTR_DIRECTORY, ATTR_HIDDEN, ATTR_READONLY, ATTR_SYSTEM};
+use fx_core::entry::ATTR_DIRECTORY;
 use fx_core::text::name_key;
 use std::collections::HashSet;
 use std::ffi::OsStr;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, Write};
-use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use windows::Win32::Storage::FileSystem::FILE_FLAG_SEQUENTIAL_SCAN;
 use zip::result::{ZipError, ZipResult};
 use zip::write::{FullFileOptions, SimpleFileOptions, ZipFileBuilder};
-use zip::{CompressionMethod, PreparedZipFile, System, ZipWriter};
+use zip::{CompressionMethod, PreparedZipFile, ZipWriter};
+
+#[cfg_attr(windows, path = "compress/windows.rs")]
+#[cfg_attr(target_os = "macos", path = "compress/macos.rs")]
+mod system;
+
+use system::Details;
 
 const CHUNK: usize = 256 * 1024;
 /// Files up to this size are compressed in memory by several threads, bigger ones directly into the archive.
@@ -67,7 +73,7 @@ impl Source {
         self.attrs & ATTR_DIRECTORY != 0
     }
 
-    fn options(&self) -> ZipResult<FullFileOptions<'static, 'static>> {
+    fn options(&self, details: &Details) -> ZipResult<FullFileOptions<'static, 'static>> {
         let extension = self
             .name
             .rsplit(['/', '.'])
@@ -79,10 +85,8 @@ impl Source {
         } else {
             CompressionMethod::Deflated
         };
-        let kept = ATTR_READONLY | ATTR_HIDDEN | ATTR_SYSTEM | ATTR_DIRECTORY | ATTR_ARCHIVE;
-        let mut options = SimpleFileOptions::DEFAULT
-            .system(System::Dos)
-            .external_attributes(self.attrs & kept)
+        let mut options = details
+            .describe(self, SimpleFileOptions::DEFAULT)
             .compression_method(method)
             .large_file(self.size >= LARGE);
         if let Some(modified) = time::to_dos(self.modified) {
@@ -92,7 +96,21 @@ impl Source {
             return Ok(options.into_full_options());
         }
         // The exact times. The last access is nobody's business.
-        options.with_ntfs_times(self.modified, self.modified, self.created)
+        let options = options.with_ntfs_times(self.modified, self.modified, self.created)?;
+        system::add_times(options, self.modified)
+    }
+
+    /// The item in which macOS keeps what this one has besides its content.
+    fn companion(&self, size: u64) -> Self {
+        let (parent, leaf) = super::index::split(&self.name);
+        let slash = if parent.is_empty() { "" } else { "/" };
+        Self {
+            path: self.path.clone(),
+            name: format!("__MACOSX/{parent}{slash}._{leaf}"),
+            size,
+            attrs: 0,
+            ..*self
+        }
     }
 }
 
@@ -101,9 +119,12 @@ pub(super) fn run(job: &Job, sources: &[PathBuf], zip: &Path) {
         return job.error(zip, "This is not a valid name for an archive");
     };
     let wanted = wanted.to_string_lossy();
-    temporary::clean_up(folder);
-    let created = Temporary::create(folder).and_then(|t| Ok((t.file().try_clone()?, t)));
-    let (file, mut temporary) = match created {
+    let created = Folder::open(folder).and_then(|folder| {
+        temporary::clean_up(&folder);
+        let temporary = Temporary::create(&folder, 0o666)?;
+        Ok((folder, temporary.file().try_clone()?, temporary))
+    });
+    let (target, file, mut temporary) = match created {
         Ok(created) => created,
         Err(e) => return job.error(zip, e.to_string()),
     };
@@ -132,7 +153,10 @@ pub(super) fn run(job: &Job, sources: &[PathBuf], zip: &Path) {
     if added == 0 {
         return job.error(zip, "There is nothing to compress");
     }
-    match create_unique(folder, &wanted, false, |target| temporary.place(target)) {
+    let placed = create_unique(&target, &wanted, false, |name| {
+        temporary.place(&target, name)
+    });
+    match placed {
         Ok((name, ())) => {
             job.completed();
             job.created(list::child(folder, OsStr::new(&name)));
@@ -172,8 +196,8 @@ fn scan(job: &Job, sources: &[PathBuf], temporary: Option<&OsStr>) -> Vec<Source
                 continue;
             }
         };
-        // The root of a drive has no name but its letter.
-        let leaf = source.file_name().map_or_else(
+        // The root of a drive has no name but its letter, and that of macOS none at all.
+        let mut leaf = source.file_name().map_or_else(
             || {
                 source
                     .to_string_lossy()
@@ -183,6 +207,9 @@ fn scan(job: &Job, sources: &[PathBuf], temporary: Option<&OsStr>) -> Vec<Source
             },
             |_| entry.name.to_string(),
         );
+        if leaf.is_empty() {
+            leaf = "root".into();
+        }
         // Items from different folders may have the same name.
         let taken = |n: &str| names.contains(&name_key(n));
         let name = if taken(&leaf) {
@@ -213,6 +240,8 @@ fn scan(job: &Job, sources: &[PathBuf], temporary: Option<&OsStr>) -> Vec<Source
                 }
                 if raw.is_dir() {
                     folders.push(out.len());
+                } else if system::belongs_to_another(&child) {
+                    continue;
                 }
                 out.push(Source::new(child, format!("{name}/{}", entry.name), &entry));
             }
@@ -245,10 +274,15 @@ impl Writer<'_> {
             if !self.job.go_on() {
                 return Ok(());
             }
+            let mut details = Details::of_dir(&dir.path).unwrap_or_else(|e| {
+                self.job.error(&dir.path, e.to_string());
+                Details::default()
+            });
             let result = dir
-                .options()
-                .and_then(|options| self.zip.add_directory(dir.name.as_str(), options));
+                .options(&details)
+                .and_then(|options| self.zip.add_directory(format!("{}/", dir.name), options));
             self.settle(dir, result)?;
+            self.add_companion(dir, details.companion())?;
         }
         let (small, large): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| f.size <= IN_MEMORY);
         self.add_small(&small)?;
@@ -267,6 +301,22 @@ impl Writer<'_> {
             Ok(()) => self.added += 1,
             Err(ZipError::Io(e)) => return Err(e.to_string()),
             Err(e) => self.job.error(&source.path, message(&e)),
+        }
+        Ok(())
+    }
+
+    fn add_companion(&mut self, source: &Source, data: Option<Vec<u8>>) -> Result<(), String> {
+        let Some(data) = data else {
+            return Ok(());
+        };
+        let companion = source.companion(data.len() as u64);
+        let prepared = companion
+            .options(&Details::default())
+            .and_then(|options| pack(&companion.name, options, &data));
+        match prepared.and_then(|prepared| self.zip.add_prepared_file(prepared)) {
+            Err(ZipError::Io(e)) => return Err(e.to_string()),
+            Err(e) => self.job.error(&source.path, message(&e)),
+            Ok(()) => {}
         }
         Ok(())
     }
@@ -304,9 +354,10 @@ impl Writer<'_> {
             // Leaving early drops the receiver, which ends the threads.
             for (file, prepared) in rx {
                 match prepared {
-                    Ok(prepared) => {
+                    Ok((prepared, companion)) => {
                         let result = self.zip.add_prepared_file(prepared);
                         self.settle(file, result)?;
+                        self.add_companion(file, companion)?;
                     }
                     Err(Failure::Source(e)) => job.error(&file.path, e),
                     Err(Failure::Cancelled) => return Ok(()),
@@ -318,8 +369,9 @@ impl Writer<'_> {
 
     fn add_large(&mut self, file: &Source, buffer: &mut [u8]) -> Result<(), String> {
         // Opened first: most failures happen here, before anything is written.
-        let mut reader = match open(&file.path) {
-            Ok(reader) => reader,
+        let opened = system::open(&file.path).and_then(|f| Ok((Details::of(&f)?, f)));
+        let (mut details, mut reader) = match opened {
+            Ok(opened) => opened,
             Err(e) => {
                 self.job.advance(file.size, &file.name);
                 self.job.error(&file.path, e.to_string());
@@ -327,7 +379,7 @@ impl Writer<'_> {
             }
         };
         let started = file
-            .options()
+            .options(&details)
             .and_then(|options| self.zip.start_file(file.name.as_str(), options));
         if let Err(e) = started {
             return self.settle(file, Err(e));
@@ -338,7 +390,8 @@ impl Writer<'_> {
                 write_error = Some(e.to_string());
                 e.to_string()
             })
-        });
+        })
+        .and_then(|()| unchanged(&details, &reader));
         if let Some(e) = write_error {
             return Err(e);
         }
@@ -350,30 +403,38 @@ impl Writer<'_> {
             return Ok(());
         }
         self.added += 1;
-        Ok(())
+        self.add_companion(file, details.companion())
     }
 }
 
-fn open(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN.0)
-        .open(verbatim(path))
+/// A small item that is in memory already.
+fn pack(
+    name: &str,
+    options: FullFileOptions<'static, 'static>,
+    data: &[u8],
+) -> ZipResult<PreparedZipFile> {
+    let mut builder = ZipFileBuilder::new(name, options)?;
+    builder.write_all(data)?;
+    builder.finish()
 }
 
-fn prepare(job: &Job, file: &Source, buffer: &mut [u8]) -> Result<PreparedZipFile, Failure> {
+/// The compressed file, and what is to be stored next to it.
+type Prepared = (PreparedZipFile, Option<Vec<u8>>);
+
+fn prepare(job: &Job, file: &Source, buffer: &mut [u8]) -> Result<Prepared, Failure> {
     let zip_error = |e: ZipError| Failure::Source(message(&e));
-    let mut builder = file
-        .options()
-        .and_then(|o| ZipFileBuilder::new(&file.name, o))
-        .map_err(zip_error)?;
-    let mut reader = match open(&file.path) {
-        Ok(reader) => reader,
+    let opened = system::open(&file.path).and_then(|f| Ok((Details::of(&f)?, f)));
+    let (mut details, mut reader) = match opened {
+        Ok(opened) => opened,
         Err(e) => {
             job.advance(file.size, &file.name);
             return Err(Failure::Source(e.to_string()));
         }
     };
+    let mut builder = file
+        .options(&details)
+        .and_then(|o| ZipFileBuilder::new(&file.name, o))
+        .map_err(zip_error)?;
     let mut read = 0;
     copy(job, file, &mut reader, buffer, |chunk| {
         // Memory must stay bounded even if somebody writes to the file faster than we read it.
@@ -383,7 +444,19 @@ fn prepare(job: &Job, file: &Source, buffer: &mut [u8]) -> Result<PreparedZipFil
         }
         builder.write_all(chunk).map_err(|e| e.to_string())
     })?;
-    builder.finish().map_err(zip_error)
+    unchanged(&details, &reader)?;
+    let prepared = builder.finish().map_err(zip_error)?;
+    Ok((prepared, details.companion()))
+}
+
+/// Better no file than one that is damaged without anybody knowing.
+fn unchanged(details: &Details, file: &File) -> Result<(), Failure> {
+    const CHANGED: &str = "The file was changed while it was being compressed. Close the program that uses it and try again.";
+    match details.is_current(file) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(Failure::Source(CHANGED.into())),
+        Err(e) => Err(Failure::Source(e.to_string())),
+    }
 }
 
 /// Pass the content to `write` in chunks, with progress.

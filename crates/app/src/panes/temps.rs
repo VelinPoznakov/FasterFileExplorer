@@ -1,29 +1,29 @@
-//! Temporary copies of files opened from inside a .zip: `%TEMP%\FasterFileExplorer\<process>-<time>-<number>\<file>`.
+//! Temporary copies of files opened from inside a .zip: `%TEMP%\FasterFileExplorer\<process>-<time>-<number>\<file>`, on
+//! macOS `~/Library/Application Support/FasterFileExplorer/opened/...`.
 //!
 //! Programs offer this folder when the user saves the read-only copy under another name, so it can come to hold work that
 //! exists nowhere else. A list of what we have put there, with size and time, lies next to the files. Only these files are
 //! ever deleted, and only unchanged; whatever else turns up stays, and the user is told where it is.
-use fx_core::entry::{ATTR_HIDDEN, ATTR_REPARSE_POINT, ATTR_SYSTEM};
 use fx_core::format::now_filetime;
 use fx_core::i18n::tr;
-use fx_shell::launch::set_attributes;
 use serde_json::{Value, json};
 use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io;
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime};
+
+#[cfg_attr(windows, path = "temps/windows.rs")]
+#[cfg_attr(target_os = "macos", path = "temps/macos.rs")]
+mod system;
+
+pub use system::base;
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 const LIST: &str = ".faster-file-explorer.json";
 /// A file is given this ending right before it is examined and deleted.
 const ASIDE: &str = ".removing";
-
-pub fn base() -> PathBuf {
-    std::env::temp_dir().join("FasterFileExplorer")
-}
 
 /// A folder of ours. While this exists, other windows keep their hands off it.
 pub struct Temp {
@@ -72,8 +72,9 @@ impl Temp {
         &self.dir
     }
 
-    /// Note a file that we have put there, in its final state. Without this it would never be deleted.
-    pub fn note(&mut self, file: &Path) -> io::Result<()> {
+    /// Make a file that we have put there read-only, and note its final state. Without this it would never be deleted.
+    pub fn keep(&mut self, file: &Path) -> io::Result<()> {
+        system::protect(file)?;
         let name = file.file_name().and_then(OsStr::to_str);
         let name = name.ok_or_else(|| io::Error::other(tr("the name can't be noted")))?;
         let (size, modified) = state(&fs::symlink_metadata(file)?);
@@ -84,8 +85,8 @@ impl Temp {
         self.lock = None;
         let list = self.dir.join(LIST);
         fs::write(&list, json!({ "files": files }).to_string())?;
-        let _ = set_attributes(&list, ATTR_HIDDEN, 0);
-        self.lock = Some(OpenOptions::new().read(true).share_mode(1).open(&list)?);
+        system::hide(&list);
+        self.lock = Some(system::lock(&list)?);
         Ok(())
     }
 }
@@ -102,7 +103,7 @@ fn clean_up_older(base: &Path, age: Duration) -> Vec<PathBuf> {
     }
     for entry in fs::read_dir(base).into_iter().flatten().flatten() {
         let dir = entry.path();
-        if !is_ours(&dir) || in_use(&dir.join(LIST)) {
+        if !is_ours(&dir) || system::is_locked(&dir.join(LIST)) {
             continue;
         }
         let old = fs::symlink_metadata(&dir)
@@ -125,10 +126,9 @@ pub fn acknowledge(dir: &Path) {
         && let Some(mut content) = read_list(dir)
     {
         content["told"] = json!(true);
-        // Windows refuses to rewrite a hidden file.
-        let _ = set_attributes(&list, 0, ATTR_HIDDEN);
+        system::show(&list);
         let _ = fs::write(&list, content.to_string());
-        let _ = set_attributes(&list, ATTR_HIDDEN, 0);
+        system::hide(&list);
     }
 }
 
@@ -172,7 +172,7 @@ fn remove_unchanged(file: &Path, expected: (u64, u64)) -> io::Result<()> {
     if fs::symlink_metadata(&aside).is_err() {
         fs::rename(file, &aside)?;
     }
-    if !in_use(&aside) && state(&fs::symlink_metadata(&aside)?) == expected {
+    if !system::in_use(&aside) && state(&fs::symlink_metadata(&aside)?) == expected {
         return fs::remove_file(&aside);
     }
     match fs::symlink_metadata(file) {
@@ -183,15 +183,7 @@ fn remove_unchanged(file: &Path, expected: (u64, u64)) -> io::Result<()> {
 }
 
 fn state(m: &fs::Metadata) -> (u64, u64) {
-    (m.len(), m.last_write_time())
-}
-
-/// Some program has the file open.
-fn in_use(file: &Path) -> bool {
-    match OpenOptions::new().read(true).share_mode(0).open(file) {
-        Ok(_) => false,
-        Err(e) => e.kind() != io::ErrorKind::NotFound,
-    }
+    (m.len(), system::modified(m))
 }
 
 /// Holds files that are not ours, or ours after a change, and the user has not been told yet.
@@ -206,17 +198,16 @@ fn has_work(dir: &Path) -> bool {
         list["files"].as_array().into_iter().flatten().any(|f| {
             f["name"] == name
                 && (f["size"].as_u64(), f["modified"].as_u64())
-                    == (Some(m.len()), Some(m.last_write_time()))
+                    == (Some(m.len()), Some(system::modified(m)))
         })
     };
     fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
-        let name = e.file_name();
-        let name = name.to_string_lossy();
+        let file_name = e.file_name();
+        let name = file_name.to_string_lossy();
         let Ok(m) = fs::symlink_metadata(e.path()) else {
             return false;
         };
-        // desktop.ini and lock files of programs are nobody's work.
-        let clutter = m.file_attributes() & (ATTR_HIDDEN | ATTR_SYSTEM) != 0;
+        let clutter = system::is_clutter(&file_name, &m);
         name != LIST && !clutter && !ours(name.strip_suffix(ASIDE).unwrap_or(&name), &m)
     })
 }
@@ -230,14 +221,12 @@ fn is_ours(dir: &Path) -> bool {
 }
 
 fn is_real_folder(dir: &Path) -> bool {
-    fs::symlink_metadata(dir)
-        .is_ok_and(|m| m.is_dir() && m.file_attributes() & ATTR_REPARSE_POINT == 0)
+    fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && !system::is_link(&m))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fx_core::entry::ATTR_READONLY;
 
     const NOW: Duration = Duration::ZERO;
 
@@ -246,8 +235,8 @@ mod tests {
         let mut temp = create(base).unwrap();
         let copy = temp.dir().join("report.txt");
         fs::write(&copy, "from the zip").unwrap();
-        set_attributes(&copy, ATTR_READONLY, 0).unwrap();
-        temp.note(&copy).unwrap();
+        temp.keep(&copy).unwrap();
+        assert!(fs::metadata(&copy).unwrap().permissions().readonly());
         (temp, copy)
     }
     fn names(dir: &Path) -> Vec<String> {
@@ -306,7 +295,10 @@ mod tests {
         let base = tempfile::tempdir().unwrap();
         let (temp, copy) = opened(base.path());
         let dir = temp.dir().to_path_buf();
-        set_attributes(&copy, 0, ATTR_READONLY).unwrap();
+        let mut permissions = fs::metadata(&copy).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        fs::set_permissions(&copy, permissions).unwrap();
         fs::write(&copy, "three hours of work").unwrap();
         drop(temp);
         assert_eq!(fs::read_to_string(&copy).unwrap(), "three hours of work");
@@ -314,7 +306,31 @@ mod tests {
     }
 
     #[test]
-    fn open_files_and_folders_without_a_list_are_left_alone() {
+    fn folders_without_a_list_are_left_alone() {
+        let base = tempfile::tempdir().unwrap();
+        let unknown = base.path().join("1-2-3");
+        fs::create_dir(&unknown).unwrap();
+        fs::write(unknown.join("x.txt"), "x").unwrap();
+        clean_up_older(base.path(), NOW);
+        assert_eq!(names(&unknown), ["x.txt"]);
+    }
+
+    /// What is left by a session that could not tidy up goes later.
+    #[test]
+    fn copies_of_a_killed_session() {
+        let base = tempfile::tempdir().unwrap();
+        let (mut temp, copy) = opened(base.path());
+        let dir = temp.dir().to_path_buf();
+        temp.lock = None;
+        std::mem::forget(temp);
+        assert!(clean_up_older(base.path(), DAY).is_empty() && copy.exists());
+        assert!(clean_up_older(base.path(), NOW).is_empty() && !dir.exists());
+    }
+
+    /// Elsewhere the program can go on reading a deleted file.
+    #[cfg(windows)]
+    #[test]
+    fn open_files_are_left_alone() {
         let base = tempfile::tempdir().unwrap();
         let (temp, copy) = opened(base.path());
         let dir = temp.dir().to_path_buf();
@@ -332,12 +348,6 @@ mod tests {
         );
         clean_up_older(base.path(), NOW);
         assert!(!dir.exists());
-
-        let unknown = base.path().join("1-2-3");
-        fs::create_dir(&unknown).unwrap();
-        fs::write(unknown.join("x.txt"), "x").unwrap();
-        clean_up_older(base.path(), NOW);
-        assert_eq!(names(&unknown), ["x.txt"]);
     }
 
     #[test]
@@ -353,6 +363,9 @@ mod tests {
             json!({ "files": [{ "name": name, "size": size, "modified": modified }] }).to_string()
         };
         fs::write(outside.join(LIST), list("keep.txt")).unwrap();
+        #[cfg(target_os = "macos")]
+        let link = |at: PathBuf| std::os::unix::fs::symlink(&outside, at).unwrap();
+        #[cfg(windows)]
         let link = |at: PathBuf| {
             let mut mklink = std::process::Command::new("cmd");
             let done = mklink
@@ -364,7 +377,7 @@ mod tests {
         link(base.join("1-2-3"));
         let dir = base.join("4-5-6");
         fs::create_dir(&dir).unwrap();
-        fs::write(dir.join(LIST), list(r"..\..\precious\keep.txt")).unwrap();
+        fs::write(dir.join(LIST), list("../../precious/keep.txt")).unwrap();
         link(dir.join("inner"));
         clean_up_older(&base, NOW);
         assert!(keep.exists() && dir.join("inner").exists());

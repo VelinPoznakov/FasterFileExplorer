@@ -636,6 +636,115 @@ mod tests {
         assert!(load(&save(dir.path(), "bomb.png", &bomb), 64, &always()).is_none());
     }
 
+    /// Pictures of all kinds, and a document with a preview, with bytes changed at random. `FX_ROUNDS` = how many files,
+    /// `FX_SEED` = where to begin.
+    #[test]
+    fn damaged_files_of_all_kinds() {
+        let number = |name: &str, usual: u64| {
+            let set = std::env::var(name).ok();
+            set.and_then(|v| v.parse().ok()).unwrap_or(usual)
+        };
+        let see_through =
+            image::RgbaImage::from_fn(90, 60, |x, y| Rgba([200, x as u8, y as u8, 99]));
+        let see_through = DynamicImage::ImageRgba8(see_through);
+        let solid = DynamicImage::ImageRgb8(picture(120, 80));
+        let mut good: Vec<(&str, Vec<u8>)> = Vec::new();
+        for (name, format) in [
+            ("png", ImageFormat::Png),
+            ("gif", ImageFormat::Gif),
+            ("bmp", ImageFormat::Bmp),
+            ("ico", ImageFormat::Ico),
+            ("tif", ImageFormat::Tiff),
+            ("webp", ImageFormat::WebP),
+        ] {
+            for picture in [&solid, &see_through] {
+                let mut out = Cursor::new(Vec::new());
+                // Pictures in icons always have transparency.
+                let fits = format != ImageFormat::Ico || picture.color().has_alpha();
+                if fits && picture.write_to(&mut out, format).is_ok() {
+                    good.push((name, out.into_inner()));
+                }
+            }
+        }
+        let mut document = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::DEFAULT;
+        document
+            .start_file("docProps/thumbnail.jpeg", options)
+            .unwrap();
+        std::io::Write::write_all(&mut document, &jpeg(&picture(100, 100))).unwrap();
+        good.push(("docx", document.finish().unwrap().into_inner()));
+        let dir = tempfile::tempdir().unwrap();
+        for (i, (ext, data)) in good.iter().enumerate() {
+            let path = save(dir.path(), &format!("{i}.{ext}"), data);
+            assert!(load(&path, 64, &always()).is_some(), "{ext} works");
+        }
+        let (mut slowest, mut shown) = ((Duration::ZERO, 0), 0);
+        let first = number("FX_SEED", 1);
+        for seed in first..first + number("FX_ROUNDS", 300) {
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut roll = |sides: usize| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 11) as usize % sides
+            };
+            let (ext, data) = &good[roll(good.len())];
+            let mut bad = data.clone();
+            for _ in 0..=roll(4) {
+                // Mostly the header, where sizes and offsets are.
+                let at = if roll(4) == 0 {
+                    roll(bad.len())
+                } else {
+                    roll(bad.len().min(150))
+                };
+                match roll(6) {
+                    0..=2 => bad[at] = roll(256) as u8,
+                    3 | 4 => {
+                        let value = [0u32, 0x7FFF, 0xFFFF, 0x7FFF_FFFF, u32::MAX][roll(5)];
+                        let size = [2, 4][roll(2)].min(bad.len() - at);
+                        bad[at..at + size].copy_from_slice(&value.to_le_bytes()[..size]);
+                    }
+                    _ => bad.truncate(at.max(20)),
+                }
+            }
+            if *ext == "png" {
+                mend_checksums(&mut bad);
+            }
+            let path = save(dir.path(), &format!("bad.{ext}"), &bad);
+            let begin = std::time::Instant::now();
+            let result = std::panic::catch_unwind(|| load(&path, 64, &always()));
+            let result = result.unwrap_or_else(|_| panic!("seed {seed}: a {ext} crashes"));
+            slowest = slowest.max((begin.elapsed(), seed));
+            if let Some(image) = result {
+                shown += 1;
+                assert!(image.width.max(image.height) <= 64, "seed {seed}");
+                assert_eq!(image.rgba.len(), (image.width * image.height * 4) as usize);
+            }
+        }
+        println!("slowest: {slowest:?}; {shown} shown");
+        assert!(slowest.0 < Duration::from_secs(20), "{slowest:?}");
+    }
+
+    /// Otherwise nearly every change would be found by them, before anything interesting happens.
+    fn mend_checksums(png: &mut [u8]) {
+        let mut at = 8;
+        while let Some(len) = png.get(at..at + 4) {
+            let len = u32::from_be_bytes(len.try_into().unwrap()) as usize;
+            let Some(end) = at.checked_add(8 + len).filter(|e| e + 4 <= png.len()) else {
+                return;
+            };
+            let mut crc = u32::MAX;
+            for byte in &png[at + 4..end] {
+                crc ^= u32::from(*byte);
+                for _ in 0..8 {
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
+                }
+            }
+            png[end..end + 4].copy_from_slice(&(!crc).to_be_bytes());
+            at = end + 4;
+        }
+    }
+
     #[test]
     fn leaves_files_alone() {
         let dir = tempfile::tempdir().unwrap();

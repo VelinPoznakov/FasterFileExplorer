@@ -1,3 +1,4 @@
+pub use crate::types::FileClip;
 use crate::util::{
     Global, answer_sent_messages, data_object, drop_effect, hdrop_paths, message, set_drop_effect,
 };
@@ -18,13 +19,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
 use windows::core::{Error, PCWSTR, Result as WinResult, w};
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FileClip {
-    pub paths: Vec<PathBuf>,
-    /// Cut (move on paste) rather than copy.
-    pub cut: bool,
-}
 
 /// Clipboard state (`sequence`) of the last cut that we put there or handed out.
 static CUT: Mutex<Option<u32>> = Mutex::new(None);

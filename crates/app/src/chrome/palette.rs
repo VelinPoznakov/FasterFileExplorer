@@ -1,5 +1,6 @@
 //! Command palette (Ctrl+Shift+P) and "go to folder" (Ctrl+P).
 use super::address;
+use super::combos;
 use super::icons::{self, Icon};
 use super::places::Places;
 use super::toolbar::{VIEW_MODES, can};
@@ -81,7 +82,7 @@ fn commands(app: &App) -> Vec<Command> {
             v.push(Command {
                 title: tr_msg(english).into_owned(),
                 english: english.into(),
-                detail: detail.into(),
+                detail: combos::shown(detail).into(),
                 icon,
                 action,
                 folder: false,
@@ -144,7 +145,7 @@ fn commands(app: &App) -> Vec<Command> {
         Icon::Document,
         msg("New text document"),
         "",
-        Action::NewFile("New Text Document.txt".into()),
+        Action::NewFile(tr("New Text Document.txt").into()),
     );
     add(
         any,
@@ -161,14 +162,14 @@ fn commands(app: &App) -> Vec<Command> {
         Action::OpenSelectionNewTab,
     );
     add(
-        c.disk && c.items == 1,
+        cfg!(windows) && c.disk && c.items == 1,
         Icon::OpenWith,
         msg("Open with..."),
         "",
         Action::OpenWith,
     );
     add(
-        c.disk && c.items == 1,
+        cfg!(windows) && c.disk && c.items == 1,
         Icon::Shield,
         msg("Run as administrator"),
         "",
@@ -464,7 +465,7 @@ fn commands(app: &App) -> Vec<Command> {
         add(true, Icon::Color, label, "", Action::SetTheme(theme));
     }
     add(
-        true,
+        cfg!(windows),
         Icon::MapDrive,
         msg("Map network drive"),
         "",

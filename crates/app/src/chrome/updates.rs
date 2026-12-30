@@ -220,6 +220,16 @@ fn filetime(seconds: u64) -> u64 {
 
 pub fn settings_section(ui: &mut Ui, app: &mut App, t: &Theme) {
     widgets::section(ui, t, tr("Updates"));
+    // Nobody is asked on other systems yet.
+    if !cfg!(windows) {
+        ui.label(tr(
+            "On macOS this program does not look for updates. Download and install new versions by hand.",
+        ));
+        if plain_button(ui, tr("Open the download page"), true).clicked() {
+            app.push(Action::OpenInExplorer(DOWNLOAD_PAGE.into()));
+        }
+        return;
+    }
     widgets::check(
         ui,
         t,
@@ -286,7 +296,7 @@ mod tests {
     #[test]
     fn every_state_has_a_complete_text() {
         let v = Version(0, 3, 0);
-        let blocked = Obstacle::InTheWay("C:\\Apps\\X.new.exe".into());
+        let blocked = Obstacle::InTheWay("C:/Apps/X.new.exe".into());
         let done = |o| Status::Done(o);
         for (status, offer) in [
             (Status::Checking, Offer::Nothing),
@@ -332,7 +342,7 @@ mod tests {
         let (text, _) = describe(
             &done(Outcome::ByHand(
                 v,
-                Obstacle::InTheWay("C:\\Apps\\X.new.exe".into()),
+                Obstacle::InTheWay("C:/Apps/X.new.exe".into()),
             )),
             true,
         );

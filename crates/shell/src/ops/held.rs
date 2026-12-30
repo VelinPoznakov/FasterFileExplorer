@@ -1,7 +1,8 @@
 //! Acting on exactly the item that was looked at before. A path can come to mean something else at any moment: a file is
 //! saved anew, a folder makes way for a link that leads elsewhere. So everything that destroys something opens the item
 //! first, compares it with what is known, and then works through that same handle.
-use super::disk::{self, Rights, Step, Trouble, handle, open};
+use super::clock::{self, Clock};
+use super::disk::{self, Rights, Step, StoredRights, Trouble, handle, open};
 use super::names::{NameSet, exact};
 use fx_core::entry::{ATTR_DIRECTORY, ATTR_REPARSE_POINT};
 use parking_lot::Mutex;
@@ -12,8 +13,9 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::path::{Component, Path, PathBuf};
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_INVALID_FUNCTION, ERROR_INVALID_LEVEL, ERROR_INVALID_PARAMETER,
     ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION,
@@ -21,13 +23,14 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO,
-    FILE_CASE_SENSITIVE_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS, FILE_LIST_DIRECTORY,
-    FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_STANDARD_INFO, FILE_WRITE_ATTRIBUTES,
-    FileAttributeTagInfo, FileBasicInfo, FileCaseSensitiveInfo, FileIdExtdDirectoryInfo,
-    FileIdExtdDirectoryRestartInfo, FileIdInfo, FileRenameInfo, FileRenameInfoEx, FileStandardInfo,
-    GETFINALPATHNAMEBYHANDLE_FLAGS, GetFileInformationByHandle, GetFileInformationByHandleEx,
-    GetFinalPathNameByHandleW, READ_CONTROL, SetFileInformationByHandle, WRITE_DAC,
+    FILE_CASE_SENSITIVE_INFO, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_ID_EXTD_DIR_INFO,
+    FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+    FILE_RENAME_INFO, FILE_STANDARD_INFO, FILE_WRITE_ATTRIBUTES, FileAttributeTagInfo,
+    FileBasicInfo, FileCaseSensitiveInfo, FileIdExtdDirectoryInfo, FileIdExtdDirectoryRestartInfo,
+    FileIdInfo, FileRenameInfo, FileRenameInfoEx, FileStandardInfo, GETFINALPATHNAMEBYHANDLE_FLAGS,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
+    READ_CONTROL, SetFileInformationByHandle, WRITE_DAC,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -64,6 +67,8 @@ pub struct Facts {
     pub attrs: u32,
     pub size: u64,
     pub modified: u64,
+    /// When anything about it was last changed, whatever date it was given. 0: not known (FAT, exFAT).
+    pub changed: u64,
     pub is_link: bool,
 }
 
@@ -71,7 +76,11 @@ impl Facts {
     pub fn is_dir(&self) -> bool {
         self.attrs & ATTR_DIRECTORY != 0
     }
-    /// The same item with the same contents, as far as can be told without reading them.
+    /// The same item, and nothing at all has happened to it.
+    pub fn is_untouched(&self, before: &Self) -> bool {
+        self.is_still(before) && self.changed == before.changed
+    }
+    /// The same item with the same contents, as far as size and date can tell.
     fn is_still(&self, before: &Self) -> bool {
         self.id == before.id
             && self.size == before.size
@@ -95,7 +104,7 @@ fn query<T: Default>(file: &File, class: FILE_INFO_BY_HANDLE_CLASS) -> windows::
     Ok(info)
 }
 
-fn id_of(file: &File) -> windows::core::Result<Id> {
+pub fn id_of(file: &File) -> windows::core::Result<Id> {
     if let Ok(info) = query::<FILE_ID_INFO>(file, FileIdInfo) {
         return Ok(Id {
             volume: info.VolumeSerialNumber,
@@ -113,7 +122,7 @@ fn id_of(file: &File) -> windows::core::Result<Id> {
     })
 }
 
-fn facts_of(file: &File) -> Result<Facts, Trouble> {
+pub(super) fn facts_of(file: &File) -> Result<Facts, Trouble> {
     let basic: FILE_BASIC_INFO = query(file, FileBasicInfo)?;
     let standard: FILE_STANDARD_INFO = query(file, FileStandardInfo)?;
     let mut is_link = false;
@@ -127,6 +136,7 @@ fn facts_of(file: &File) -> Result<Facts, Trouble> {
         attrs: basic.FileAttributes,
         size: if is_dir { 0 } else { standard.EndOfFile as u64 },
         modified: basic.LastWriteTime as u64,
+        changed: basic.ChangeTime as u64,
         is_link,
     })
 }
@@ -243,44 +253,62 @@ pub const UNREADABLE: &str = "There is already an item with this name in this lo
 /// What has taken a name. `None`: nothing (any more).
 pub fn occupant(path: &Path) -> Result<Option<Facts>, Trouble> {
     match open(path, FILE_READ_ATTRIBUTES.0, FILE_FLAG_OPEN_REPARSE_POINT.0) {
-        Ok(file) => match facts_of(&file).and_then(|facts| settled(path, facts)) {
-            // Deleted while its time was waited for.
-            Err(_) if is_gone(path) => Ok(None),
-            other => other.map(Some),
-        },
+        Ok(file) => {
+            drop(file);
+            match settled(path) {
+                // Deleted while its time was waited for.
+                Err(_) if is_gone(path) => Ok(None),
+                other => other.map(Some),
+            }
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(_) => Err(Trouble::Other(UNREADABLE.into())),
     }
 }
 
-/// FAT and exFAT keep the time of a change in steps of two seconds (in units of 100 ns).
-const COARSE: u64 = 20_000_000;
-/// Many servers and older file systems keep whole seconds.
-const SECOND: u64 = 10_000_000;
-
-/// How long it takes until any further change must show in the time of a file changed at `modified`, if that is not so
-/// already. Files with finer times are not waited for.
-fn unsettled(modified: u64, now: u64) -> Option<std::time::Duration> {
-    // Drivers may round up, so the time can be a little ahead.
-    let recent = modified <= now + COARSE && now <= modified + COARSE;
-    (modified != 0 && modified.is_multiple_of(SECOND) && recent)
-        .then(|| std::time::Duration::from_nanos((modified + COARSE - now) * 100 + 20_000_000))
-}
-
-/// For facts that a later look is compared with. On drives with coarse times a file changed a moment ago could be changed
-/// again without looking any different, so that moment is waited for and the file looked at again.
-pub fn settled(path: &Path, mut facts: Facts) -> Result<Facts, Trouble> {
+/// What an item is like, for comparing the date with a later look. A file changed a moment ago could be changed again and
+/// still have the same date, on some drives for two seconds. So that moment is waited for, and the file looked at again.
+pub fn settled(path: &Path) -> Result<Facts, Trouble> {
     for _ in 0..5 {
-        // SAFETY: no arguments.
-        let now = unsafe { windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime() };
-        let now = (u64::from(now.dwHighDateTime) << 32) | u64::from(now.dwLowDateTime);
-        let wait = unsettled(facts.modified, now).filter(|_| !facts.is_dir());
-        let Some(wait) = wait else { return Ok(facts) };
-        std::thread::sleep(wait);
-        facts = self::facts(path, false)?;
+        let now = clock::now();
+        let facts = facts(path, false)?;
+        if facts.is_dir() {
+            return Ok(facts);
+        }
+        match Clock::of(path, facts.id.volume).wait(facts.modified, now) {
+            None => return Ok(facts),
+            Some(wait) => std::thread::sleep(wait),
+        }
     }
     // Saved again and again: no facts that could be relied on.
     Err(Trouble::Other(CHANGED.into()))
+}
+
+/// What an original is like before it is copied, for `delete_unchanged`. Nothing is waited for: where a later change might
+/// not show, `changed` is 0, and the contents will be compared.
+pub fn before_copying(path: &Path) -> Result<Facts, Trouble> {
+    let now = clock::now();
+    let mut facts = facts(path, false)?;
+    if facts.changed != 0 && !Clock::of(path, facts.id.volume).would_show(facts.changed, now) {
+        facts.changed = 0;
+    }
+    Ok(facts)
+}
+
+/// What the copy of a file that was like `before` is like right after it has got its place, to recognise it later on.
+/// `None`: something may have happened to it already, or might happen without showing.
+pub fn after_placing(path: &Path, before: &Facts) -> Option<Facts> {
+    /// Drives round the date that the copy has from the original.
+    const STEP: u64 = 20_000_000;
+    let now = clock::now();
+    let facts = facts(path, false).ok()?;
+    if facts.is_link {
+        return Some(facts);
+    }
+    // Whoever writes to it from now on gives it another date than this one, unless the original is just as new.
+    let is_old = || Clock::of(path, facts.id.volume).wait(facts.modified, now);
+    let is_ours = facts.size == before.size && facts.modified.abs_diff(before.modified) <= STEP;
+    (is_ours && is_old().is_none()).then_some(facts)
 }
 
 /// For names that were taken, but by nothing that could be found. Each time a little later; false = give up.
@@ -313,10 +341,22 @@ pub fn is_alias(a: &Path, b: &Path) -> bool {
 pub struct Pinned {
     file: File,
     pub facts: Facts,
+    /// We certainly may delete whatever is in it.
+    pub may_clear: bool,
 }
 
 /// `expected`: identity from an earlier look; any other folder is refused, and so is a link (unless `follow`).
 pub fn pin(path: &Path, expected: Option<&Id>, follow: bool) -> Result<Pinned, Trouble> {
+    pin_with(path, expected, follow, 0)
+}
+
+/// `more`: rights that are needed as well.
+fn pin_with(
+    path: &Path,
+    expected: Option<&Id>,
+    follow: bool,
+    more: u32,
+) -> Result<Pinned, Trouble> {
     let flags = FILE_FLAG_BACKUP_SEMANTICS.0
         | if follow {
             0
@@ -331,7 +371,7 @@ pub fn pin(path: &Path, expected: Option<&Id>, follow: bool) -> Result<Pinned, T
             .open(path)
     };
     // Reading the list is what makes the missing permission to delete (4) count.
-    let list = FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0;
+    let list = FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0 | more;
     let file = match attempt(list, 3) {
         // Somebody has already opened it for deleting or renaming. The identity is checked all the same.
         Err(e) if is(&e, ERROR_SHARING_VIOLATION) => attempt(list, 7)?,
@@ -341,7 +381,17 @@ pub fn pin(path: &Path, expected: Option<&Id>, follow: bool) -> Result<Pinned, T
     if !facts.is_dir() || (facts.is_link && !follow) || expected.is_some_and(|id| *id != facts.id) {
         return Err(Trouble::Other(CHANGED.into()));
     }
-    Ok(Pinned { file, facts })
+    Ok(Pinned {
+        file,
+        facts,
+        may_clear: more & FILE_DELETE_CHILD.0 != 0,
+    })
+}
+
+/// Same for a folder in which files are created, some of which may have to be deleted again.
+pub fn pin_for_new(path: &Path, expected: &Id) -> Result<Pinned, Trouble> {
+    pin_with(path, Some(expected), false, FILE_DELETE_CHILD.0)
+        .or_else(|_| pin_target(path, expected))
 }
 
 /// Same for a folder that only receives something, and may not be readable for us.
@@ -351,7 +401,11 @@ pub fn pin_target(path: &Path, expected: &Id) -> Result<Pinned, Trouble> {
             let file = open(path, FILE_READ_ATTRIBUTES.0, FILE_FLAG_OPEN_REPARSE_POINT.0)?;
             let facts = facts_of(&file)?;
             if facts.id == *expected {
-                Ok(Pinned { file, facts })
+                Ok(Pinned {
+                    file,
+                    facts,
+                    may_clear: false,
+                })
             } else {
                 Err(Trouble::Other(CHANGED.into()))
             }
@@ -362,6 +416,27 @@ pub fn pin_target(path: &Path, expected: &Id) -> Result<Pinned, Trouble> {
 
 fn is(e: &std::io::Error, code: WIN32_ERROR) -> bool {
     e.raw_os_error() == Some(code.0 as i32)
+}
+
+/// How long to put up with another program, usually a virus scanner, that has a new file of ours open.
+pub const PATIENCE: Duration = Duration::from_secs(5);
+
+pub fn patiently<T>(work: impl Fn() -> Result<T, Trouble>) -> Result<T, Trouble> {
+    let start = Instant::now();
+    loop {
+        match work() {
+            Err(e) if e.is_in_use() && start.elapsed() < PATIENCE => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Whether another program has the file `path` open in a way that keeps us from having it for ourselves.
+pub fn is_busy(path: &Path) -> bool {
+    let opened = OpenOptions::new().write(true).share_mode(0).open(path);
+    opened.is_err_and(|e| is(&e, ERROR_SHARING_VIOLATION))
 }
 
 pub struct Entry {
@@ -459,6 +534,7 @@ impl Pinned {
                 info.EndOfFile as u64
             },
             modified: info.LastWriteTime as u64,
+            changed: info.ChangeTime as u64,
             is_link: attrs & ATTR_REPARSE_POINT != 0 && info.ReparsePointTag & NAME_SURROGATE != 0,
         };
         Entry { name, facts }
@@ -534,13 +610,25 @@ pub fn delete(path: &Path, id: &Id) -> Step {
 }
 
 /// Deletes the original of a copy, but only as it was when it was copied, and not while anybody is writing to it.
-pub fn delete_unchanged(path: &Path, before: &Facts) -> Step {
+///
+/// The date alone does not prove that: programs put it back after a change. The time of the last change does, unless a
+/// program goes out of its way to set that as well. But it also moves when a virus scanner or somebody else changes nothing
+/// but attributes, rights or names. Then, and where that time is not known, `is_copied` has to compare the contents. Nobody
+/// can write to the file meanwhile. So it has to if it is not `sure` that the copy is still what it was.
+pub fn delete_unchanged(
+    path: &Path,
+    before: &Facts,
+    sure: bool,
+    is_copied: impl FnOnce() -> Result<bool, Trouble>,
+) -> Step {
     let file = OpenOptions::new()
         .access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0)
         .share_mode(1)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
         .open(path)?;
-    if !facts_of(&file)?.is_still(before) {
+    let now = facts_of(&file)?;
+    let untouched = sure && before.changed != 0 && now.changed == before.changed;
+    if !now.is_still(before) || !(untouched || is_copied()?) {
         return Err(Trouble::Other(CHANGED.into()));
     }
     disk::dispose(path, &file)
@@ -578,16 +666,45 @@ fn rename(file: &File, to: &Path, replace: bool) -> windows::core::Result<()> {
 }
 
 fn rename_new(file: &File, to: &Path) -> Step {
-    rename(file, to, false).map_err(|e| match e.into() {
-        // An existing folder of that name is reported as denied access.
-        Trouble::Denied if std::fs::symlink_metadata(to).is_ok() => Trouble::Exists,
-        other => other,
+    once_deleted(to, || {
+        rename(file, to, false).map_err(|e| match e.into() {
+            // An existing folder of that name is reported as denied access.
+            Trouble::Denied if std::fs::symlink_metadata(to).is_ok() => Trouble::Exists,
+            other => other,
+        })
     })
+}
+
+/// While another program is deleting the item `path`, all access is denied, even a look at it. That is over in a moment,
+/// and no matter of rights: those would allow the look. So `work` is tried again then.
+fn once_deleted<T>(path: &Path, work: impl Fn() -> Result<T, Trouble>) -> Result<T, Trouble> {
+    /// Some programs keep such a file open.
+    const LONG: Duration = Duration::from_secs(2);
+    let start = Instant::now();
+    let mut was_gone = false;
+    loop {
+        let result = work();
+        if !matches!(result, Err(Trouble::Denied)) || start.elapsed() > LONG {
+            return result;
+        }
+        match open(path, FILE_READ_ATTRIBUTES.0, FILE_FLAG_OPEN_REPARSE_POINT.0) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // Just now, perhaps.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !was_gone => was_gone = true,
+            _ => return result,
+        }
+    }
 }
 
 /// Opens the file that is to be replaced and makes sure that it is the one the user was asked about, unchanged. Nobody can
 /// write to it as long as it is held. `None` = it is gone.
 fn hold_target(to: &Path, shown: &Facts) -> Result<Option<File>, Trouble> {
+    once_deleted(to, || hold_target_now(to, shown))
+}
+
+fn hold_target_now(to: &Path, shown: &Facts) -> Result<Option<File>, Trouble> {
     let opened = OpenOptions::new()
         .access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0)
         .share_mode(1 | 4)
@@ -598,15 +715,29 @@ fn hold_target(to: &Path, shown: &Facts) -> Result<Option<File>, Trouble> {
         other => other?,
     };
     let now = facts_of(&file)?;
-    if now.is_dir() || !now.is_still(shown) {
+    // The date alone may have been put back after a change.
+    let untouched = shown.changed == 0 || now.changed == shown.changed;
+    if now.is_dir() || !now.is_still(shown) || !untouched {
         Err(Trouble::Exists)
     } else {
         Ok(Some(file))
     }
 }
 
+/// `there` has to be shown to the user because it is no longer as it was `before`. If nothing but the time of the last
+/// change tells so, that may have been a virus scanner, which could go on for ever. So this counts only once per file.
+pub fn asked_again(there: &mut Facts, before: Option<&Facts>) {
+    if before.is_some_and(|before| there.is_still(before)) {
+        there.changed = 0;
+    }
+}
+
 /// Atomically puts `file` in the place of the file at `to`, provided that this is still the one that was shown.
 fn put_over(file: &File, from: &Path, to: &Path, shown: &Facts) -> Step {
+    once_deleted(to, || put_over_now(file, from, to, shown))
+}
+
+fn put_over_now(file: &File, from: &Path, to: &Path, shown: &Facts) -> Step {
     // Two of our own threads must not both find the target unchanged and then replace it one after the other.
     static PLACING: [Mutex<()>; 16] = [const { Mutex::new(()) }; 16];
     let _alone = PLACING[usize::from(shown.id.item.iter().fold(0, |a, b| a ^ b) % 16)].lock();
@@ -745,7 +876,24 @@ pub struct Temporary {
 impl Temporary {
     /// Takes charge of a file just copied to `path`.
     pub fn adopt(path: PathBuf) -> Result<Self, Trouble> {
-        match open_to_place(&path) {
+        let file = patiently(|| Ok(open_to_place(&path)?));
+        Self::with(path, file)
+    }
+
+    /// Same for a file with lent rights, which end when it gets its place. `id`: what was created there.
+    pub fn adopt_lent(path: PathBuf, id: &Id) -> Result<Self, Trouble> {
+        let access = DELETE.0 | WRITE_DAC.0 | FILE_READ_ATTRIBUTES.0 | FILE_WRITE_ATTRIBUTES.0;
+        let file = patiently(|| Ok(open(&path, access, FILE_FLAG_OPEN_REPARSE_POINT.0)?));
+        if let Ok(file) = &file
+            && id_of(file)? != *id
+        {
+            return Err(Trouble::Other(CHANGED.into()));
+        }
+        Self::with(path, file)
+    }
+
+    fn with(path: PathBuf, file: Result<File, Trouble>) -> Result<Self, Trouble> {
+        match file {
             Ok(file) => Ok(Self {
                 path,
                 file,
@@ -753,7 +901,7 @@ impl Temporary {
             }),
             Err(e) => {
                 let _ = std::fs::remove_file(&path);
-                Err(e.into())
+                Err(e)
             }
         }
     }
@@ -769,10 +917,23 @@ impl Temporary {
         Ok(())
     }
 
+    /// Same with `lent` rights. At every moment the file either can be deleted or is complete.
+    pub fn place_lent(mut self, to: &Path, lent: &Lent) -> Step {
+        rename_new(&self.file, to)?;
+        self.placed = true;
+        // If only this fails, its owner may do more with the file than others, which is no reason to make a fuss.
+        let _ = lent.usual.put_on(&self.file);
+        Ok(())
+    }
+
     /// In the place of the file that was shown. `keep_identity`: with its creation time and permissions.
     pub fn place_over(mut self, to: &Path, shown: &Facts, keep_identity: bool) -> Step {
         if keep_identity && !shown.is_link && std::fs::symlink_metadata(to).is_ok() {
-            disk::inherit_identity(&self.path, to)?;
+            // It may be gone by now, and then there is nothing to be handed over.
+            once_deleted(to, || match disk::inherit_identity(&self.path, to) {
+                Err(_) if is_gone(to) => Ok(()),
+                other => other,
+            })?;
         }
         put_over(&self.file, &self.path, to, shown)?;
         self.placed = true;
@@ -952,8 +1113,90 @@ pub fn clean_up(folder: &Path) {
     }
 }
 
-/// Whether files we create in `folder` can be renamed and deleted by us. Otherwise a temporary file could not be got rid of.
-pub fn can_undo_creation(folder: &Path) -> bool {
+/// Where a folder does not even let the creator of a file delete it, an incomplete one could not be removed if this process
+/// came to a sudden end. So its owner gets full rights to it from the first moment until it is complete.
+#[derive(Clone, Debug)]
+pub struct Lent {
+    /// The rights every new file gets in the folder.
+    usual: Arc<StoredRights>,
+    /// Those, and full rights for the owner.
+    more: Arc<StoredRights>,
+}
+
+impl Lent {
+    fn in_folder(folder: &Path) -> Result<Self, Trouble> {
+        // Of this one nothing but the rights is of interest. It is never seen by anybody.
+        let path = folder.join(temporary_name());
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .access_mode(DELETE.0 | READ_CONTROL.0)
+            .open(&path)?;
+        let usual = StoredRights::of(&file);
+        disk::dispose(&path, &file)?;
+        let usual = usual?;
+        let this = Self {
+            more: Arc::new(usual.with_owner()?),
+            usual: Arc::new(usual),
+        };
+        // Not on every server does this have the effect it should. If it has not, the file still goes with its handle.
+        let path = folder.join(temporary_name());
+        let access = DELETE.0 | READ_CONTROL.0 | WRITE_DAC.0;
+        let file = disk::create_with(&path, access, &this.more)?;
+        #[cfg(test)]
+        super::change_tests::created(&path);
+        let allowed = !is_denied(&open(&path, Self::NEEDED, 0));
+        // Some servers make something else of the rights they are given.
+        let given_back = this.usual.put_on(&file).is_ok()
+            && StoredRights::of(&file).is_ok_and(|now| now == *this.usual);
+        disk::dispose(&path, &file)?;
+        if allowed && given_back {
+            Ok(this)
+        } else {
+            Err(Trouble::Denied)
+        }
+    }
+
+    /// All that is done with a file that has these rights.
+    const NEEDED: u32 = DELETE.0
+        | WRITE_DAC.0
+        | FILE_GENERIC_READ.0
+        | FILE_GENERIC_WRITE.0
+        | FILE_WRITE_ATTRIBUTES.0;
+
+    /// Creates the empty file `path`.
+    pub fn create(&self, path: &Path) -> Result<File, Trouble> {
+        let file = disk::create_with(path, DELETE.0 | FILE_READ_ATTRIBUTES.0, &self.more)?;
+        #[cfg(test)]
+        super::change_tests::created(path);
+        Ok(file)
+    }
+}
+
+/// What can be done with an unfinished file in a folder.
+#[derive(Clone, Debug)]
+pub enum Unfinished {
+    /// We may rename and delete it.
+    Removable,
+    /// Only if it is created in this way.
+    WithLentRights(Lent),
+    /// It could not be got rid of, so there must be none under a temporary name.
+    Stuck,
+}
+
+/// Tried out, because rights can be more complicated than one would think.
+pub fn unfinished_in(folder: &Path) -> Unfinished {
+    if can_undo_creation(folder) {
+        return Unfinished::Removable;
+    }
+    match Lent::in_folder(folder) {
+        Ok(lent) => Unfinished::WithLentRights(lent),
+        Err(_) => Unfinished::Stuck,
+    }
+}
+
+/// Whether files we create in `folder` can be renamed and deleted by us.
+fn can_undo_creation(folder: &Path) -> bool {
     let path = folder.join(temporary_name());
     let mut options = OpenOptions::new();
     options
@@ -964,8 +1207,15 @@ pub fn can_undo_creation(folder: &Path) -> bool {
         return false;
     };
     // Whoever creates a file may do anything through that first handle. Its permissions only count for the next one.
-    let allowed = open(&path, DELETE.0 | FILE_READ_ATTRIBUTES.0, 0).is_ok();
+    let allowed = !is_denied(&open(&path, DELETE.0 | FILE_READ_ATTRIBUTES.0, 0));
     disk::dispose(&path, &file).is_ok() && allowed
+}
+
+/// A virus scanner that has the file open for a moment does not count: rights are checked before that.
+fn is_denied(opened: &std::io::Result<File>) -> bool {
+    opened
+        .as_ref()
+        .is_err_and(|e| !is(e, ERROR_SHARING_VIOLATION))
 }
 
 #[cfg(test)]
@@ -1084,12 +1334,21 @@ mod tests {
         assert_eq!(relocate(&a, &fa.id, &b, None), Err(Trouble::Exists));
         fs::write(&b, "changed").unwrap();
         assert_eq!(relocate(&a, &fa.id, &b, Some(&fb)), Err(Trouble::Exists));
-        assert!(delete_unchanged(&b, &fb).is_err() && b.exists());
-        let fb = facts(&b, false).unwrap();
+        assert!(delete_unchanged(&b, &fb, true, || Ok(true)).is_err() && b.exists());
+        // Changed, whatever the date says, if the drive can tell. Not within the same step of the clock.
+        let old = facts(&b, false).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
         disk::set_attributes(&b, 0x21).unwrap();
+        if old.changed != 0 {
+            let asked = relocate(&a, &fa.id, &b, Some(&old));
+            assert_eq!(asked, Err(Trouble::Exists));
+        }
+        let mut fb = facts(&b, false).unwrap();
+        asked_again(&mut fb, Some(&old));
+        assert_eq!(fb.changed, 0);
         // While somebody writes to it, it is left alone.
         let writer = OpenOptions::new().append(true).open(&a).unwrap();
-        assert!(delete_unchanged(&a, &fa).is_err());
+        assert!(delete_unchanged(&a, &fa, true, || Ok(true)).is_err());
         drop(writer);
         relocate(&a, &fa.id, &b, Some(&fb)).unwrap();
         assert_eq!(
@@ -1100,7 +1359,13 @@ mod tests {
             relocate(&b, &fa.id, &b, Some(&fa)).is_err(),
             "replaced itself"
         );
-        delete_unchanged(&b, &fa).unwrap();
+        // Its name, rights or attributes have changed: the contents decide.
+        assert!(delete_unchanged(&b, &fa, true, || Ok(false)).is_err() && b.exists());
+        delete_unchanged(&b, &fa, true, || Ok(true)).unwrap();
+        // Nothing has happened to this one, so nobody needs to read it, if the drive can tell.
+        let c = write(&d.join("c"), "c");
+        let fc = facts(&c, false).unwrap();
+        delete_unchanged(&c, &fc, true, || Ok(fc.changed == 0)).unwrap();
         assert!(names(&d).is_empty());
     }
 

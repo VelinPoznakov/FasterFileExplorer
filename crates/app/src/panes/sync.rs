@@ -43,6 +43,9 @@ pub struct First {
 }
 
 impl First {
+    pub fn is_for(&self, loc: &Location) -> bool {
+        self.loc == *loc
+    }
     /// `None`: not worth it, or not possible without a window.
     pub fn begin(settings: &Settings, loc: &Location) -> Option<Self> {
         loc.folder().filter(|dir| !loader::is_server(dir))?;
@@ -171,6 +174,8 @@ pub fn refresh(ctx: &egui::Context, settings: &Settings, pane: &mut Pane) {
 
 /// Sort, group, filter or visibility rules changed.
 pub fn refresh_view(settings: &Settings, pane: &mut Pane) {
+    // Recognised by where the list is in memory, which a later one may take over before `view_changed` is reached.
+    pane.inner.columns = None;
     if pane.entries.len() > loader::INLINE || pane.inner.job.is_some() {
         pane.inner.pending.view = true;
         return;
@@ -183,6 +188,7 @@ pub fn refresh_view(settings: &Settings, pane: &mut Pane) {
 fn view_changed(pane: &mut Pane, spec: ViewSpec) {
     pane.inner.spec = Some(spec);
     pane.inner.list_chars = None;
+    pane.inner.columns = None;
     pane.selection.retain_visible(&pane.view.order);
     recount(pane);
 }
@@ -216,6 +222,7 @@ pub fn pump(ctx: &egui::Context, app: &mut App, hold: bool) {
             if was_visible && t != active_tab {
                 panes.sizes.forget_requests();
             }
+            p.look_again(t == active_tab, focused);
             p.watch_events();
             if !hold {
                 p.load();
@@ -237,6 +244,21 @@ impl PaneInner {
 fn replace_newest(newest: &mut Option<Snapshot>, s: Snapshot) {
     if let Some(old) = newest.replace(s) {
         drop_entries(old.entries);
+    }
+}
+
+/// Whether a missing folder has come back.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Look {
+    /// Time of the next check.
+    At(Option<Instant>),
+    Running,
+    Found,
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Self::At(None)
     }
 }
 
@@ -296,6 +318,65 @@ impl Pump<'_> {
         {
             inner.pending.relist = true;
         }
+    }
+
+    /// Show a folder that could not be found as soon as it is there: its drive was plugged in again, or a program has
+    /// replaced it.
+    fn look_again(&mut self, visible: bool, window_focused: bool) {
+        const PAUSE: Duration = Duration::from_secs(2);
+        let missing = self.pane.inner.fail.as_ref().is_some_and(|f| {
+            use loader::FailKind::{Disconnected, NotFound};
+            matches!(f.kind, NotFound | Disconnected)
+        });
+        let failed = matches!(self.pane.load, LoadState::Failed(_));
+        if !visible || !missing || !failed {
+            return;
+        }
+        let Some(dir) = self.pane.location().folder().map(Path::to_path_buf) else {
+            return;
+        };
+        match self.pane.inner.look {
+            Look::Running => return,
+            Look::Found => {
+                start_load(self.ctx, self.settings, self.pane);
+                return;
+            }
+            Look::At(None) => self.pane.inner.look = Look::At(Some(Instant::now() + PAUSE)),
+            Look::At(_) => {}
+        }
+        // Not in the background: a sleeping drive or a server far away would be kept busy for nothing.
+        if !window_focused && !self.ctx.input(|i| i.focused) {
+            return;
+        }
+        if let Look::At(Some(at)) = self.pane.inner.look
+            && let Some(left) = at.checked_duration_since(Instant::now())
+            && !window_focused
+        {
+            self.ctx.request_repaint_after(left);
+            return;
+        }
+        self.pane.inner.look = Look::Running;
+        let (tx, id, wake) = (
+            self.tx.clone(),
+            self.pane.id,
+            pane_wake(self.ctx, &self.pane.inner.hidden),
+        );
+        pool::run(move || {
+            let found = fx_fs::list::stat(&dir).is_ok_and(|e| e.is_dir());
+            let then: Then = Box::new(move |_, app| {
+                let pane = nav::find(app, id).filter(|p| p.location().folder() == Some(&dir));
+                // Another attempt may have begun in the meantime.
+                if let Some(pane) = pane.filter(|p| p.inner.look == Look::Running) {
+                    pane.inner.look = if found {
+                        Look::Found
+                    } else {
+                        Look::At(Some(Instant::now() + PAUSE))
+                    };
+                }
+            });
+            let _ = tx.send(then);
+            wake();
+        });
     }
 
     fn watch_events(&mut self) {
@@ -584,7 +665,10 @@ fn apply(
         return;
     };
     let new = |old: u32| map.get(old as usize).copied().filter(|&i| i != merge::GONE);
-    let focus_pos = pane.selection.focus.and_then(|f| pos_of(&pane.view, f));
+    let focus = pane
+        .selection
+        .focus
+        .and_then(|f| Some((pos_of(&pane.view, f)?, pane.selection.contains(f))));
     super::rename::orphan(pane, &map);
     pane.selection.remap(&new);
     let inner = &mut pane.inner;
@@ -606,13 +690,30 @@ fn apply(
     inner.renaming.clear();
     inner.rows.clear();
     drop_entries(std::mem::replace(&mut pane.entries, entries));
-    pane.view = view;
-    // The focused item is gone: its neighbour takes over, so the arrow keys go on from there.
-    if let (None, Some(pos)) = (pane.selection.focus, focus_pos) {
-        let last = pane.view.order.len().saturating_sub(1);
-        pane.selection.focus = pane.view.order.get((pos as usize).min(last)).copied();
+    let before = std::mem::replace(&mut pane.view, view);
+    // The focused item is gone: the next one that is left takes over, so the arrow keys go on from there. It is not selected,
+    // as in Explorer: whoever presses Delete twice must not lose two items.
+    if let (None, Some((pos, selected))) = (pane.selection.focus, focus) {
+        pane.selection.focus = next_left(&before.order, pos as usize, &pane.view.order, new);
+        pane.inner.handed_on = selected;
     }
     super::rename::adopt(pane);
+}
+
+/// Of the items from `pos` on in the old order the first one that is still on display, or else the closest one before it.
+fn next_left(
+    old: &[u32],
+    pos: usize,
+    order: &[u32],
+    new: impl Fn(u32) -> Option<u32>,
+) -> Option<u32> {
+    let mut listed = vec![false; order.iter().max().map_or(0, |&i| i as usize + 1)];
+    for &i in order {
+        listed[i as usize] = true;
+    }
+    let (before, after) = old.split_at(pos.min(old.len()));
+    let mut near = after.iter().chain(before.iter().rev());
+    near.find_map(|&i| new(i).filter(|&i| listed.get(i as usize) == Some(&true)))
 }
 
 /// Let go of a drive so that it can be ejected. If it is still there some seconds later, watching goes on.

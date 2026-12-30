@@ -50,12 +50,15 @@ pub struct UndoStack {
     changes: u64,
 }
 
-/// Items that this request recycles or moves away from where they are.
+/// Items that this request recycles or moves away from where they are. Also those in the Trash of a Mac: once that has been
+/// emptied, something else can get the same name there.
 pub fn at_risk(request: &OpRequest) -> Vec<PathBuf> {
     let mut out = Vec::new();
     visit(request, &mut |step| match step {
         OpRequest::Delete { paths, .. } => out.extend(paths.iter().cloned()),
         OpRequest::MoveExact { pairs } => out.extend(pairs.iter().map(|(from, _)| from.clone())),
+        #[cfg(not(windows))]
+        OpRequest::Restore { items } => out.extend(items.iter().map(|(from, _)| from.clone())),
         _ => {}
     });
     out
@@ -393,10 +396,10 @@ fn push_bounded(stack: &mut Vec<UndoEntry>, entry: UndoEntry) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::Rng;
+    use crate::testutil::{self, Rng};
 
     fn p(s: &str) -> PathBuf {
-        Path::new(r"C:\t").join(s)
+        testutil::path(&format!(r"C:\t\{s}"))
     }
     fn outcome(records: Vec<OpRecord>) -> OpOutcome {
         OpOutcome {
@@ -792,6 +795,16 @@ mod tests {
         assert_eq!(stack.undo_label(), Some("Rename"));
     }
 
+    /// Unlike on Windows, names in the Trash are used again.
+    #[cfg(not(windows))]
+    #[test]
+    fn what_is_restored_is_looked_at_first() {
+        let restore = OpRequest::Restore {
+            items: vec![(p("trash/a"), p("a"))],
+        };
+        assert_eq!(at_risk(&restore), [p("trash/a")]);
+    }
+
     #[test]
     fn ids_tell_equal_labels_apart() {
         let mut stack = UndoStack::default();
@@ -820,5 +833,18 @@ mod tests {
         }
         assert_eq!(stack.undo.len(), MAX_ENTRIES);
         assert_eq!(stack.undo[0].label, "150");
+    }
+
+    /// Two items of one name, of which the second has replaced the first: what is there now belongs to neither place.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn letters_with_marks_are_the_same_however_they_are_stored() {
+        let (one, two) = ("dst/\u{439}", "dst/\u{438}\u{306}");
+        let both = outcome(vec![moved("one", one, false), moved("two", two, true)]);
+        assert_eq!(invert(&both), None);
+        let mut stack = UndoStack::default();
+        stack.push("Move".into(), &outcome(vec![moved("one", one, false)]));
+        stack.push("Move".into(), &outcome(vec![moved("two", two, true)]));
+        assert!(stack.undo.iter().all(|e| e.barrier));
     }
 }

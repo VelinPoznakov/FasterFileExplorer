@@ -491,14 +491,23 @@ mod tests {
             let file = fs::File::options().write(true).open(path).unwrap();
             file.set_modified(time).unwrap();
         };
-        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
         let (file, inside) = (at("f"), at("d/f"));
-        save(&file, "one", now);
-        save(&inside, "one", now);
-        save(&at("empty"), "", now);
-        save(&at("old"), "one", now - 60);
         let paths = vec![file.clone(), at("d"), at("empty"), at("old")];
-        let before = collect(paths.clone());
+        let (now, before) = loop {
+            let begin = std::time::UNIX_EPOCH.elapsed().unwrap();
+            let now = begin.as_secs();
+            save(&file, "one", now);
+            save(&inside, "one", now);
+            save(&at("empty"), "", now);
+            save(&at("old"), "one", now - 60);
+            let before = collect(paths.clone());
+            // On a computer that is busy with something else, these times may not be recent any more.
+            if std::time::UNIX_EPOCH.elapsed().unwrap() - begin
+                < std::time::Duration::from_millis(500)
+            {
+                break (now, before);
+            }
+        };
         save(&file, "two", now);
         save(&inside, "two", now);
         // Not asked at once, so the time looks good by then.

@@ -11,13 +11,13 @@ use windows::Win32::Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LockFileEx};
 /// Never changes over to the cache, and does so after the first piece.
 const DIRECT: Patience = Patience {
     too_slow: 0.0,
-    after: Duration::ZERO,
+    behind: Duration::ZERO,
     or_system: false,
     cut: None,
 };
 const CHANGING: Patience = Patience {
     too_slow: f64::INFINITY,
-    after: Duration::ZERO,
+    behind: Duration::ZERO,
     or_system: false,
     cut: None,
 };
@@ -65,7 +65,7 @@ fn attempt(from: &Path, to: &Path, patience: Patience, cancel_after: Option<Dura
         crew.run(
             1,
             || once.lock().take(),
-            |()| *result.lock() = copy_by(from, to, &crew, patience),
+            |()| *result.lock() = copy_by(from, to, false, &crew, patience),
         );
     });
     *SLOW.lock() = None;
@@ -74,6 +74,24 @@ fn attempt(from: &Path, to: &Path, patience: Patience, cancel_after: Option<Dura
         counted: progress.lock().done,
         taken: cancelled.into_inner().elapsed(),
     }
+}
+
+/// For files that are certainly suited.
+fn attempt_suited(
+    from: &Path,
+    to: &Path,
+    patience: Patience,
+    cancel_after: Option<Duration>,
+) -> Tried {
+    let mut tried = attempt(from, to, patience, cancel_after);
+    // A virus scanner that has one of them open for a moment makes it a case for the system.
+    for _ in 0..5 {
+        if tried.result == Ok(false) {
+            std::thread::sleep(Duration::from_millis(100));
+            tried = attempt(from, to, patience, cancel_after);
+        }
+    }
+    tried
 }
 
 /// No two pieces are alike, so nothing can arrive at the wrong place unnoticed.
@@ -93,7 +111,13 @@ fn noise(len: usize) -> Vec<u8> {
 fn suited() -> bool {
     let (_t, d) = temp();
     fs::write(d.join("x"), "x").unwrap();
-    let suited = Source::open(&d.join("x")).is_ok() && !missing(SPARSE | STREAMS);
+    // Not to be skipped only because a virus scanner has the file open for a moment.
+    let opens = || Source::open(&d.join("x")).is_ok();
+    let later = |_| {
+        std::thread::sleep(Duration::from_millis(50));
+        opens()
+    };
+    let suited = !missing(SPARSE | STREAMS) && (opens() || (0..5).any(later));
     if !suited {
         println!("not tested: this drive is not used for the fast way");
     }
@@ -115,7 +139,7 @@ fn contents_arrive_whatever_the_size() {
         let data = noise(size);
         fs::write(&from, &data).unwrap();
         for patience in [DIRECT, CHANGING] {
-            let tried = attempt(&from, &to, patience, None);
+            let tried = attempt_suited(&from, &to, patience, None);
             assert_eq!(tried.result, Ok(true), "{size}");
             assert_eq!(tried.counted, size as u64);
             assert!(fs::read(&to).unwrap() == data, "{size} bytes differ");
@@ -146,7 +170,7 @@ fn a_piece_that_arrives_in_part_is_never_taken_for_complete() {
             assert_eq!(tried.counted, 0);
             assert!(!to.exists());
             // Read in part: the rest is read from the right place.
-            let tried = attempt(&from, &to, cut(false), None);
+            let tried = attempt_suited(&from, &to, cut(false), None);
             assert_eq!(tried.result, Ok(true), "{at}");
             assert!(fs::read(&to).unwrap() == data, "differs at {at}");
             fs::remove_file(&to).unwrap();
@@ -191,9 +215,12 @@ fn everything_else_is_as_the_system_copies_it() {
             let (ours, theirs) = (name("ours"), name("theirs"));
             let start = std::time::SystemTime::now() - Duration::from_secs(1);
             let stop = std::sync::atomic::AtomicI32::new(0);
-            disk::copy_new(&from, &theirs, &stop, None, std::ptr::null_mut()).unwrap();
+            disk::copy_to(&from, &theirs, false, &stop, None, std::ptr::null_mut()).unwrap();
             for patience in [DIRECT, CHANGING] {
-                assert_eq!(attempt(&from, &ours, patience, None).result, Ok(true));
+                assert_eq!(
+                    attempt_suited(&from, &ours, patience, None).result,
+                    Ok(true)
+                );
                 let look = |path: &Path| {
                     let m = fs::metadata(path).unwrap();
                     let created_now = m.created().unwrap() > start;
@@ -290,11 +317,15 @@ fn a_full_drive_is_noticed_before_the_start() {
     let _alone = ALONE.lock();
     let (_t, d) = temp();
     let size = disk::Volume::of(&d).free + (1 << 40);
-    let result = Target::create(&d.join("to"), size).err();
-    assert!(
-        matches!(result, Some(Stop::Trouble(Trouble::Full))),
-        "{result:?}"
-    );
+    soon(|| {
+        // Another test may just have found the drive too slow.
+        *SLOW.lock() = None;
+        match Target::create(&d.join("to"), false, size) {
+            Err(Stop::Trouble(Trouble::Full)) => Ok(()),
+            Err(other) => Err(other),
+            Ok(_) => panic!("there is no space for that"),
+        }
+    });
     assert!(names(&d).is_empty());
 }
 
@@ -312,14 +343,18 @@ fn a_source_that_shrinks_or_grows_is_not_taken_for_complete() {
         let control = Arc::new(OpControl::default());
         let shared = Shared::new(Arc::default(), control, quiet());
         let crew = Crew::new(&shared, 0, true);
-        let mut source = Source::open(&from).unwrap();
+        let mut source = soon(|| Source::open(&from));
         // Nobody could do that with the handle it comes with; the check has to work all the same.
         source.file = OpenOptions::new()
             .read(true)
             .custom_flags(FILE_FLAG_OVERLAPPED.0)
             .open(&from)
             .unwrap();
-        let target = Target::create(&to, source.size).unwrap();
+        let target = soon(|| {
+            // A busy drive may count as too slow for a while.
+            *SLOW.lock() = None;
+            Target::create(&to, false, source.size)
+        });
         let writer = OpenOptions::new().write(true).open(&from).unwrap();
         writer.set_len((size as i64 + change) as u64).unwrap();
         let counted = AtomicU64::new(0);
@@ -343,7 +378,7 @@ fn nobody_writes_to_the_source_meanwhile() {
     let (from, to) = (d.join("from"), d.join("to"));
     fs::write(&from, noise(PIECE + 5)).unwrap();
     let write = || OpenOptions::new().write(true).open(&from);
-    let source = Source::open(&from).unwrap();
+    let source = soon(|| Source::open(&from));
     assert!(write().is_err());
     // Reading does not disturb.
     assert!(fs::File::open(&from).is_ok());
@@ -353,7 +388,7 @@ fn nobody_writes_to_the_source_meanwhile() {
     assert_eq!(attempt(&from, &to, DIRECT, None).result, Ok(false));
     assert!(!to.exists());
     drop(writer);
-    assert_eq!(attempt(&from, &to, DIRECT, None).result, Ok(true));
+    assert_eq!(attempt_suited(&from, &to, DIRECT, None).result, Ok(true));
 }
 
 #[test]
@@ -367,7 +402,7 @@ fn cancelling_is_quick_and_leaves_nothing() {
     fs::File::create(&from).unwrap().set_len(3 << 30).unwrap();
     for patience in [DIRECT, CHANGING] {
         for after in [0, 5, 40] {
-            let tried = attempt(&from, &to, patience, Some(Duration::from_millis(after)));
+            let tried = attempt_suited(&from, &to, patience, Some(Duration::from_millis(after)));
             assert_eq!(tried.result, Err(Trouble::Cancelled));
             assert_eq!((tried.counted, names(&d)), (0, vec!["from".to_owned()]));
             println!("stopped after {:?}", tried.taken);
@@ -375,6 +410,28 @@ fn cancelling_is_quick_and_leaves_nothing() {
             assert!(tried.taken < Duration::from_secs(5), "{:?}", tried.taken);
         }
     }
+}
+
+/// A virus scanner may have a file open for a moment.
+fn soon<T>(mut open: impl FnMut() -> Result<T, Stop>) -> T {
+    let start = Instant::now();
+    loop {
+        match open() {
+            Ok(done) => return done,
+            Err(e) => assert!(start.elapsed() < Duration::from_secs(10), "{e:?}"),
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn defer(last: impl FnMut()) -> impl Drop {
+    struct Defer<F: FnMut()>(F);
+    impl<F: FnMut()> Drop for Defer<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+    Defer(last)
 }
 
 #[test]
@@ -390,11 +447,16 @@ fn pausing_stops_the_work_and_loses_nothing() {
     let control = Arc::new(OpControl::default());
     let shared = Shared::new(Arc::default(), control.clone(), quiet());
     let crew = Crew::new(&shared, 0, true);
-    let source = Source::open(&from).unwrap();
-    let target = Target::create(&to, source.size).unwrap();
+    let source = soon(|| Source::open(&from));
+    let target = soon(|| {
+        *SLOW.lock() = None;
+        Target::create(&to, false, source.size)
+    });
     let counted = AtomicU64::new(0);
     control.set_paused(true);
     std::thread::scope(|scope| {
+        // If something is wrong, the threads must not be waited for while they are paused.
+        let _go_on = defer(|| control.set_paused(false));
         let work = scope.spawn(|| Line::new(&source, &target, &crew, &counted, DIRECT).run());
         std::thread::sleep(Duration::from_millis(150));
         assert_eq!(counted.load(Ordering::Relaxed), 0);
@@ -405,10 +467,12 @@ fn pausing_stops_the_work_and_loses_nothing() {
             std::thread::yield_now();
         }
         control.set_paused(true);
-        std::thread::sleep(Duration::from_millis(200));
+        // What is under way is still finished, one piece per thread at most, however long the drive takes.
+        std::thread::sleep(Duration::from_millis(5));
         let before = counted.load(Ordering::Relaxed);
-        std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(counted.load(Ordering::Relaxed), before);
+        std::thread::sleep(Duration::from_millis(300));
+        let more = counted.load(Ordering::Relaxed) - before;
+        assert!(more <= (PIECE * THREADS) as u64, "{more}");
         control.set_paused(false);
         assert!(work.join().unwrap().is_ok());
     });
@@ -445,7 +509,7 @@ fn a_piece_that_cannot_be_read_leaves_the_file_to_the_system() {
         assert_eq!(names(&d), ["from"]);
     }
     drop(other);
-    assert_eq!(attempt(&from, &to, DIRECT, None).result, Ok(true));
+    assert_eq!(attempt_suited(&from, &to, DIRECT, None).result, Ok(true));
 }
 
 /// Encrypting a file would create a key for the user, so only the decision is tested.
@@ -467,6 +531,30 @@ fn encrypted_and_other_special_files_do_not_count_as_plain() {
 }
 
 #[test]
+fn a_stutter_does_not_make_a_drive_slow() {
+    let begin = Instant::now();
+    // Pieces, one after the other, which take these times in milliseconds: the number of those written before the end.
+    let written = |times: &mut dyn Iterator<Item = f64>| {
+        let mut pace = Pace::new();
+        pace.last = begin;
+        let mut start = begin;
+        times
+            .take_while(|ms| {
+                let end = start + Duration::from_secs_f64(ms / 1e3);
+                !pace.is_slow(PIECE, std::mem::replace(&mut start, end), end, &PATIENCE)
+            })
+            .count()
+    };
+    // 5 GB/s with a pause of 60 ms after every 400 MB, as when the drive still has something else to write.
+    let mut stutters = (1..=1000).map(|i| if i % 100 == 0 { 60.0 } else { 0.8 });
+    assert_eq!(written(&mut stutters), 1000);
+    // 1 GB/s from the beginning, and after the quick memory of the drive is full.
+    assert!(written(&mut std::iter::repeat(4.0)) < 20);
+    let full = written(&mut (0..5000).map(|i| if i < 1000 { 0.8 } else { 4.0 }));
+    assert!((1000..1150).contains(&full), "{full}");
+}
+
+#[test]
 fn a_slow_drive_gets_a_rest() {
     if !suited() {
         return;
@@ -478,18 +566,34 @@ fn a_slow_drive_gets_a_rest() {
     *SLOW.lock() = None;
     let shared = Shared::new(Arc::default(), Arc::default(), quiet());
     let crew = Crew::new(&shared, 0, true);
-    assert_eq!(copy_by(&from, &d.join("1"), &crew, CHANGING), Ok(true));
-    assert_eq!(copy_by(&from, &d.join("2"), &crew, DIRECT), Ok(false));
+    // A virus scanner may have the source open for a moment.
+    let sooner_or_later = |to: &str, patience| {
+        (0..20).any(|_| {
+            *SLOW.lock() = None;
+            let done = copy_by(&from, &d.join(to), false, &crew, patience) == Ok(true);
+            if !done {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            done
+        })
+    };
+    assert!(sooner_or_later("1", CHANGING));
+    assert_eq!(
+        copy_by(&from, &d.join("2"), false, &crew, DIRECT),
+        Ok(false)
+    );
     assert!(!d.join("2").exists());
-    *SLOW.lock() = None;
-    assert_eq!(copy_by(&from, &d.join("2"), &crew, DIRECT), Ok(true));
+    assert!(sooner_or_later("2", DIRECT));
     // Found out soon enough, the file goes back to the system.
     fs::write(&from, noise(PIECE * THREADS * 8)).unwrap();
     let or_system = Patience {
         or_system: true,
         ..CHANGING
     };
-    assert_eq!(copy_by(&from, &d.join("3"), &crew, or_system), Ok(false));
+    assert_eq!(
+        copy_by(&from, &d.join("3"), false, &crew, or_system),
+        Ok(false)
+    );
     assert!(!d.join("3").exists());
     *SLOW.lock() = None;
 }
@@ -505,7 +609,7 @@ fn files_that_have_to_be_read_from_the_drive_are_recognised() {
     disk::flush(&from).unwrap();
     let shared = Shared::new(Arc::default(), Arc::default(), quiet());
     let crew = Crew::new(&shared, 0, true);
-    let cached = || Source::open(&from).unwrap().is_cached(&crew).unwrap();
+    let cached = || soon(|| Source::open(&from)).is_cached(&crew).unwrap();
     fs::read(&from).unwrap();
     // On a busy processor it may go unnoticed, but not every time.
     let noticed = (0..50).any(|_| {
@@ -571,9 +675,17 @@ fn large_speed() {
             let start = Instant::now();
             // Each round finds out for itself how fast the drive is.
             *SLOW.lock() = None;
-            let done = ours == 1 && copy(&from, &temporary, &crew).unwrap();
+            let done = ours == 1 && copy(&from, &temporary, false, &crew).unwrap();
             if !done {
-                disk::copy_new(&from, &temporary, &crew.stop, None, std::ptr::null_mut()).unwrap();
+                disk::copy_to(
+                    &from,
+                    &temporary,
+                    false,
+                    &crew.stop,
+                    None,
+                    std::ptr::null_mut(),
+                )
+                .unwrap();
             }
             disk::rename_new(&temporary, &to).unwrap();
             let complete = start.elapsed();

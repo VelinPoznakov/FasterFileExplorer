@@ -159,11 +159,14 @@ fn keyboard_navigation() {
     t.key(Key::ArrowDown, SHIFT);
     t.key(Key::ArrowDown, SHIFT);
     assert_eq!(t.selected(), ["file 001", "file 002", "file 003"]);
-    t.key(Key::ArrowDown, CTRL);
-    assert_eq!(t.focus().unwrap(), "file 004");
-    assert_eq!(t.selected().len(), 3);
-    t.key(Key::Space, CTRL);
-    assert_eq!(t.selected().len(), 4);
+    // With Command the arrow opens, as in the Finder.
+    if !cfg!(target_os = "macos") {
+        t.key(Key::ArrowDown, CTRL);
+        assert_eq!(t.focus().unwrap(), "file 004");
+        assert_eq!(t.selected().len(), 3);
+        t.key(Key::Space, CTRL);
+        assert_eq!(t.selected().len(), 4);
+    }
     t.key(Key::End, NONE);
     t.steps(2);
     assert_eq!(t.selected(), ["file 199"]);
@@ -262,17 +265,20 @@ fn filter() {
     let mut t = T::open(dir.path());
     t.click("photo.jpg", NONE);
     t.act(Action::SetFilter("REP".into()));
-    assert_eq!(t.names(), ["Report 2.doc", "report.txt"]);
+    // At once, unless the folder happens to be read again at this moment.
+    t.wait("filter", |a| {
+        names(a.pane()) == ["Report 2.doc", "report.txt"]
+    });
     assert!(
         t.selected().is_empty(),
         "items that are filtered out are not selected"
     );
     t.act(Action::SetFilter("*.jpg".into()));
-    assert_eq!(t.names(), ["photo.jpg"]);
+    t.wait("pattern", |a| names(a.pane()) == ["photo.jpg"]);
     t.act(Action::SetFilter("nothing".into()));
-    assert!(t.names().is_empty());
+    t.wait("nothing", |a| names(a.pane()).is_empty());
     t.act(Action::SetFilter(String::new()));
-    assert_eq!(t.names().len(), 3);
+    t.wait("everything", |a| names(a.pane()).len() == 3);
 }
 
 #[test]
@@ -426,6 +432,7 @@ fn scrolls_with_the_wheel_and_keeps_its_place() {
     assert!((t.rect(&top).top() - before).abs() < 1.5);
 }
 
+#[cfg(windows)]
 #[test]
 fn the_entry_in_the_menu_of_windows_explorer_is_off_until_wanted() {
     use fx_shell::register::Entry;
@@ -466,7 +473,7 @@ fn the_keyboard_opens_menus_at_the_selected_item() {
     let row = t.rect("b");
     t.key(Key::Menu, Modifiers::NONE);
     t.steps(3);
-    let menu = t.h.get_by_label("Open with...").rect();
+    let menu = t.h.get_by_label("Copy as path").rect();
     assert!(
         menu.top() > row.top() && menu.left() < row.left() + 100.0,
         "{menu:?}"
@@ -483,4 +490,57 @@ fn escape_in_the_list_ends_the_filter() {
     t.key(Key::Escape, Modifiers::NONE);
     t.steps(3);
     assert_eq!(t.names(), ["apple", "banana"]);
+}
+
+#[test]
+fn every_column_of_the_list_view_is_as_wide_as_its_own_names() {
+    let long = "a name that needs far more room than all the others";
+    let dir = numbered(60, |i| match i {
+        59 => format!("{i:02} {long}"),
+        _ => format!("{i:02}"),
+    });
+    let mut t = T::open(dir.path());
+    t.act(Action::SetViewMode(ViewMode::List));
+    t.steps(2);
+    let last = format!("59 {long}");
+    let first = t.rect("00").width();
+    // Into view, all of it.
+    t.click("00", NONE);
+    t.key(Key::End, NONE);
+    t.steps(3);
+    let wide = t.rect(&last);
+    assert!(
+        first <= 150.0 && wide.width() > 300.0 && wide.right() <= 1000.0,
+        "{first} {wide:?}"
+    );
+    // Without gaps, and every item is where it is drawn.
+    let right = wide.right() - 20.0;
+    t.act(Action::SelectNone);
+    assert!(t.selected().is_empty());
+    t.steps(25);
+    t.click_at(pos2(right, wide.center().y), PointerButton::Primary, NONE);
+    assert_eq!(t.selected(), std::slice::from_ref(&last));
+    t.key(Key::ArrowLeft, NONE);
+    let before = t.selected();
+    let to = t.rect(&before[0]);
+    assert_eq!((to.right(), to.top()), (wide.left(), wide.top()));
+    t.key(Key::ArrowRight, NONE);
+    assert_eq!(t.selected(), [last]);
+}
+
+#[test]
+fn a_missing_folder_is_shown_when_it_comes_back() {
+    let dir = folder(&["a"]);
+    let missing = dir.path().join("stick");
+    let mut t = T::open(dir.path());
+    t.act(Action::Navigate(loc(missing.clone())));
+    t.wait("failure", |a| matches!(a.pane().load, LoadState::Failed(_)));
+    std::fs::create_dir(&missing).unwrap();
+    std::fs::write(missing.join("inside"), "").unwrap();
+    t.wait("the folder", |a| a.pane().load == LoadState::Ready);
+    t.ready();
+    assert_eq!(t.names(), ["inside"]);
+    // From then on it is watched like any other.
+    std::fs::write(missing.join("later"), "").unwrap();
+    t.wait("the new file", |a| a.pane().view.order.len() == 2);
 }

@@ -61,7 +61,19 @@ pub type Sink<'a> = &'a mut dyn FnMut(&[u8]) -> io::Result<()>;
 
 pub trait Fetch: Send + Sync {
     /// Pass the content to `sink`, but never more than `max` bytes. Returns the length.
-    fn get(&self, url: &str, max: u64, sink: Sink, cancel: &CancelToken) -> Result<u64, Error>;
+    fn get(&self, url: &str, max: u64, sink: Sink, cancel: &CancelToken) -> Result<u64, Error> {
+        self.get_rest(url, 0, max, sink, cancel)
+    }
+
+    /// The same for what follows the first `have` bytes, which count for `max` and the length.
+    fn get_rest(
+        &self,
+        url: &str,
+        have: u64,
+        max: u64,
+        sink: Sink,
+        cancel: &CancelToken,
+    ) -> Result<u64, Error>;
 }
 
 #[derive(Default)]
@@ -145,7 +157,7 @@ struct Answer {
 }
 
 impl Answer {
-    fn of(session: &Handle, target: &Target) -> Result<Self, Error> {
+    fn of(session: &Handle, target: &Target, have: u64) -> Result<Self, Error> {
         // SAFETY: all strings live until the calls have returned; the parents outlive the children.
         unsafe {
             let connection = Handle::new(WinHttpConnect(
@@ -176,7 +188,9 @@ impl Answer {
                     | WINHTTP_DISABLE_AUTHENTICATION
                     | WINHTTP_DISABLE_KEEP_ALIVE,
             )?;
-            WinHttpSendRequest(request.0, None, None, 0, 0, 0)?;
+            let range: Vec<u16> = format!("Range: bytes={have}-").encode_utf16().collect();
+            let headers = (have > 0).then_some(&range[..]);
+            WinHttpSendRequest(request.0, headers, None, 0, 0, 0)?;
             WinHttpReceiveResponse(request.0, std::ptr::null_mut())?;
             Ok(Self {
                 request,
@@ -236,7 +250,14 @@ impl Answer {
 }
 
 impl Fetch for WinHttp {
-    fn get(&self, url: &str, max: u64, sink: Sink, cancel: &CancelToken) -> Result<u64, Error> {
+    fn get_rest(
+        &self,
+        url: &str,
+        have: u64,
+        max: u64,
+        sink: Sink,
+        cancel: &CancelToken,
+    ) -> Result<u64, Error> {
         let start = Instant::now();
         let limit = if max <= crate::manifest::MAX_ENVELOPE {
             LIMIT_SMALL
@@ -279,9 +300,18 @@ impl Fetch for WinHttp {
             let target = self.target(&address, hosts)?;
             // Only downloads are kept elsewhere; the update information is not.
             let may_redirect = target.host != "velinpoznakov.github.io";
-            let answer = Answer::of(&session, &target)?;
-            match answer.status()? {
-                200 => {}
+            let answer = Answer::of(&session, &target, have)?;
+            // Where the answer begins. A server may always send everything.
+            let mut total = match answer.status()? {
+                200 => 0,
+                206 if have > 0 => {
+                    let range = answer.header(WINHTTP_QUERY_CONTENT_RANGE);
+                    let begin = format!("bytes {have}-");
+                    if !range.is_some_and(|r| r.starts_with(&begin)) {
+                        return Err(Error::Status(206));
+                    }
+                    have
+                }
                 301 | 302 | 303 | 307 | 308 if may_redirect => {
                     let next = answer.header(WINHTTP_QUERY_LOCATION);
                     address = next.ok_or(Error::Address)?;
@@ -289,14 +319,14 @@ impl Fetch for WinHttp {
                     continue;
                 }
                 code => return Err(Error::Status(code)),
-            }
+            };
             let announced = answer
                 .header(WINHTTP_QUERY_CONTENT_LENGTH)
-                .and_then(|n| n.trim().parse::<u64>().ok());
+                .and_then(|n| n.trim().parse::<u64>().ok())
+                .map(|n| n.saturating_add(total));
             if announced.is_some_and(|n| n > max) {
                 return Err(Error::TooLarge);
             }
-            let mut total = 0u64;
             let mut buffer = vec![0u8; 64 * 1024];
             loop {
                 go_on()?;
@@ -308,7 +338,10 @@ impl Fetch for WinHttp {
                 if total > max {
                     return Err(Error::TooLarge);
                 }
-                sink(&buffer[..n]).map_err(Error::Sink)?;
+                let new = total.saturating_sub(have).min(n as u64) as usize;
+                if new > 0 {
+                    sink(&buffer[n - new..n]).map_err(Error::Sink)?;
+                }
             }
             // WinHTTP reports a connection that ends early as a success.
             if announced.is_some_and(|n| n != total) {
@@ -371,6 +404,38 @@ mod tests {
         assert!(matches!(get(&server, "/a", 99_999), Err(Error::TooLarge)));
         assert!(matches!(get(&server, "/b", 99_999), Err(Error::TooLarge)));
         assert_eq!(get(&server, "/b", 100_000).unwrap().len(), 100_000);
+    }
+
+    #[test]
+    fn the_rest_of_a_file() {
+        let head = "Content-Range: bytes 3-9/10\r\n";
+        let server = Server::start(vec![
+            ("/a", 200, "ranges".into(), (0..10).collect()),
+            ("/all", 200, String::new(), (0..10).collect()),
+            ("/wrong", 206, head.into(), (3..10).collect()),
+            ("/none", 206, String::new(), (4..10).collect()),
+        ]);
+        let rest = |path, have, max| {
+            let mut out = Vec::new();
+            let mut sink = |bytes: &[u8]| {
+                out.extend_from_slice(bytes);
+                Ok(())
+            };
+            let url = server.url(path);
+            let n = server
+                .client()
+                .get_rest(&url, have, max, &mut sink, &CancelToken::new());
+            n.map(|n| (n, out))
+        };
+        for path in ["/a", "/all"] {
+            assert_eq!(rest(path, 4, 10).unwrap(), (10, (4..10).collect()));
+            assert!(matches!(rest(path, 4, 9), Err(Error::TooLarge)));
+        }
+        // A part that was not asked for.
+        for (path, have) in [("/wrong", 4), ("/none", 4), ("/wrong", 0)] {
+            assert!(matches!(rest(path, have, 10), Err(Error::Status(206))));
+        }
+        assert_eq!(rest("/wrong", 3, 10).unwrap(), (10, (3..10).collect()));
     }
 
     #[test]

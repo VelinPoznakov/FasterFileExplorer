@@ -36,7 +36,7 @@ pub enum Action {
     /// Paste into the current folder.
     Paste,
     PasteShortcut,
-    /// Quoted full paths, one per line.
+    /// Full paths, one per line, on Windows in quotes.
     CopyPath,
     CopyTo(PathBuf),
     MoveTo(PathBuf),

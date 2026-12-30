@@ -187,6 +187,11 @@ fn synthetic(count: usize) -> Vec<Entry> {
 fn with_entries(count: usize) -> (T, tempfile::TempDir) {
     let dir = folder(&["a"]);
     let mut t = T::open(dir.path());
+    if cfg!(target_os = "macos") {
+        // The system reports late how the folder was made, which would bring back its real content.
+        let begin = Instant::now();
+        t.wait("quiet", |_| begin.elapsed().as_millis() > 1000);
+    }
     let before = IN_USE.load(Relaxed);
     let begin = Instant::now();
     t.app.pane_mut().entries = Arc::new(synthetic(count));
@@ -315,7 +320,8 @@ fn hundred_thousand_items() {
     );
 }
 
-/// From the navigation to painted rows, with files that really exist.
+/// From the navigation to painted rows, with files that really exist. `LIST_VIEW` shows them in the List view, whose columns
+/// are as wide as their names.
 #[test]
 #[ignore = "measurement"]
 fn real_folders() {
@@ -323,6 +329,9 @@ fn real_folders() {
         let dir = numbered(count, |i| format!("file {i}.txt"));
         let home = tempfile::tempdir().unwrap();
         let mut t = T::open(home.path());
+        if std::env::var_os("LIST_VIEW").is_some() {
+            t.app.settings.default_view.mode = ViewMode::List;
+        }
         t.steps(3);
         let mut best = (Duration::MAX, Duration::MAX, Duration::MAX);
         for _ in 0..5 {

@@ -2,3 +2,7 @@
 *.ico binary
 *.png binary
 *.webp binary
+*.dxbc binary
+*.mp4 binary
+*.webm binary
+*.m2ts binary

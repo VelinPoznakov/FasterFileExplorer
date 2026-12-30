@@ -2,6 +2,9 @@
 //! volume), `removing` (permanent deletion) and `exact` (rename, restore, undo). Windows' engine (IFileOperation) is only
 //! asked for what belongs to it: the Recycle Bin, registered folders such as Documents, and items that need
 //! administrator rights.
+#[cfg(test)]
+mod change_tests;
+mod clock;
 mod copying;
 mod crew;
 mod disk;
@@ -18,6 +21,7 @@ mod names;
 mod removing;
 #[cfg(test)]
 mod safety_tests;
+mod same;
 mod sink;
 #[cfg(test)]
 mod speed_tests;
@@ -33,6 +37,7 @@ use crate::util::{
 use copying::{Copying, Item, Taken};
 use crossbeam_channel::bounded;
 use fx_core::entry::{ATTR_DIRECTORY, ATTR_REPARSE_POINT};
+use fx_core::i18n::trf;
 use fx_core::ops::{
     OpControl, OpError, OpHandle, OpOutcome, OpProgress, OpRecord, OpRequest, Wake,
 };
@@ -129,6 +134,8 @@ struct Engine {
     other_volume: bool,
     /// Treat the destination as a file system without named streams (for tests).
     no_streams: bool,
+    /// Treat the destination as a file system of which nobody knows in which order it writes (for tests).
+    no_order: bool,
     guard: OnceCell<Guard>,
     items: RefCell<Items>,
     /// Only entered when Windows' engine is needed. Last, because COM objects must be gone before it is left.
@@ -176,6 +183,7 @@ impl Engine {
             hwnd,
             other_volume,
             no_streams: false,
+            no_order: false,
             guard: OnceCell::new(),
             items: RefCell::default(),
             com: OnceCell::new(),
@@ -810,6 +818,7 @@ fn create_shortcut(target: &Path, item: &IShellItem, dest_dir: &Path) -> Result<
         Some(name) => name.to_string_lossy().into_owned(),
         None => target.to_string_lossy().replace(['\\', ':', '/'], ""),
     };
+    let name = trf("{name} - Shortcut", &[("name", &name)]);
     // Reserve the name first: saving a link would overwrite an existing file.
     let mut number = 1;
     let path = loop {
@@ -818,7 +827,7 @@ fn create_shortcut(target: &Path, item: &IShellItem, dest_dir: &Path) -> Result<
         } else {
             format!(" ({number})")
         };
-        let path = dest_dir.join(format!("{name} - Shortcut{suffix}.lnk"));
+        let path = dest_dir.join(format!("{name}{suffix}.lnk"));
         match std::fs::File::create_new(disk_path(&path)) {
             Ok(_) => break path,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && number < 10_000 => {

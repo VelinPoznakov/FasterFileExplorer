@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Short operations finish before anything would be worth showing.
-const DELAY: Duration = Duration::from_millis(500);
+pub const DELAY: Duration = Duration::from_millis(500);
 const SAMPLE: Duration = Duration::from_millis(400);
 
 /// Smoothed speed of one operation.

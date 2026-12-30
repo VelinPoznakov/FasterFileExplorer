@@ -4,32 +4,44 @@ Order: errors first, then slow spots, then macOS. Nothing with a known way to lo
 
 ## 1. Known errors and gaps
 
-- Move to another drive while another program writes to the file and puts its date back: the change can be lost. Compare the change time as
-  well, without false alarms from virus scanners and the search index.
-- Folders where files may be created but not deleted: a killed copy leaves an incomplete file under its final name.
-- Servers whose clock or time steps differ from this PC: changes within one step.
-- Quality list: column width in the list view, last session with two panes, copying text in the preview, `C:\` in the address bar, icons blank for
-  a moment under load, focus after deleting, English names for new files in Bulgarian.
-- Interrupted downloads of updates start again from the beginning.
-- Video previews: stricter lock-down of the helper process.
+- Done, with tests: a file changed and given its old date back while it is moved to another drive; folders where files may be created but not
+  deleted; servers whose clock or time steps differ from this PC; originals kept unless the names of the copies are on the disk.
 - To be tried on real hardware: second internal drive, network folder, OneDrive, drives with 4096-byte sectors, power loss.
 
 ## 2. Slow spots (measure first, keep only what is measurably faster)
 
-- Start: a waiting background process, as a prototype first.
-- Large files that are not in the file cache; other kinds of drives.
-- Shortening long names while scrolling.
+- Start: done with Direct3D 11 instead of OpenGL (visible after 119 ms instead of 237, 52 MB instead of 105), and
+  with the first pictures drawn by the processor until the driver is ready (67 ms, and 60 since the drag helper of the shell is loaded when it is needed). Of the rest most is
+  Windows: 14 ms until our first line (6 for the smallest program; loading libraries later gains nothing), 16 for showing the window. To be tried: other graphics
+  cards, remote desktop, several monitors with different scaling, input methods, touch. The event loop in `crates/app/src/window` follows eframe
+  and has to be compared with it at every update of eframe.
+- Frames: 1 ms with 100,000 files in every view, nothing to gain. Renaming many items at once: done.
+- Very large files: done. Short stutters of the drive no longer end the fast way (5 GB: 1.17 s instead of 1.64, Windows Explorer 1.68; 2 GB: 0.50
+  instead of 0.75 right after other large copies), and it is also taken when a part of the file is not in the file cache. A file of which nothing is
+  in the cache has to be read from the same drive meanwhile: there the way of the system is the fastest that was found.
+- Other kinds of drives.
+- Shortening long names while scrolling: measured, not worth a change (100,000 files with 150 characters each: 1 to 3 ms per frame, 16.7 ms are
+  available at 60 Hz).
+- Moving many single items within a drive: measured, nothing to gain (a plain rename takes about 0.8 ms with the virus scanner of Windows, with
+  four or eight threads several times as long; ours take 0.6 ms).
 - Everything in the comparison with Windows Explorer where the lead is small.
 
 ## 3. macOS
 
-- Needs a Mac for real use, GitHub's macOS machines for tests, and Apple's paid membership for a start without being blocked.
-- First make the seams: everything that calls Windows behind small interfaces, with Windows unchanged and all tests green. About 40 % of the code is
-  in files that call Windows (`shell`, much of `fs`, parts of `core`, `update` and `app`).
-- Then for macOS: reading and watching folders, copying and moving (`clonefile` on APFS), trash, volumes, previews, open with, menus and
-  shortcuts, updates.
-- First goal: a test version that browses, searches and previews but cannot change files. Writing only after the same safety tests and an
-  independent review as on Windows.
+- Done: the app for Apple and Intel processors (macOS 14 or newer), copying, moving, renaming, deleting, Trash, undo, zip files, files on the
+  clipboard, dragging, icons, pictures and shortcuts. Two reviews by others looked for ways to lose files; what they found is fixed and tested.
+  All of it runs on GitHub's Macs before every release.
+- Before anybody should rely on it: a round by hand on a real Mac, with iCloud Drive, a stick pulled out during a move, a network folder, the
+  questions of macOS about private folders, and drags to and from the Finder, Photos and Mail.
+- Missing: emptying the Trash, ejecting drives, "Open with", connecting to servers, the menu of the system for files, links in zip files,
+  updates by itself, and a start without being blocked (Apple's paid membership).
+
+## 4. Found in the reviews, for the next version
+
+- A search says nothing about folders that it may not read (`SearchStats::inaccessible_dirs` is counted, not shown). On a Mac this can be Documents.
+- Windows: a file that changes while it is being compressed is stored without a warning, as only macOS notices it.
+- Windows: cutting files while an earlier cut is still being pasted can be forgotten when that one ends. Nothing is lost.
+- Extracting: files under 1 MB get their final name at once, so a crash can leave one incomplete.
 
 ## Later
 

@@ -1,3 +1,4 @@
+pub use crate::types::{Drive, DriveKind, Place};
 use crate::util::{
     Apartment, CoStr, from_buf, item_name, item_path, message, plain, reg_string, reg_subkeys,
     shell_item, spawn_sta, verbatim,
@@ -38,36 +39,6 @@ use windows::Win32::UI::Shell::{
     SHGetKnownFolderItem, SHGetKnownFolderPath, SHQUERYRBINFO, SHQueryRecycleBinW,
 };
 use windows::core::{Error, GUID, HSTRING, Interface, PCWSTR, PWSTR};
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Place {
-    /// Localised display name.
-    pub name: String,
-    pub path: PathBuf,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DriveKind {
-    Fixed,
-    Removable,
-    Network,
-    Optical,
-    RamDisk,
-    Unknown,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Drive {
-    /// "C:\\"
-    pub root: PathBuf,
-    /// "Windows (C:)"
-    pub name: String,
-    pub kind: DriveKind,
-    pub file_system: String,
-    /// 0 when no medium / unreachable.
-    pub total: u64,
-    pub free: u64,
-}
 
 fn known_path(id: &GUID) -> Option<PathBuf> {
     let _com = Apartment::enter();

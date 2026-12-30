@@ -1,13 +1,12 @@
 //! Measurements, not checks. Run with:
 //! `cargo test -p fx_fs --release -- --ignored --nocapture --test-threads 1`
 use crate::search::{SearchOptions, search};
-use crate::{archive, list, size};
+use crate::{list, size};
 use fx_core::query::Query;
 use fx_core::{CancelToken, Entry};
 use std::fs;
 use std::hint::black_box;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::Path;
 use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
@@ -140,6 +139,9 @@ fn bench_tree() {
 #[test]
 #[ignore = "benchmark"]
 fn bench_archive() {
+    use crate::archive;
+    use std::path::PathBuf;
+    use std::sync::Arc;
     let t = tempfile::tempdir().unwrap();
     let src = t.path().join("src");
     let words = ["alpha ", "beta ", "gamma\n", "delta ", "epsilon ", "zeta\n"];

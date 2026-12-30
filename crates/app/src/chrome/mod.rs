@@ -7,6 +7,7 @@
 //! * `theme`, `icons` (glyphs), `widgets`, `motion`: the look; `places`, `worker`: background work.
 mod address;
 mod bulk;
+mod combos;
 mod conflicts;
 mod dialogs;
 mod explorer_entry;
@@ -30,6 +31,8 @@ mod start;
 mod startup;
 mod statusbar;
 mod tabs;
+pub mod taskbar;
+mod text_view;
 mod theme;
 mod toasts;
 mod toolbar;
@@ -40,7 +43,10 @@ mod worker;
 
 pub use language::apply as set_language;
 pub(crate) use sidebar::drop_name;
-pub use startup::{before_exit, initial_locations, initial_selection, initial_tab};
+pub use startup::{
+    before_exit, initial_locations, initial_second_panes, initial_selection, initial_tab,
+    open_in_new_tab,
+};
 pub use theme::Theme;
 // Also used by the file panes.
 pub(crate) use fonts::medium;
@@ -93,6 +99,7 @@ pub struct ChromeState {
     palette: Option<palette::Palette>,
     toasts: toasts::Toasts,
     ops_panel: ops_panel::OpsPanel,
+    taskbar: taskbar::Taskbar,
     keys: keys::Keys,
     geometry: startup::Geometry,
     updates: updates::Updates,
@@ -155,6 +162,7 @@ impl ChromeState {
             palette: None,
             toasts: Default::default(),
             ops_panel: Default::default(),
+            taskbar: Default::default(),
             keys: Default::default(),
             geometry: startup::Geometry::from_settings(settings),
             updates: Default::default(),
@@ -279,6 +287,7 @@ pub fn pump(ctx: &egui::Context, app: &mut App) {
         app.chrome.palette = Some(palette::Palette::new(app, true));
     }
     conflicts::pump(app);
+    taskbar::pump(app);
     note_location(app);
     save_when_dirty(ctx, app);
     close_request(ctx, app);
@@ -439,10 +448,15 @@ fn notice_changes(app: &mut App) {
     }
 }
 
+/// Something is going on that must not simply be cut off by closing the window.
+pub fn is_working(app: &App) -> bool {
+    crate::panes::working(app) > 0 || menu::busy(app)
+}
+
 /// Closing the window while files are being processed asks first.
-fn close_request(ctx: &egui::Context, app: &mut App) {
+pub fn close_request(ctx: &egui::Context, app: &mut App) {
     if ctx.input(|i| i.viewport().close_requested())
-        && (crate::panes::working(app) > 0 || menu::busy(app))
+        && is_working(app)
         && !app.chrome.dialogs.close_confirmed
     {
         ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -452,7 +466,8 @@ fn close_request(ctx: &egui::Context, app: &mut App) {
 }
 
 fn update_title(ctx: &egui::Context, app: &mut App) {
-    let title = format!("{} - {}", app.pane().location().title(), crate::NAME);
+    let place = app.chrome.places.name_of(app.pane().location());
+    let title = format!("{place} - {}", crate::NAME);
     if app.chrome.window_title != title {
         ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
         app.chrome.window_title = title;

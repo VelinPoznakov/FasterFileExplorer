@@ -66,6 +66,7 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::path;
 
     fn dir(n: usize) -> Location {
         Location::Folder(format!("C:\\{n}").into())
@@ -99,8 +100,8 @@ mod tests {
 
     #[test]
     fn same_folder_in_other_case_is_not_a_navigation() {
-        let mut h = History::new(Location::Folder("C:\\Users".into()));
-        h.push(Location::Folder("c:\\users\\".into()));
+        let mut h = History::new(Location::Folder(path(r"C:\Users")));
+        h.push(Location::Folder(path(r"c:\users\")));
         assert!(!h.can_back());
     }
 

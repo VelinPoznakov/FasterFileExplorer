@@ -72,12 +72,13 @@ pub fn can(app: &App) -> Can {
     }
 }
 
+/// Not possible on macOS yet.
 pub fn ejectable(app: &App, path: &std::path::Path) -> bool {
     use fx_shell::places::DriveKind::{Optical, Removable};
     app.chrome
         .places
         .drive_of(path)
-        .is_some_and(|d| matches!(d.kind, Removable | Optical))
+        .is_some_and(|d| cfg!(windows) && matches!(d.kind, Removable | Optical))
 }
 
 /// One button of the command row; appears in the More menu when there is no room for it.
@@ -497,14 +498,16 @@ fn more(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, rest: Vec<Block>, size: f
             true,
             Action::NewWindow,
         );
-        item(
-            ui,
-            Icon::MapDrive,
-            tr("Map network drive"),
-            "",
-            true,
-            Action::MapNetworkDrive,
-        );
+        if cfg!(windows) {
+            item(
+                ui,
+                Icon::MapDrive,
+                tr("Map network drive"),
+                "",
+                true,
+                Action::MapNetworkDrive,
+            );
+        }
         item(
             ui,
             Icon::Search,
@@ -549,11 +552,11 @@ pub fn new_menu(ui: &mut Ui, app: &mut App, t: &Theme) {
     }
     menu_separator(ui, t);
     for (label, name) in [
-        (tr("Text document"), "New Text Document.txt"),
-        (tr("Markdown document"), "New Document.md"),
-        (tr("CSV table"), "New Table.csv"),
-        (tr("JSON file"), "New File.json"),
-        (tr("Empty file"), "New File"),
+        (tr("Text document"), tr("New Text Document.txt")),
+        (tr("Markdown document"), tr("New Document.md")),
+        (tr("CSV table"), tr("New Table.csv")),
+        (tr("JSON file"), tr("New File.json")),
+        (tr("Empty file"), tr("New File")),
     ] {
         if MenuItem::new(Icon::Document, label).show(ui, t).clicked() {
             app.push(Action::NewFile(name.into()));

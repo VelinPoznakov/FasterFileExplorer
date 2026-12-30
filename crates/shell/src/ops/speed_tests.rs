@@ -23,8 +23,14 @@ fn children(dir: &Path) -> Vec<PathBuf> {
 }
 
 fn timed(req: OpRequest) -> f64 {
+    timed_on(req, false)
+}
+
+/// `other_volume`: moves are done as if to another drive.
+fn timed_on(req: OpRequest, other_volume: bool) -> f64 {
     let start = Instant::now();
-    let out = run(req);
+    let handle = start_engine(req, 0, super::tests::quiet(), other_volume);
+    let out = handle.outcome.recv().unwrap();
     assert!(out.errors.is_empty() && !out.aborted, "{out:?}");
     start.elapsed().as_secs_f64()
 }
@@ -177,6 +183,12 @@ fn one_measurement() {
     let some = |dir: &Path| children(dir).into_iter().take(count).collect::<Vec<_>>();
     let request = match what.as_str() {
         "copy" => copy(some(&source), &to),
+        "copy-strict" => {
+            // Files may be created there but not deleted.
+            let args = [to.to_str().unwrap(), "/deny", "*S-1-1-0:(OI)(CI)(DE,DC)"];
+            assert!(super::fidelity::tool("icacls", &args));
+            copy(some(&source), &to)
+        }
         "copy-tree" => copy(vec![tree.clone()], &to),
         "big" => copy(vec![big], &to),
         "small" => copy(vec![source.join("7.txt")], &to),
@@ -208,8 +220,12 @@ fn one_measurement() {
         }
         start.elapsed().as_secs_f64()
     } else {
-        timed(request)
+        timed_on(request, what == "move-far")
     };
+    if what == "copy-strict" {
+        let args = [to.to_str().unwrap(), "/reset", "/T", "/C", "/Q"];
+        assert!(super::fidelity::tool("icacls", &args));
+    }
     fs::remove_dir_all(&work).unwrap();
     println!("RESULT {what} {:.1}", time * 1000.0);
 }

@@ -69,6 +69,18 @@ pub enum Language {
     Bulgarian,
 }
 
+/// What was open next to a location of `Settings::last_session`, in a tab with two panes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SecondPane {
+    /// Index into `last_session`.
+    pub tab: usize,
+    /// The location there. If it is another one, the two do not belong together: other windows may have saved in between.
+    pub beside: Location,
+    pub location: Location,
+    /// This one was the left one.
+    pub left: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -104,6 +116,10 @@ pub struct Settings {
     pub last_session: Vec<Location>,
     /// Which of them was in front.
     pub last_tab: usize,
+    /// `last_session` has the pane with the focus of each tab; these are the others.
+    pub second_panes: Vec<SecondPane>,
+    /// Share of the left one of two panes.
+    pub pane_split: f32,
     /// Size of the whole interface, 1 = as Windows wants it.
     pub zoom: f32,
     /// x, y, w, h, maximized
@@ -145,6 +161,8 @@ impl Default for Settings {
             recent_folders: Vec::new(),
             last_session: Vec::new(),
             last_tab: 0,
+            second_panes: Vec::new(),
+            pane_split: 0.5,
             zoom: 1.0,
             window: None,
             origin: Origin::default(),
@@ -204,6 +222,10 @@ impl Settings {
         self.zoom = match self.zoom.is_finite() {
             true => self.zoom.clamp(*ZOOM.start(), *ZOOM.end()),
             false => 1.0,
+        };
+        self.pane_split = match self.pane_split.is_finite() {
+            true => self.pane_split.clamp(0.0, 1.0),
+            false => 0.5,
         };
 
         let mut recent: Vec<PathBuf> = Vec::new();
@@ -274,6 +296,8 @@ impl Settings {
         copy.recent_folders.retain(|p| p.to_str().is_some());
         copy.last_session
             .retain(|l| serde_json::to_value(l).is_ok());
+        copy.second_panes
+            .retain(|p| serde_json::to_value(p).is_ok());
         copy
     }
 
@@ -377,6 +401,7 @@ fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::path;
     use tempfile::{TempDir, tempdir};
 
     fn load_text(text: &str) -> (Settings, TempDir) {
@@ -478,6 +503,8 @@ mod tests {
               \"columns\": [[\"Size\", 80], [\"Rating\", 100], [\"Name\", 200], [\"Type\", null], [\"Size\", 90], [\"Created\", 1e9]],
               \"pinned\": [\"C:\\\\a\", 5, \"C:\\\\b\"],
               \"last_session\": [\"Home\", \"Nowhere\", {\"Folder\": \"C:\\\\a\"}],
+              \"second_panes\": [{\"tab\": 0}, {\"tab\": 0, \"beside\": \"Home\", \"location\": \"ThisPc\", \"left\": true}],
+              \"pane_split\": 7,
               \"folder_views\": {\"c:\\\\a\": {\"mode\": \"List\"}, \"c:\\\\b\": {\"mode\": \"Hologram\"}}}",
         );
         assert_eq!(files(&dir), ["settings.json"]);
@@ -492,6 +519,13 @@ mod tests {
             ],
             pinned: vec![r"C:\a".into(), r"C:\b".into()],
             last_session: vec![Location::Home, Location::Folder(r"C:\a".into())],
+            second_panes: vec![SecondPane {
+                tab: 0,
+                beside: Location::Home,
+                location: Location::ThisPc,
+                left: true,
+            }],
+            pane_split: 1.0,
             folder_views: HashMap::from([(r"c:\a".into(), view(ViewMode::List))]),
             folder_view_order: vec![r"c:\a".into()],
             ..Settings::default()
@@ -547,19 +581,19 @@ mod tests {
     fn folder_views_are_case_insensitive_and_bounded() {
         let mut s = Settings::default();
         assert_eq!(s.view_for(Path::new(r"C:\x")), s.default_view);
-        s.remember_view(Path::new(r"C:\Users\Ме"), view(ViewMode::Tiles));
-        assert_eq!(s.view_for(Path::new(r"c:\users\МЕ\")).mode, ViewMode::Tiles);
+        s.remember_view(&path(r"C:\Users\Ме"), view(ViewMode::Tiles));
+        assert_eq!(s.view_for(&path(r"c:\users\МЕ\")).mode, ViewMode::Tiles);
         for i in 0..MAX_FOLDER_VIEWS - 1 {
             s.remember_view(Path::new(&format!(r"C:\{i}")), view(ViewMode::List));
         }
         // Remembering again makes it the youngest.
-        s.remember_view(Path::new(r"C:\Users\Ме"), view(ViewMode::Small));
+        s.remember_view(&path(r"C:\Users\Ме"), view(ViewMode::Small));
         s.remember_view(Path::new(r"C:\new"), view(ViewMode::Large));
         assert_eq!(s.folder_views.len(), MAX_FOLDER_VIEWS);
         assert_eq!(s.folder_view_order.len(), MAX_FOLDER_VIEWS);
         assert_eq!(s.view_for(Path::new(r"C:\0")), s.default_view);
         assert_eq!(s.view_for(Path::new(r"C:\1")).mode, ViewMode::List);
-        assert_eq!(s.view_for(Path::new(r"C:\Users\Ме")).mode, ViewMode::Small);
+        assert_eq!(s.view_for(&path(r"C:\Users\Ме")).mode, ViewMode::Small);
     }
 
     #[test]
@@ -587,15 +621,15 @@ mod tests {
     fn recent_folders() {
         let mut s = Settings::default();
         for i in 0..60 {
-            s.note_recent(Path::new(&format!(r"C:\{i}")));
+            s.note_recent(&path(&format!(r"C:\{i}")));
         }
-        s.note_recent(Path::new(r"C:\Dir"));
-        s.note_recent(Path::new(r"C:\59"));
-        s.note_recent(Path::new(r"c:\DIR\"));
+        s.note_recent(&path(r"C:\Dir"));
+        s.note_recent(&path(r"C:\59"));
+        s.note_recent(&path(r"c:\DIR\"));
         assert_eq!(s.recent_folders.len(), MAX_RECENT);
         assert_eq!(
             s.recent_folders[..3],
-            [r"c:\DIR\", r"C:\59", r"C:\58"].map(PathBuf::from)
+            [r"c:\DIR\", r"C:\59", r"C:\58"].map(path)
         );
     }
 }

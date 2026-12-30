@@ -8,6 +8,7 @@
 //!   and then nothing is guessed.
 use crate::Action;
 use crate::state::App;
+use eframe::egui::text_selection::LabelSelectionState;
 use eframe::egui::{self, Event, InputState, Key, Modifiers, PointerButton, Ui, ViewportCommand};
 use fx_core::view::ViewMode;
 
@@ -143,10 +144,18 @@ fn press(i: &mut InputState, m: Modifiers, wanted: Key) -> bool {
         hit |= same;
         !same
     });
+    if MAC && hit && m.alt {
+        // There Option makes other letters, which nobody wanted to type.
+        i.events.retain(|e| !matches!(e, Event::Text(_)));
+    }
     hit
 }
 
+/// Command on a Mac.
 const CTRL: Modifiers = Modifiers::COMMAND;
+/// The Control key on a Mac as well, where the system switches programs with Command+Tab.
+const TABS: Modifiers = if MAC { Modifiers::CTRL } else { CTRL };
+const MAC: bool = cfg!(target_os = "macos");
 const ALT: Modifiers = Modifiers::ALT;
 const NONE: Modifiers = Modifiers::NONE;
 
@@ -182,12 +191,12 @@ fn always(app: &App) -> Vec<(Modifiers, Key, Action)> {
     let mut keys = vec![
         (ctrl_shift(), Key::T, Action::ReopenClosedTab),
         (ctrl_shift(), Key::P, Action::ShowPalette),
-        (ctrl_shift(), Key::Tab, Action::PrevTab),
+        (TABS.plus(Modifiers::SHIFT), Key::Tab, Action::PrevTab),
         (ctrl_shift(), Key::N, Action::NewFolder),
         (CTRL, Key::T, Action::NewTab),
         (CTRL, Key::W, Action::CloseTab(app.active_tab)),
         (CTRL, Key::F4, Action::CloseTab(app.active_tab)),
-        (CTRL, Key::Tab, Action::NextTab),
+        (TABS, Key::Tab, Action::NextTab),
         (CTRL, Key::PageDown, Action::NextTab),
         (CTRL, Key::PageUp, Action::PrevTab),
         (CTRL, Key::N, Action::NewWindow),
@@ -207,6 +216,16 @@ fn always(app: &App) -> Vec<(Modifiers, Key, Action)> {
         (NONE, Key::BrowserRefresh, Action::Refresh),
         (NONE, Key::BrowserSearch, Action::FocusSearch),
     ];
+    if MAC {
+        // The keyboard may tell either the key or the character that Shift makes of it.
+        for (left, right) in [
+            (Key::OpenBracket, Key::CloseBracket),
+            (Key::OpenCurlyBracket, Key::CloseCurlyBracket),
+        ] {
+            keys.push((ctrl_shift(), left, Action::PrevTab));
+            keys.push((ctrl_shift(), right, Action::NextTab));
+        }
+    }
     // Start pages have no side pane: nothing would be seen of the change.
     if !super::is_start_page(app) {
         let side = super::toolbar::next_side_pane(app.settings.side_pane);
@@ -238,6 +257,53 @@ const OUTSIDE_TEXT: [(Modifiers, Key, Action); 9] = [
     ),
 ];
 
+/// The same, only on a Mac: what the Finder has there. Command+H hides the program itself.
+const OUTSIDE_TEXT_ON_MAC: [(Modifiers, Key, Action); 7] = [
+    (CTRL, Key::OpenBracket, Action::Back),
+    (CTRL, Key::CloseBracket, Action::Forward),
+    (CTRL, Key::ArrowUp, Action::Up),
+    (CTRL, Key::ArrowDown, Action::OpenSelection),
+    (CTRL, Key::O, Action::OpenSelection),
+    (CTRL, Key::I, Action::Properties),
+    (
+        Modifiers {
+            shift: true,
+            ..CTRL
+        },
+        Key::Period,
+        Action::ToggleShowHidden,
+    ),
+];
+
+/// Text marked with the mouse goes before files.
+#[derive(Debug, PartialEq, Eq)]
+enum Mark {
+    None,
+    Preview(String),
+    /// Such as the path in the details.
+    Label,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Take {
+    Text(String),
+    Event,
+    Nothing,
+}
+
+impl Mark {
+    /// `None`: the shortcut is meant for the files. Marked text can only be copied, and what would take something away must
+    /// not hit the files instead.
+    fn takes(&self, clip: Clip) -> Option<Take> {
+        match (self, clip) {
+            (Self::None, _) | (_, Clip::Paste) => None,
+            (Self::Preview(text), Clip::Copy) => Some(Take::Text(text.clone())),
+            (Self::Label, Clip::Copy) => Some(Take::Event),
+            (_, Clip::Cut | Clip::Erase) => Some(Take::Nothing),
+        }
+    }
+}
+
 pub fn handle(ui: &Ui, app: &mut App) {
     let ctx = ui.ctx().clone();
     // A dialog, the palette or an open menu has the keyboard for itself.
@@ -251,7 +317,38 @@ pub fn handle(ui: &Ui, app: &mut App) {
     if menu && !text {
         return;
     }
+    let reading = !text && app.chrome.side.is_read(&ctx);
+    let marked = reading.then(|| app.chrome.side.marked_text()).flatten();
+    let has_selection = |l: &mut LabelSelectionState| l.has_selection();
+    let label = !text && !reading && ctx.with_plugin(has_selection).unwrap_or(false);
+    let mark = match marked {
+        Some(text) => Mark::Preview(text),
+        None if label => Mark::Label,
+        None => Mark::None,
+    };
+    if mark != Mark::None {
+        ctx.input_mut(|i| {
+            press(i, NONE, Key::Delete);
+            if MAC {
+                press(i, CTRL, Key::Backspace);
+                press(i, CTRL.plus(ALT), Key::Backspace);
+            }
+        });
+    }
     for clip in clips {
+        match mark.takes(clip) {
+            Some(Take::Text(text)) => {
+                ctx.copy_text(text);
+                continue;
+            }
+            // egui copies the text of its labels itself.
+            Some(Take::Event) => {
+                ctx.input_mut(|i| i.events.push(Event::Copy));
+                continue;
+            }
+            Some(Take::Nothing) => continue,
+            None => {}
+        }
         app.push(match clip {
             Clip::Copy => Action::Copy,
             Clip::Cut => Action::Cut,
@@ -263,6 +360,7 @@ pub fn handle(ui: &Ui, app: &mut App) {
     let mut hits: Vec<Action> = Vec::new();
     let mut palette = false;
     let mut full_screen = None;
+    let mut minimize = false;
     ctx.input_mut(|i| {
         hits.extend(
             table
@@ -282,6 +380,9 @@ pub fn handle(ui: &Ui, app: &mut App) {
                 }
             }
         }
+        if reading && press(i, CTRL, Key::A) {
+            app.chrome.side.mark_all();
+        }
         if !text {
             hits.extend(
                 OUTSIDE_TEXT
@@ -289,6 +390,13 @@ pub fn handle(ui: &Ui, app: &mut App) {
                     .filter(|(m, k, _)| press(i, *m, *k))
                     .map(|(.., a)| a.clone()),
             );
+            if MAC {
+                let more = OUTSIDE_TEXT_ON_MAC.iter();
+                hits.extend(
+                    more.filter(|(m, k, _)| press(i, *m, *k))
+                        .map(|(.., a)| a.clone()),
+                );
+            }
             if press(i, ctrl_shift(), Key::C) {
                 hits.push(Action::CopyPath);
             }
@@ -299,12 +407,16 @@ pub fn handle(ui: &Ui, app: &mut App) {
         if i.pointer.button_pressed(PointerButton::Extra2) {
             hits.push(Action::Forward);
         }
-        if press(i, NONE, Key::F11) {
+        if press(i, NONE, Key::F11) || MAC && press(i, CTRL.plus(Modifiers::CTRL), Key::F) {
             full_screen = Some(!i.viewport().fullscreen.unwrap_or(false));
         }
+        minimize = MAC && press(i, CTRL, Key::M);
     });
     if let Some(on) = full_screen {
         ctx.send_viewport_cmd(ViewportCommand::Fullscreen(on));
+    }
+    if minimize {
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
     }
     if palette {
         app.chrome.open_folder_palette = true;
@@ -346,6 +458,21 @@ mod tests {
             pressed,
             repeat: false,
             modifiers,
+        }
+    }
+
+    #[test]
+    fn marked_text_goes_before_files() {
+        let text = Mark::Preview("abc".into());
+        assert_eq!(text.takes(Clip::Copy), Some(Take::Text("abc".into())));
+        assert_eq!(Mark::Label.takes(Clip::Copy), Some(Take::Event));
+        for mark in [text, Mark::Label] {
+            assert_eq!(mark.takes(Clip::Cut), Some(Take::Nothing));
+            assert_eq!(mark.takes(Clip::Erase), Some(Take::Nothing));
+            assert_eq!(mark.takes(Clip::Paste), None);
+        }
+        for clip in [Clip::Copy, Clip::Cut, Clip::Paste, Clip::Erase] {
+            assert_eq!(Mark::None.takes(clip), None);
         }
     }
 

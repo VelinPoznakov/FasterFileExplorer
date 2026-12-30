@@ -190,7 +190,7 @@ fn arguments_and_other_programs() {
 
 #[test]
 fn survives_whatever_the_helper_does() {
-    let client = Client::new(Walls::LowRights);
+    let client = Client::new();
     assert!(ask(&client, FINE).is_some(), "{:?}", client.why_not());
     let first = pid(&client);
     assert!(ask(&client, FINE).is_some(), "{:?}", client.why_not());
@@ -223,7 +223,7 @@ fn survives_whatever_the_helper_does() {
 /// Taking long is no failure, but worth another try; stuck ones get that too.
 #[test]
 fn slow_is_not_broken() {
-    let client = Client::new(Walls::LowRights);
+    let client = Client::new();
     assert!(ask(&client, FINE).is_some(), "{:?}", client.why_not());
     let short = Limits {
         total: Duration::from_millis(100),
@@ -269,7 +269,7 @@ fn a_refused_start_is_not_repeated() {
         (system_folder().join("where.exe"), "Ended("),
     ] {
         PROGRAM.set(Some(program));
-        let client = Client::new(Walls::Container);
+        let client = Client::new();
         assert!(!is_off(&client));
         assert!(ask(&client, FINE).is_none());
         let why = client.why_not().unwrap();
@@ -279,7 +279,7 @@ fn a_refused_start_is_not_repeated() {
         assert!(ask(&client, FINE).is_none(), "tried again");
     }
     // Not later on, when it has worked before.
-    let client = Client::new(Walls::LowRights);
+    let client = Client::new();
     assert!(ask(&client, FINE).is_some(), "{:?}", client.why_not());
     client.state.lock().helper = None;
     PROGRAM.set(Some(dir.path().join("missing.exe")));
@@ -314,32 +314,18 @@ fn has_hardly_any_rights() {
             CreateMutexW(None, false, &HSTRING::from(format!("Local\\mutex-{id}"))).unwrap(),
         )
     };
-    // What `Walls` says about them.
-    let reachable = [
-        "read a private file",
-        "connect to another program",
-        "reach a mutex of ours",
-    ];
-    for (walls, known) in [(Walls::Container, &[][..]), (Walls::LowRights, &reachable)] {
-        let client = Client::new(walls);
-        let image =
-            ask(&client, TAKEN_OVER).unwrap_or_else(|| panic!("{walls:?}: {:?}", client.why_not()));
-        let could: Vec<_> = image
-            .rgba
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(FORBIDDEN)
-            .filter_map(|(p, what)| (p[0] == 1).then_some(what))
-            .filter(|what| !known.contains(what))
-            .collect();
-        assert_eq!(could, [""; 0], "{walls:?}");
-    }
+    let client = Client::new();
+    let image = ask(&client, TAKEN_OVER).unwrap_or_else(|| panic!("{:?}", client.why_not()));
+    let answers = image.rgba.as_chunks::<4>().0.iter().zip(FORBIDDEN);
+    let could: Vec<_> = answers
+        .filter_map(|(p, what)| (p[0] == 1).then_some(what))
+        .collect();
+    assert_eq!(could, [""; 0]);
 }
 
 #[test]
 fn ends_when_idle_and_comes_back() {
-    let client = Client::new(Walls::LowRights);
+    let client = Client::new();
     assert!(ask(&client, FINE).is_some(), "{:?}", client.why_not());
     let first = pid(&client);
     assert!(ends(first), "still there");
@@ -353,7 +339,7 @@ fn ends_when_idle_and_comes_back() {
 
 #[test]
 fn callers_can_stop_waiting() {
-    let client = Client::new(Walls::LowRights);
+    let client = Client::new();
     assert!(ask(&client, FINE).is_some(), "{:?}", client.why_not());
     let start = Instant::now();
     let stopped = || start.elapsed() > Duration::from_millis(200);
@@ -380,7 +366,7 @@ fn makes_way_for_renaming() {
         println!("skipped: this drive has no opportunistic locks");
         return;
     }
-    let client = Client::new(Walls::LowRights);
+    let client = Client::new();
     assert!(ask(&client, FINE).is_some(), "{:?}", client.why_not());
     std::thread::scope(|scope| {
         let busy = scope.spawn(|| {
@@ -437,7 +423,7 @@ fn parent_process() {
     let Some(folder) = std::env::var_os(PARENT_FOLDER).map(PathBuf::from) else {
         return;
     };
-    let client = Client::new(Walls::LowRights);
+    let client = Client::new();
     assert!(ask(&client, FINE).is_some(), "{:?}", client.why_not());
     fs::write(folder.join("new"), pid(&client).to_string()).unwrap();
     fs::rename(folder.join("new"), folder.join("pid")).unwrap();
@@ -516,6 +502,50 @@ fn pdf_documents() {
     assert!(load(&dir.path().join("moved.pdf"), 64).is_some());
     fs::remove_file(dir.path().join("moved.pdf")).unwrap();
     assert!(!is_off(&DOCUMENTS) && !is_off(&VIDEOS));
+}
+
+/// Formats for which Windows has decoders in its Store, and which it does not find by itself in the container.
+#[test]
+fn videos_with_decoders_from_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let samples: [(&str, &str, &[u8]); 3] = [
+        ("hevc.mp4", "HEVC", include_bytes!("samples/hevc.mp4")),
+        ("vp9.webm", "VP9", include_bytes!("samples/vp9.webm")),
+        ("av1.mp4", "AV1", include_bytes!("samples/av1.mp4")),
+    ];
+    for (name, format, content) in samples {
+        if !supports("mp4") || !super::store::is_installed(format) {
+            println!("skipped: no decoder for {format}");
+            continue;
+        }
+        let path = dir.path().join(name);
+        fs::write(&path, content).unwrap();
+        let image = load(&path, 128).unwrap_or_else(|| panic!("{name}: {:?}", why_not()));
+        assert_eq!((image.width, image.height), (128, 72), "{name}");
+        assert!(
+            near(&image, 10, 30, RED) && near(&image, 117, 30, BLUE),
+            "{name}: {:?}",
+            &image.rgba[..4]
+        );
+    }
+}
+
+/// Windows believes now and then to be at the end of such a file, whatever place in it is asked for.
+#[test]
+fn camera_recordings_always_have_a_picture() {
+    if !supports("m2ts") {
+        println!("skipped: no Media Foundation");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("camera.m2ts");
+    fs::write(&path, include_bytes!("samples/camera.m2ts")).unwrap();
+    let missing = (0..40).filter(|_| load(&path, 64).is_none()).count();
+    // All of them would be another matter: a Windows without this decoder.
+    assert!(
+        missing == 0 || missing == 40,
+        "{missing} of 40 without a picture"
+    );
 }
 
 #[test]

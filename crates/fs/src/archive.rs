@@ -1,20 +1,22 @@
 //! Browsing, extracting and creating .zip files.
+#[cfg(target_os = "macos")]
+mod apple_double;
 mod compress;
 mod extract;
+#[cfg_attr(windows, path = "archive/folder/windows.rs")]
+#[cfg_attr(target_os = "macos", path = "archive/folder/macos.rs")]
+mod folder;
 mod index;
 mod job;
+mod output;
 mod plan;
 mod temporary;
 mod time;
 
 use fx_core::Entry;
 use fx_core::ops::{OpHandle, Wake};
-use fx_core::rename::unique_name;
-use fx_core::text::name_key;
-use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
-use zip::result::ZipError;
 
 /// Items directly inside `inner` ("" = root). Folders that exist only implicitly are synthesised.
 /// Paths inside the archive are '/' separated. Names that are not UTF-8 are read in the system's OEM code page.
@@ -33,6 +35,11 @@ pub fn list(zip: &Path, inner: &str) -> io::Result<Vec<Entry>> {
 ///
 /// A missing `dest_dir` is created; then the topmost created folder is the only record, as it contains all the rest.
 /// Symbolic links are not created but reported. The "downloaded from the internet" mark of the archive is passed on.
+///
+/// On macOS only names that lead elsewhere are refused, as all others are possible there. The rights of files are kept, but
+/// never the bits that lend the rights of their owner. What is stored next to files as `__MACOSX/._name` (resource forks
+/// and extended attributes) becomes part of them again, except what would decide whether they are trusted. If that is not
+/// possible, it stays a file of its own.
 pub fn start_extract(
     zip: PathBuf,
     dest_dir: PathBuf,
@@ -47,82 +54,14 @@ pub fn start_extract(
 /// Start compressing files/folders (recursive, links not followed, empty folders kept, timestamps kept, zip64 when needed)
 /// into a new .zip. Written to a temp name and renamed when complete; an existing target gets a "(2)" name instead.
 /// Unreadable items and links are reported as errors while the rest is still compressed.
+/// On macOS, resource forks and extended attributes are stored the way the programs of the system do it.
+///
 /// Both operations first remove the temporary files that a killed process of ours has left in the target folder.
 /// Those in a folder that was itself being extracted go when something is next extracted or compressed into that one.
 pub fn start_compress(sources: Vec<PathBuf>, zip: PathBuf, wake: Wake) -> OpHandle {
     job::start(wake, zip.clone(), move |job| {
         compress::run(job, &sources, &zip)
     })
-}
-
-/// Error text for users.
-fn message(error: &ZipError) -> String {
-    match error {
-        ZipError::Io(e) => e.to_string(),
-        ZipError::UnsupportedArchive(ZipError::PASSWORD_REQUIRED) | ZipError::InvalidPassword => {
-            "The item is password-protected".into()
-        }
-        ZipError::CompressionMethodNotSupported(_) => {
-            "The compression method is not supported".into()
-        }
-        other => other.to_string(),
-    }
-}
-
-/// Run `create` with `dir\name`, or with "name (2)" and so on as long as the name is taken. `create` must fail with
-/// `AlreadyExists` instead of overwriting.
-fn create_unique<T>(
-    dir: &Path,
-    name: &str,
-    is_dir: bool,
-    mut create: impl FnMut(&Path) -> io::Result<T>,
-) -> io::Result<(String, T)> {
-    const ATTEMPTS: usize = 100;
-    let mut taken = vec![];
-    let mut candidate = name.to_owned();
-    loop {
-        match create(&crate::list::child(dir, OsStr::new(&candidate))) {
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && taken.len() < ATTEMPTS => {
-                taken.push(name_key(&candidate));
-                candidate = unique_name(name, is_dir, &|n| {
-                    taken.contains(&name_key(n))
-                        || std::fs::symlink_metadata(crate::list::child(dir, OsStr::new(n))).is_ok()
-                });
-            }
-            result => return result.map(|value| (candidate, value)),
-        }
-    }
-}
-
-/// Removes an unfinished file unless told otherwise. Must be dropped after the file has been closed.
-struct Unfinished {
-    path: PathBuf,
-    keep: bool,
-}
-
-impl Unfinished {
-    fn new(path: &Path) -> Self {
-        Self {
-            path: path.to_path_buf(),
-            keep: false,
-        }
-    }
-}
-
-impl Drop for Unfinished {
-    fn drop(&mut self) {
-        if !self.keep {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
-}
-
-/// Whether going on makes no sense because there is no space left.
-fn is_disk_full(e: &io::Error) -> bool {
-    matches!(
-        e.kind(),
-        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
-    )
 }
 
 #[cfg(test)]

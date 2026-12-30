@@ -776,6 +776,90 @@ fn the_next_operation_waits_until_the_previous_one_is_recorded() {
     assert_eq!(*seen.lock(), [rename("other"), rename("b")]);
 }
 
+/// Nothing is drawn then, but the work goes on.
+#[test]
+fn operations_are_completed_while_the_window_is_minimised() {
+    let mut t = T::new();
+    let (seen, tx) = slow_engine(&mut t);
+    let dir = t.pane().location().folder().unwrap().to_path_buf();
+    let rename = |from: &str, to: &str| OpRequest::Rename {
+        renames: vec![(dir.join(from), to.into())],
+    };
+    let (label, request) = ("Rename".into(), rename("a", "b"));
+    t.act(Action::RunOp { label, request });
+    let record = OpRecord::Renamed {
+        from: dir.join("a"),
+        to: dir.join("b"),
+    };
+    let outcome = OpOutcome {
+        records: vec![record],
+        ..Default::default()
+    };
+    tx.send(outcome).unwrap();
+    let ctx = t.h.ctx.clone();
+    let app = t.app();
+    app.frame_unseen(&ctx);
+    assert!(app.ops.is_empty() && app.undo.undo_id().is_some());
+    // Begun before the first one is recorded for undo, so it has to wait for that, which happens in the background.
+    let inner = Default::default();
+    super::ops::start(app, "Rename".into(), rename("b", "c"), inner);
+    let begin = std::time::Instant::now();
+    while seen.lock().len() < 2 {
+        assert!(begin.elapsed().as_secs() < 20, "still waiting");
+        app.frame_unseen(&ctx);
+        std::thread::sleep(std::time::Duration::from_millis(3));
+    }
+    // The message is not over before anybody could read it.
+    assert!(matches!(
+        app.actions.as_slice(),
+        [Action::OpFinished { .. }]
+    ));
+}
+
+/// As eframe calls the program while other windows cover this one: only `logic`. Returns what the window is told.
+#[cfg(target_os = "macos")]
+fn covered(t: &mut T, close: bool) -> Vec<eframe::egui::ViewportCommand> {
+    use eframe::egui::{RawInput, ViewportEvent, ViewportId, ViewportInfo};
+    let window = ViewportInfo {
+        minimized: Some(false),
+        occluded: Some(true),
+        events: close.then_some(ViewportEvent::Close).into_iter().collect(),
+        ..Default::default()
+    };
+    let input = RawInput {
+        viewports: std::iter::once((ViewportId::ROOT, window)).collect(),
+        ..Default::default()
+    };
+    let ctx = t.h.ctx.clone();
+    let mut frame = eframe::Frame::_new_kittest();
+    let app = t.app();
+    let mut output = ctx.run_logic(&input, |ctx| eframe::App::logic(app, ctx, &mut frame));
+    let commands = output.viewport_commands.remove(&ViewportId::ROOT);
+    commands.unwrap_or_default()
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn work_goes_on_and_is_not_cut_off_while_the_window_is_covered() {
+    use eframe::egui::ViewportCommand::CancelClose;
+    let mut t = T::new();
+    let (_, tx) = slow_engine(&mut t);
+    let dir = t.pane().location().folder().unwrap().to_path_buf();
+    let request = OpRequest::Rename {
+        renames: vec![(dir.join("a"), "b".into())],
+    };
+    let label = "Rename".into();
+    t.act(Action::RunOp { label, request });
+    assert!(!covered(&mut t, false).contains(&CancelClose));
+    assert!(covered(&mut t, true).contains(&CancelClose), "asks first");
+    t.h.run_steps(3);
+    t.h.get_by_label("Cancel and close");
+    tx.send(OpOutcome::default()).unwrap();
+    covered(&mut t, false);
+    assert!(t.app().ops.is_empty());
+    assert!(!covered(&mut t, true).contains(&CancelClose));
+}
+
 #[test]
 fn acting_before_anything_is_listed_says_so_and_keeps_everything_selected() {
     let mut t = T::new();

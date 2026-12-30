@@ -326,9 +326,14 @@ fn drag_into_folder_and_back() {
     t.act(Action::Undo);
     t.idle();
     t.wait("moved back", |a| a.pane().view.order.len() == 4);
-    // With Ctrl it is a copy.
+    // With Ctrl it is a copy, on a Mac with Option.
+    let copy = if cfg!(target_os = "macos") {
+        Modifiers::ALT
+    } else {
+        CTRL
+    };
     let (from, to) = (t.at("three.txt"), t.at("target"));
-    t.drag(from, to, CTRL);
+    t.drag(from, to, copy);
     t.idle();
     assert!(dir.path().join("three.txt").exists());
     assert!(dir.path().join("target").join("three.txt").exists());
@@ -525,6 +530,7 @@ fn inactive_tabs_catch_up() {
     t.wait("watched again", |a| a.pane().view.order.len() == 3);
 }
 
+#[cfg(windows)]
 #[test]
 fn hidden_attribute() {
     let dir = folder(&["a.txt", "b.txt"]);
@@ -681,6 +687,7 @@ fn files_open_in_their_program() {
 }
 
 /// Copying and moving by the real engine (which leaves Windows' own out of it), the rest by the stand-in.
+#[cfg(windows)]
 fn with_real_moves(t: &mut T) {
     use fx_core::ops::OpRequest;
     let fake = panes_common::fake::runner();
@@ -695,6 +702,7 @@ fn with_real_moves(t: &mut T) {
 }
 
 /// Run a request, replacing whatever is in the way.
+#[cfg(windows)]
 fn replacing(t: &mut T, label: &str, request: fx_core::ops::OpRequest) {
     t.act(Action::RunOp {
         label: label.into(),
@@ -723,6 +731,7 @@ fn undo(t: &mut T) {
     t.idle();
 }
 
+#[cfg(windows)]
 #[test]
 fn undo_never_reaches_past_an_operation_that_is_final() {
     use fx_core::ops::OpRequest;
@@ -759,6 +768,7 @@ fn undo_never_reaches_past_an_operation_that_is_final() {
     assert!(at("unrelated.txt").exists() && at("dest/F/2.txt").exists());
 }
 
+#[cfg(windows)]
 #[test]
 fn undo_does_not_take_a_replaced_file_for_the_old_one() {
     use fx_core::ops::OpRequest;
@@ -901,4 +911,34 @@ fn work_left_in_a_temporary_folder_is_one_click_away() {
     t.ready();
     assert_eq!(*t.pane().location(), loc(dir.path()));
     assert_eq!(t.names(), ["report edited.txt"]);
+}
+
+#[test]
+fn after_deleting_the_next_item_has_the_focus() {
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    // (clicked first, then with Shift), and where the arrow keys go on from.
+    for (from, to, next) in [
+        ("c", "c", "d"),
+        ("b", "d", "e"),
+        ("d", "b", "e"),
+        ("f", "h", "e"),
+        ("a", "h", ""),
+    ] {
+        let dir = folder(&names);
+        let mut t = T::open(dir.path());
+        t.click(from, NONE);
+        t.click(to, SHIFT);
+        let doomed = t.selected();
+        t.key(Key::Delete, NONE);
+        t.steps(2);
+        t.idle();
+        t.wait("gone", |a| names_of(a).iter().all(|n| !doomed.contains(n)));
+        let focus = t.focus().unwrap_or_default();
+        assert_eq!(focus, next, "{from} to {to}");
+        assert!(t.selected().is_empty(), "nothing more may be deleted");
+    }
+}
+
+fn names_of(a: &fx_app::App) -> Vec<String> {
+    names(a.pane())
 }

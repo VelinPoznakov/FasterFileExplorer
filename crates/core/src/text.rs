@@ -1,6 +1,9 @@
 //! Case folding. Two different notions are needed: *identity* of file names, which must agree with the file system
 //! exactly, and *searching*, which should be forgiving. Both map one char to one char, so no buffers are required.
 
+/// What ends a line in text for other programs.
+pub const LINE_END: &str = if cfg!(windows) { "\r\n" } else { "\n" };
+
 /// Upper-case mapping used by Windows to decide whether two file names are the same.
 /// It is Unicode's simple mapping minus letters Windows keeps distinct (for example `ı`/`I` and `ς`/`Σ`).
 pub fn fold_name(c: char) -> char {
@@ -97,6 +100,21 @@ pub fn search_key(s: &str) -> String {
     s.chars().map(fold_search).collect()
 }
 
+/// The text with every letter apart from its marks. Older volumes of a Mac store names like this, and to all of them both
+/// forms are the same name.
+#[cfg(target_os = "macos")]
+pub fn decomposed(name: &str) -> std::borrow::Cow<'_, str> {
+    if name.is_ascii() {
+        return name.into();
+    }
+    objc2::rc::autoreleasepool(|_| {
+        objc2_foundation::NSString::from_str(name)
+            .decomposedStringWithCanonicalMapping()
+            .to_string()
+            .into()
+    })
+}
+
 /// File-name equality as Windows sees it.
 pub fn same_name(a: &str, b: &str) -> bool {
     a == b || a.chars().map(fold_name).eq(b.chars().map(fold_name))
@@ -180,5 +198,27 @@ mod tests {
         assert_eq!(find_folded("дa", "a"), Some(2..3));
         assert_eq!(find_folded("да", "да!"), None);
         assert!(!contains_folded("abc", "д"));
+    }
+
+    #[test]
+    fn what_is_found_can_be_cut_out() {
+        use crate::testutil::Rng;
+        let alphabet = [
+            'a', 'A', 'ß', 'İ', 'ı', 'Ж', 'ж', 'ς', 'Σ', '\u{301}', 'ﬁ', '👍', 'K', 'k', ' ',
+        ];
+        let mut rng = Rng::new(3);
+        for _ in 0..50_000 {
+            let (text, part) = (rng.string(&alphabet, 12), rng.string(&alphabet, 3));
+            let found = find_folded(&text, &part);
+            assert_eq!(
+                found.is_some(),
+                contains_folded(&text, &part),
+                "{text:?} {part:?}"
+            );
+            if let Some(range) = found {
+                let cut = text.get(range).expect("whole characters");
+                assert_eq!(search_key(cut), search_key(&part), "{text:?} {part:?}");
+            }
+        }
     }
 }

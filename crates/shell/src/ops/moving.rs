@@ -39,7 +39,7 @@ struct Step {
     facts: Facts,
     name: OsString,
     root: usize,
-    /// The file in the way as it was shown to the user, who has agreed to replace it.
+    /// The file in the way as it was shown to the user, who has agreed to replace it. Before `gather`: the last time.
     shown: Option<Facts>,
     replace: bool,
     /// How often its name was taken by something that then could not be found.
@@ -197,7 +197,8 @@ impl<'a> Moving<'a> {
             let place = &self.places[step.place];
             let (from, to) = (place.from.join(&step.old_name), place.to.join(&step.name));
             let known = place.shown.join(&step.old_name);
-            (step.shown, step.replace) = (None, false);
+            let before = step.shown.take();
+            step.replace = false;
             // The second time the listing has proved wrong already.
             if step.tries == 0
                 && place
@@ -209,7 +210,10 @@ impl<'a> Moving<'a> {
                 continue;
             }
             let there = match held::occupant(&to) {
-                Ok(Some(there)) => there,
+                Ok(Some(mut there)) => {
+                    held::asked_again(&mut there, before.as_ref());
+                    there
+                }
                 Ok(None) if step.tries == 0 || held::try_again(&mut step.tries) => {
                     self.steps.push(step);
                     continue;
@@ -377,13 +381,14 @@ impl<'a> Moving<'a> {
                                 let (old_name, name) = (step.old_name.clone(), step.name.clone());
                                 let (place, root, tries) =
                                     (step.place, step.root, step.tries.max(1));
+                                let shown = step.shown;
                                 self.gather(Step {
                                     place,
                                     old_name,
                                     facts,
                                     name,
                                     root,
-                                    shown: None,
+                                    shown,
                                     replace: false,
                                     tries,
                                 });
