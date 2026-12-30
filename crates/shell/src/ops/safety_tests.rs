@@ -194,14 +194,16 @@ fn a_target_that_vanishes_during_the_wait_is_no_error() {
         let (_t, d) = temp();
         let source = write(&d.join("s/f.txt"), "new");
         let target = write(&d.join("t/f.txt"), "");
-        // Otherwise the wait could be over before the file is deleted, and it would be the new one.
+        // Otherwise the wait could be over before the file is deleted.
         wait_for_an_odd_second();
         save_with_coarse_time(&target, "old", 2);
+        // On a busy computer that can still happen. Then it is not to be the new one that is deleted.
+        let old = disk::open(&target, windows::Win32::Storage::FileSystem::DELETE.0, 0).unwrap();
         let gone = {
             let target = target.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(300));
-                fs::remove_file(target).unwrap();
+                let _ = disk::dispose(&target, &old);
             })
         };
         let (out, _) = answered(transfer(moving, &[&source], &d.join("t")), far, |_| {

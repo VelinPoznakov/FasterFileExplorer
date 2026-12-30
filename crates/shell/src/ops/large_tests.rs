@@ -536,17 +536,24 @@ fn a_slow_drive_gets_a_rest() {
     *SLOW.lock() = None;
     let shared = Shared::new(Arc::default(), Arc::default(), quiet());
     let crew = Crew::new(&shared, 0, true);
-    assert_eq!(
-        copy_by(&from, &d.join("1"), false, &crew, CHANGING),
-        Ok(true)
-    );
+    // A virus scanner may have the source open for a moment.
+    let sooner_or_later = |to: &str, patience| {
+        (0..20).any(|_| {
+            *SLOW.lock() = None;
+            let done = copy_by(&from, &d.join(to), false, &crew, patience) == Ok(true);
+            if !done {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            done
+        })
+    };
+    assert!(sooner_or_later("1", CHANGING));
     assert_eq!(
         copy_by(&from, &d.join("2"), false, &crew, DIRECT),
         Ok(false)
     );
     assert!(!d.join("2").exists());
-    *SLOW.lock() = None;
-    assert_eq!(copy_by(&from, &d.join("2"), false, &crew, DIRECT), Ok(true));
+    assert!(sooner_or_later("2", DIRECT));
     // Found out soon enough, the file goes back to the system.
     fs::write(&from, noise(PIECE * THREADS * 8)).unwrap();
     let or_system = Patience {
