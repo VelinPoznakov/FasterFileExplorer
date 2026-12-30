@@ -1,7 +1,8 @@
 //! Looking for a new version and fetching it. Nothing here touches the program itself.
-use crate::config::{Config, Inactive, Names};
+use crate::config::{Config, Names};
 use crate::http::{Error, Fetch};
 use crate::manifest::{self, Decision, MAX_ENVELOPE, Manifest, Version, decide};
+pub use crate::report::{Obstacle, Outcome};
 use crate::state::{Kept, State, highest_serial, now};
 use crate::win::{self, Drive, Token};
 use fx_core::cancel::CancelToken;
@@ -9,38 +10,6 @@ use sha2::Digest;
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::PathBuf;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Outcome {
-    UpToDate,
-    /// Downloaded and checked; installed at the next start.
-    Ready(Version),
-    /// Not downloaded, because the connection is metered or automatic updates are off.
-    Available {
-        version: Version,
-        size: u64,
-    },
-    /// There is one, but it did not start here.
-    Refused(Version),
-    /// There is one, but it has to be fetched by hand.
-    ByHand(Version, Obstacle),
-    /// Another window is at it.
-    Busy,
-    Cancelled,
-    Unavailable(Inactive),
-    /// For the settings; nobody is interrupted because of it.
-    Failed(String),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Obstacle {
-    /// The program is too old to change over by itself.
-    TooOld,
-    /// The user may not change files where the program is.
-    NotWritable,
-    /// A file that is not ours has a name we need.
-    InTheWay(PathBuf),
-}
 
 /// What to do about the connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -353,6 +322,7 @@ pub fn is_staged(config: &Config) -> bool {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::config::Inactive;
     use crate::server::Server;
     use crate::testing::{Signer, manifest};
 

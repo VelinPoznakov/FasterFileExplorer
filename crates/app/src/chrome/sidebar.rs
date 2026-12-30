@@ -864,7 +864,7 @@ mod tests {
 
     #[test]
     fn labels() {
-        assert_eq!(folder_label(Path::new("C:\\a\\b")), "b");
+        assert_eq!(folder_label(Path::new("C:/a/b")), "b");
         assert_eq!(folder_label(Path::new("C:\\")), "C:\\");
     }
 }

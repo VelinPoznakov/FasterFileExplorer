@@ -1,4 +1,5 @@
 //! The button of a window in the taskbar: the progress of what is going on, and a hint that somebody is waited for.
+pub use crate::types::Progress;
 use crate::util::Apartment;
 use crossbeam_channel::{Receiver, Sender};
 use windows::Win32::Foundation::HWND;
@@ -10,17 +11,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO, FlashWindowEx, GetForegroundWindow,
 };
 use windows::core::Result;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Progress {
-    #[default]
-    None,
-    /// Something is going on, but nobody knows for how long.
-    Unknown,
-    Percent(u8),
-    /// Nothing goes on until the user does something.
-    Waiting(u8),
-}
 
 /// Has a thread of its own, because the calls go to the taskbar, which belongs to another process.
 pub struct Button(Sender<Progress>);

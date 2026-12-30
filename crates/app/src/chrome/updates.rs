@@ -220,19 +220,22 @@ fn filetime(seconds: u64) -> u64 {
 
 pub fn settings_section(ui: &mut Ui, app: &mut App, t: &Theme) {
     widgets::section(ui, t, tr("Updates"));
-    widgets::check(
-        ui,
-        t,
-        &mut app.settings.auto_update,
-        tr("Download new versions and install them at the next start"),
-    );
-    widgets::dim(
-        ui,
-        t,
-        tr(
-            "Asks GitHub about once a day. GitHub sees your IP address, as with every website; nothing else about you or your files is sent.",
-        ),
-    );
+    // Nobody is asked on other systems yet.
+    if cfg!(windows) {
+        widgets::check(
+            ui,
+            t,
+            &mut app.settings.auto_update,
+            tr("Download new versions and install them at the next start"),
+        );
+        widgets::dim(
+            ui,
+            t,
+            tr(
+                "Asks GitHub about once a day. GitHub sees your IP address, as with every website; nothing else about you or your files is sent.",
+            ),
+        );
+    }
     let automatic = automatic(app);
     let Some(updater) = &mut app.chrome.updates.updater else {
         return;
@@ -286,7 +289,7 @@ mod tests {
     #[test]
     fn every_state_has_a_complete_text() {
         let v = Version(0, 3, 0);
-        let blocked = Obstacle::InTheWay("C:\\Apps\\X.new.exe".into());
+        let blocked = Obstacle::InTheWay("C:/Apps/X.new.exe".into());
         let done = |o| Status::Done(o);
         for (status, offer) in [
             (Status::Checking, Offer::Nothing),
@@ -332,7 +335,7 @@ mod tests {
         let (text, _) = describe(
             &done(Outcome::ByHand(
                 v,
-                Obstacle::InTheWay("C:\\Apps\\X.new.exe".into()),
+                Obstacle::InTheWay("C:/Apps/X.new.exe".into()),
             )),
             true,
         );

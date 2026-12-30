@@ -2,6 +2,7 @@
 //! values are fixed when it is compiled.
 use crate::http::WinHttp;
 use crate::manifest::{PublicKey, Version};
+pub use crate::report::Inactive;
 use crate::win::{self, Drive};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -37,23 +38,6 @@ mod source {
 }
 
 pub use source::{DOWNLOADS, URL};
-
-/// Why this program does not update itself.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Inactive {
-    /// No key was embedded when it was built.
-    NotSetUp,
-    /// Built for development.
-    Development,
-    /// Runs with administrator rights: files that any program of the user can change must not decide what runs with them.
-    Elevated,
-    /// On a network drive.
-    Network,
-    /// Reached through a symbolic link, or a leftover of an update that was started by hand.
-    Place,
-    /// Windows does not tell where the program or the user's folder is.
-    Unknown,
-}
 
 /// Points at which a crash or power cut would hurt most. Tests stop the process there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

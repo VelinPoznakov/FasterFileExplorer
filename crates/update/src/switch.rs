@@ -12,6 +12,7 @@
 //! * Closing a window gives up the shared name (`window_closed`), because the process itself may linger for seconds after that.
 use crate::config::{Config, Names, Role, Step, role_of};
 use crate::manifest::Version;
+pub use crate::report::{Notice, Start};
 use crate::stage::{self, Staged};
 use crate::state::{Change, Kept, State, now};
 use crate::win::{self, Token, Waited};
@@ -28,27 +29,6 @@ const TRIAL: &str = "--update-trial=";
 const MAX_ATTEMPTS: u32 = 3;
 /// Starts of a new version that ended before it had proved itself.
 const MAX_STARTS: u32 = 2;
-
-/// What the window should tell the user after the start.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Notice {
-    Updated {
-        version: String,
-        notes: Vec<String>,
-    },
-    /// The new version did not work; this one is running again.
-    RolledBack {
-        failed: String,
-    },
-}
-
-/// What to do with this start of the program.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Start {
-    Continue(Option<Notice>),
-    /// Another version has taken over.
-    Exit,
-}
 
 /// Work for the time after the first picture.
 struct After {

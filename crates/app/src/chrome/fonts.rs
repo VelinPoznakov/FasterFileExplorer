@@ -7,8 +7,14 @@ use eframe::egui::{
 };
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::Arc;
+
+/// The files of each system.
+#[cfg_attr(windows, path = "fonts/windows.rs")]
+#[cfg_attr(target_os = "macos", path = "fonts/macos.rs")]
+mod system;
+
+use system::{FALLBACKS, ICONS, MONOSPACE, TEXT, folder};
 
 const MEDIUM: &str = "medium";
 
@@ -17,7 +23,7 @@ pub fn medium(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(MEDIUM.into()))
 }
 
-/// A font installed with Windows; each file is mapped once per process.
+/// A font installed with the system; each file is mapped once per process.
 fn system_font(file: &'static str) -> Option<&'static [u8]> {
     type Mapped = HashMap<&'static str, Option<&'static [u8]>>;
     static MAPPED: Mutex<Option<Mapped>> = Mutex::new(None);
@@ -25,10 +31,7 @@ fn system_font(file: &'static str) -> Option<&'static [u8]> {
     *mapped
         .get_or_insert_default()
         .entry(file)
-        .or_insert_with(|| {
-            let dir = std::env::var_os("WINDIR")?;
-            fx_fs::map::map_static(&Path::new(&dir).join("Fonts").join(file))
-        })
+        .or_insert_with(|| fx_fs::map::map_static(&folder()?.join(file)))
 }
 
 fn first_of(files: &[&'static str]) -> Option<FontData> {
@@ -50,7 +53,7 @@ fn definitions() -> FontDefinitions {
     let family = defs.families.get(&FontFamily::Proportional);
     let base = family.cloned().unwrap_or_default();
     let mut medium = base.clone();
-    if let Some(regular) = first_of(&["SegUIVar.ttf", "segoeui.ttf"]) {
+    if let Some(regular) = first_of(&TEXT) {
         // The variable font contains every weight; the static one ignores the coordinate.
         let heavier = regular.clone().tweak(weight(600.0));
         defs.font_data.insert("ui-medium".into(), Arc::new(heavier));
@@ -61,7 +64,7 @@ fn definitions() -> FontDefinitions {
     }
     let name = FontFamily::Name(MEDIUM.into());
     defs.families.insert(name, medium);
-    if let Some(mono) = first_of(&["consola.ttf", "CascadiaMono.ttf"]) {
+    if let Some(mono) = first_of(&MONOSPACE) {
         // The default instance of a variable font may be heavier than normal text.
         let mono = mono.tweak(weight(400.0));
         defs.font_data.insert("mono".into(), Arc::new(mono));
@@ -69,8 +72,7 @@ fn definitions() -> FontDefinitions {
         list.insert(0, "mono".into());
     }
     let mut icon_family = base;
-    // Segoe Fluent Icons (Windows 11), else Segoe MDL2 Assets. Both share the code points.
-    let icon_font = first_of(&["SegoeIcons.ttf", "segmdl2.ttf"]);
+    let icon_font = first_of(&ICONS);
     icons::set_available(icon_font.is_some());
     if let Some(font) = icon_font {
         defs.font_data.insert("icons".into(), Arc::new(font));
@@ -88,41 +90,6 @@ pub fn install(ctx: &egui::Context) {
 
 /// Fonts for characters the UI font lacks: file and the scripts it is meant for.
 type Script = (&'static str, fn(u32) -> bool);
-
-/// In the order of size, which is the order in which they are tried for unknown characters.
-const FALLBACKS: [Script; 8] = [
-    ("LeelawUI.ttf", |c| {
-        // Thai, Lao, Khmer, Buginese
-        matches!(c, 0x0E00..=0x0EFF | 0x1780..=0x17FF | 0x19E0..=0x19FF | 0x1A00..=0x1A1F)
-    }),
-    ("segoeui.ttf", |c| {
-        // Hebrew, Arabic, Armenian, Georgian and their presentation forms
-        matches!(c, 0x0530..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF | 0x10A0..=0x10FF
-            | 0xFB13..=0xFDFF | 0xFE70..=0xFEFF)
-    }),
-    ("seguisym.ttf", |c| matches!(c, 0x2000..=0x2BFF)),
-    // From Devanagari to Sinhala
-    (
-        "Nirmala.ttc",
-        |c| matches!(c, 0x0900..=0x0DFF | 0x1CD0..=0x1CFF | 0xA8E0..=0xA8FF),
-    ),
-    ("seguiemj.ttf", |c| matches!(c, 0x1F000..=0x1FBFF)),
-    // Hangul
-    (
-        "malgun.ttf",
-        |c| matches!(c, 0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xAC00..=0xD7FF),
-    ),
-    // Kana
-    (
-        "YuGothR.ttc",
-        |c| matches!(c, 0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF61..=0xFF9F),
-    ),
-    // Ideographs, Bopomofo, CJK punctuation, full-width forms
-    ("msyh.ttc", |c| {
-        matches!(c, 0x2E80..=0x303F | 0x3100..=0x312F | 0x3190..=0x31EF | 0x3200..=0x9FFF | 0xF900..=0xFAFF
-            | 0xFE30..=0xFE4F | 0xFF00..=0xFF60 | 0xFFE0..=0xFFEF | 0x20000..=0x3FFFF)
-    }),
-];
 
 /// First the font made for the script of the character, then all the others. egui asks them in turn, checks whether the
 /// answer really has the character, and adds the font to the running font set at once: nothing has to be laid out again
@@ -194,6 +161,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn each_script_loads_only_its_own_font() {
         for (text, font) in [
@@ -210,6 +178,22 @@ mod tests {
             if system_font(font).is_some() {
                 assert_eq!(used_for(text), [font], "{text}");
             }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn other_scripts_have_fonts() {
+        for text in [
+            "資料日本",
+            "ひらがなカタカナ",
+            "한국어",
+            "العربية",
+            "שלום",
+            "ไทย",
+            "हिन्दी",
+        ] {
+            assert!(used_for(text).len() <= 2, "{text}");
         }
     }
 
