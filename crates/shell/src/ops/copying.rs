@@ -121,7 +121,9 @@ struct File {
 struct Done {
     /// What the original was like then.
     before: Facts,
-    /// The copy had another name until it was complete.
+    /// For moves: what the copy was like right after it had been made, if that is certain.
+    placed: Option<Facts>,
+    /// The copy had another name until it was complete, and that change may not be on the disk yet.
     renamed: bool,
 }
 
@@ -182,6 +184,7 @@ impl<'a> Copying<'a> {
         shared.show(None, 0, 0, true);
         let mut volume = Volume::of(&dest);
         volume.streams &= !engine.no_streams;
+        volume.in_order &= !engine.no_order;
         let mut this = Self {
             shared,
             dest_dir,
@@ -1071,7 +1074,14 @@ impl<'a> Copying<'a> {
         } else {
             held::facts(&from, false)?
         };
-        let done = |renamed| Done { before, renamed };
+        let done = |renamed| Done {
+            before,
+            placed: self
+                .moving
+                .then(|| held::after_placing(&to, &before))
+                .flatten(),
+            renamed,
+        };
         if before.is_dir() {
             return Err(Trouble::Other(held::CHANGED.into()));
         }
@@ -1134,10 +1144,15 @@ impl<'a> Copying<'a> {
                 .transpose()?;
             if let Some(lent) = lent {
                 temporary.place_lent(&to, lent)?;
-                if let Some(flushed) = flushed {
-                    self.last.lock().insert(file.folder, flushed);
-                }
-                return Ok(());
+                return Ok(match flushed {
+                    // It may not be possible to open it for that once more.
+                    Some(flushed) if !self.volume.in_order => flushed.sync_all().is_err(),
+                    Some(flushed) => {
+                        self.last.lock().insert(file.folder, flushed);
+                        true
+                    }
+                    None => true,
+                });
             }
             drop(flushed);
             match shown {
@@ -1152,9 +1167,10 @@ impl<'a> Copying<'a> {
                     temporary.place_over(&to, shown, !self.moving)
                 }
             }
+            .map(|()| true)
         };
-        place().inspect_err(|_| crew.take_back(file.size))?;
-        Ok(done(true))
+        let renamed = place().inspect_err(|_| crew.take_back(file.size))?;
+        Ok(done(renamed))
     }
 
     /// Moves of links to another volume. Returns whether it had another name first.
@@ -1222,10 +1238,13 @@ impl<'a> Copying<'a> {
     /// folders for which that cannot be had. Their originals must stay.
     ///
     /// Not right after each file, where it would be in the way of another one that is to replace the same target. One file
-    /// is enough for its folder, as the system writes down such changes in their order.
+    /// is enough for its folder, as NTFS writes down such changes in their order. For others see `make_name_last`.
     fn make_names_last(&self, copied: &[usize]) -> HashSet<usize> {
         /// So many files are tried per folder. They can be in use, or we may not write to them.
         const SOME: usize = 5;
+        if !self.volume.in_order {
+            return HashSet::new();
+        }
         let last = std::mem::take(&mut *self.last.lock());
         let mut open: HashMap<usize, Vec<&File>> = HashMap::new();
         for file in copied.iter().rev().map(|&i| &self.files[i]) {
@@ -1252,6 +1271,21 @@ impl<'a> Copying<'a> {
         open.into_keys().collect()
     }
 
+    /// Same for a single one, on drives and servers of which it is not known in which order they write. Some claim success for
+    /// a whole folder without having done anything, so that does not count.
+    fn make_name_last(&self, file: &File, target: &Path) -> bool {
+        let is_done = self.volume.in_order || file.done.get().is_some_and(|d| !d.renamed);
+        is_done
+            || held::patiently(|| {
+                if file.is_link {
+                    disk::flush_link(target)
+                } else {
+                    disk::flush(target)
+                }
+            })
+            .is_ok()
+    }
+
     /// Deletes what has arrived safely at the other volume; returns which roots are gone completely.
     fn delete_sources(&self) -> Vec<bool> {
         #[cfg(test)]
@@ -1271,7 +1305,7 @@ impl<'a> Copying<'a> {
         let board = Board::new(self, copied.iter().copied());
         crew.each_apart(self.threads, copied.len(), |n| {
             let file = &self.files[copied[n]];
-            let Some(Done { before, .. }) = file.done.get() else {
+            let Some(done @ Done { before, .. }) = file.done.get() else {
                 return;
             };
             let folder = &self.folders[file.folder];
@@ -1285,8 +1319,9 @@ impl<'a> Copying<'a> {
             };
             let problem = match board.hold(file.folder) {
                 Ok(()) if not_safe.contains(&file.folder) => Some(NOT_SAFE.to_owned()),
-                Ok(()) => match self.arrived(file, before, &source, &target) {
-                    Ok(()) => {
+                Ok(()) => match self.arrived(file, done, &source, &target) {
+                    Ok(_) if !self.make_name_last(file, &target) => Some(NOT_SAFE.to_owned()),
+                    Ok(sure) => {
                         let is_copied = || {
                             if file.is_link {
                                 Ok(disk::link_data(&target)? == disk::link_data(&source)?)
@@ -1298,7 +1333,7 @@ impl<'a> Copying<'a> {
                                 same::has_contents_of(&target, &source, &crew)
                             }
                         };
-                        held::delete_unchanged(&source, before, is_copied)
+                        held::delete_unchanged(&source, before, sure, is_copied)
                             .inspect(|()| {
                                 self.roots[file.root].shrunk.store(true, Ordering::Relaxed)
                             })
@@ -1372,21 +1407,23 @@ impl<'a> Copying<'a> {
         disk::carry_streams(&folder.source, &folder.target)
     }
 
+    /// Whether the copy is certainly still as it was made. Otherwise it may be another file by now.
     fn arrived(
         &self,
         file: &File,
-        before: &Facts,
+        Done { before, placed, .. }: &Done,
         source: &Path,
         target: &Path,
-    ) -> Result<(), &'static str> {
+    ) -> Result<bool, &'static str> {
         let copy = held::facts(target, false)
             .map_err(|_| "The copy has disappeared. The original was kept.")?;
         if held::is_same_item(source, before, target, &copy) {
             return Err("The source and the destination are the same file. It was kept.");
         }
+        let sure = placed.is_some_and(|placed| copy.is_untouched(&placed));
         if file.is_link {
             return if copy.is_link {
-                Ok(())
+                Ok(sure)
             } else {
                 Err("The copy is not complete. The original was kept.")
             };
@@ -1399,7 +1436,7 @@ impl<'a> Copying<'a> {
                 "The destination cannot store the file's additional data. The original was kept.",
             );
         }
-        Ok(())
+        Ok(sure)
     }
 
     /// One record for each selected item for which something has happened. `gone`: for moves, whose original is gone.

@@ -93,6 +93,11 @@ impl<'a> Crew<'a> {
                     active.fetch_sub(1, Ordering::AcqRel);
                 }
             }
+            // Not a single one could be started. Nothing may be left undone without a word.
+            if active.load(Ordering::Acquire) == 0 {
+                active.fetch_add(1, Ordering::AcqRel);
+                labour();
+            }
             while active.load(Ordering::Acquire) > 0 {
                 std::thread::park_timeout(Duration::from_millis(15));
                 if self.shared.control().is_cancelled() {

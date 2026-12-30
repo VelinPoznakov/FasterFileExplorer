@@ -134,6 +134,8 @@ struct Engine {
     other_volume: bool,
     /// Treat the destination as a file system without named streams (for tests).
     no_streams: bool,
+    /// Treat the destination as a file system of which nobody knows in which order it writes (for tests).
+    no_order: bool,
     guard: OnceCell<Guard>,
     items: RefCell<Items>,
     /// Only entered when Windows' engine is needed. Last, because COM objects must be gone before it is left.
@@ -181,6 +183,7 @@ impl Engine {
             hwnd,
             other_volume,
             no_streams: false,
+            no_order: false,
             guard: OnceCell::new(),
             items: RefCell::default(),
             com: OnceCell::new(),

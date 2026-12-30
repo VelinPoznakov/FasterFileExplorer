@@ -227,7 +227,7 @@ fn facts_to_compare_with_do_not_fit_a_later_change() {
     let shown = held::settled(&path).unwrap();
     save_with_coarse_time(&file, "two", 1);
     for before in [&before, &shown] {
-        let gone = held::delete_unchanged(&path, before, || Ok(read(&file) == "one"));
+        let gone = held::delete_unchanged(&path, before, true, || Ok(read(&file) == "one"));
         assert!(gone.is_err() && read(&file) == "two");
     }
     // Older files and those with exact times cost no time.
