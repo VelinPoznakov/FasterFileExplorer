@@ -13,7 +13,6 @@ use eframe::egui::{self, Id, Rect, Response, Sense, Stroke, Ui, accesskit::Role,
 use fx_core::Location;
 use fx_core::i18n::{msg, tr, trf, trn};
 use fx_core::location::same_path;
-use fx_shell::places::DriveKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -670,7 +669,7 @@ fn eject_button(ui: &Ui, app: &mut App, t: &Theme, row: &Row, rect: Rect) -> boo
     let Some(drive) = app.chrome.places.drives.get(i) else {
         return false;
     };
-    if !cfg!(windows) || !matches!(drive.kind, DriveKind::Removable | DriveKind::Optical) {
+    if !drive.ejectable {
         return false;
     }
     let root = drive.root.clone();
@@ -725,7 +724,7 @@ fn row_menu(app: &mut App, t: &Theme, row: &Row, resp: &Response) {
         }
         if loc == Location::RecycleBin {
             menu_separator(ui, t);
-            let full = app.chrome.places.bin.0 > 0;
+            let full = app.chrome.places.bin_may_be_full();
             if MenuItem::new(Icon::Delete, tr("Empty Recycle Bin"))
                 .enabled(full)
                 .show(ui, t)
@@ -734,7 +733,7 @@ fn row_menu(app: &mut App, t: &Theme, row: &Row, resp: &Response) {
                 app.push(Action::ConfirmEmptyRecycleBin);
             }
         }
-        if cfg!(windows) && matches!(loc, Location::ThisPc | Location::Network) {
+        if matches!(loc, Location::ThisPc | Location::Network) {
             menu_separator(ui, t);
             if MenuItem::new(Icon::MapDrive, tr("Map network drive"))
                 .show(ui, t)
@@ -801,6 +800,8 @@ fn tooltip(app: &App, row: &Row, resp: Response) {
             .get(*i)
             .filter(|d| d.total > 0)
             .map(|d| format!("{}\n{}", d.name, super::start::free_text(d))),
+        // Nobody knows on macOS.
+        Kind::Virtual(Location::RecycleBin) if !cfg!(windows) => None,
         Kind::Virtual(Location::RecycleBin) => {
             let (n, bytes) = app.chrome.places.bin;
             Some(if n == 0 {

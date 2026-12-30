@@ -73,13 +73,9 @@ pub fn can(app: &App) -> Can {
     }
 }
 
-/// Not possible on macOS yet.
 pub fn ejectable(app: &App, path: &std::path::Path) -> bool {
-    use fx_shell::places::DriveKind::{Optical, Removable};
-    app.chrome
-        .places
-        .drive_of(path)
-        .is_some_and(|d| cfg!(windows) && matches!(d.kind, Removable | Optical))
+    let drive = app.chrome.places.drive_of(path);
+    drive.is_some_and(|d| d.ejectable)
 }
 
 /// One button of the command row; appears in the More menu when there is no room for it.
@@ -186,7 +182,7 @@ fn blocks(app: &App, c: Can) -> Vec<Block> {
             Icon::Delete,
             tr("Empty Recycle Bin"),
             "",
-            full,
+            full || app.chrome.places.bin_may_be_full(),
             Action::ConfirmEmptyRecycleBin,
         )));
     } else {
@@ -497,11 +493,7 @@ fn more(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, rest: Vec<Block>, size: f
                 tr("What takes up the space"),
                 ToolKind::DriveMap,
             ),
-            (
-                Icon::Copy,
-                tr("Find duplicate files"),
-                ToolKind::Duplicates,
-            ),
+            (Icon::Copy, tr("Find duplicate files"), ToolKind::Duplicates),
             (Icon::DualPane, tr("Compare folders"), ToolKind::Compare),
         ] {
             item(ui, icon, text, "", true, Action::ShowTool(kind));
@@ -515,16 +507,14 @@ fn more(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, rest: Vec<Block>, size: f
             true,
             Action::NewWindow,
         );
-        if cfg!(windows) {
-            item(
-                ui,
-                Icon::MapDrive,
-                tr("Map network drive"),
-                "",
-                true,
-                Action::MapNetworkDrive,
-            );
-        }
+        item(
+            ui,
+            Icon::MapDrive,
+            tr("Map network drive"),
+            "",
+            true,
+            Action::MapNetworkDrive,
+        );
         item(
             ui,
             Icon::Search,

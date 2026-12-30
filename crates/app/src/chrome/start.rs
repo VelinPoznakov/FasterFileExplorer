@@ -407,7 +407,7 @@ fn this_pc(ui: &mut Ui, app: &mut App, t: &Theme) {
     folder_cards(ui, app, t, "pc-folder", &known);
     widgets::section(ui, t, tr("Devices and drives"));
     drive_cards(ui, app, t);
-    if cfg!(windows) && widgets::plain_button(ui, tr("Map network drive..."), true).clicked() {
+    if widgets::plain_button(ui, tr("Map network drive..."), true).clicked() {
         app.push(Action::MapNetworkDrive);
     }
 }
@@ -423,7 +423,7 @@ fn network(ui: &mut Ui, app: &mut App, t: &Theme) {
         if widgets::plain_button(ui, tr("Search again"), !loading).clicked() {
             app.chrome.places.refresh_network(&ctx);
         }
-        if cfg!(windows) && widgets::plain_button(ui, tr("Map network drive..."), true).clicked() {
+        if widgets::plain_button(ui, tr("Map network drive..."), true).clicked() {
             app.push(Action::MapNetworkDrive);
         }
         if loading {

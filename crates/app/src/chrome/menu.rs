@@ -356,10 +356,6 @@ fn single_entries(ui: &mut Ui, app: &mut App, t: &Theme, s: &Single) {
         );
         return;
     }
-    // The rest is only there on Windows so far.
-    if !cfg!(windows) {
-        return;
-    }
     entry(
         ui,
         app,
@@ -369,7 +365,7 @@ fn single_entries(ui: &mut Ui, app: &mut App, t: &Theme, s: &Single) {
         "",
         Action::OpenWith,
     );
-    if toolbar::runs_elevated(s.entry.ext()) {
+    if cfg!(windows) && toolbar::runs_elevated(s.entry.ext()) {
         entry(
             ui,
             app,
@@ -386,7 +382,7 @@ fn background(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, pos: Pos2) {
     if c.bin {
         let full = !app.pane().entries.is_empty();
         if MenuItem::new(Icon::Delete, tr("Empty Recycle Bin"))
-            .enabled(full)
+            .enabled(full || app.chrome.places.bin_may_be_full())
             .show(ui, t)
             .clicked()
         {

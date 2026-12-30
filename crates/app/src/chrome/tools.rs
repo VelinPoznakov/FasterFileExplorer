@@ -21,3 +21,47 @@ pub fn open(app: &App, kind: ToolKind) -> Option<Box<dyn Tool>> {
         ToolKind::Compare => compare::open(app),
     }
 }
+
+#[cfg(test)]
+pub mod testing {
+    use super::*;
+    use egui_kittest::Harness;
+
+    /// A tool without the rest of the program, so that nothing it asks for is done: see `actions`.
+    pub struct Bench {
+        pub tool: Box<dyn Tool>,
+        app: Option<App>,
+        frames: u32,
+        pub closed: bool,
+    }
+
+    impl Bench {
+        pub fn actions(&self) -> &[crate::Action] {
+            &self.app.as_ref().unwrap().actions
+        }
+    }
+
+    pub fn show(tool: impl Tool + 'static) -> Harness<'static, Bench> {
+        let bench = Bench {
+            tool: Box::new(tool),
+            app: None,
+            frames: 0,
+            closed: false,
+        };
+        let mut ui = Harness::builder().build_ui_state(
+            |ui, bench: &mut Bench| {
+                let app = bench.app.get_or_insert_with(|| {
+                    App::new(ui.ctx(), Default::default(), None, 0, Vec::new())
+                });
+                if !bench.closed {
+                    let theme = app.chrome.theme;
+                    bench.closed = bench.tool.show(ui, app, &theme, bench.frames == 0);
+                    bench.frames += 1;
+                }
+            },
+            bench,
+        );
+        ui.run_steps(3);
+        ui
+    }
+}

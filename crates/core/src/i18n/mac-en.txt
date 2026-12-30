@@ -76,3 +76,27 @@ tr: macOS could not start another thread.
 
 msg: Windows needs this folder. It cannot be deleted or moved.
 tr: macOS needs this folder. It cannot be deleted or moved.
+
+msg: Only the Finder shows what is in the Recycle Bin.
+tr: Only the Finder shows what is in the Trash.
+
+en: The Recycle Bin could not be looked at.
+tr: The Trash could not be looked at.
+
+msg: macOS does not let this app look into the Recycle Bin, so only the Finder can empty it. To do it here, give this app Full Disk Access in System Settings, under Privacy & Security.
+tr: macOS does not let this app look into the Trash, so only the Finder can empty it. To do it here, give this app Full Disk Access in System Settings, under Privacy & Security.
+
+msg: Not everything in the Recycle Bin can be looked at, so only the Finder can empty it.
+tr: Not everything in the Trash can be looked at, so only the Finder can empty it.
+
+msg: This item is not in the Recycle Bin. It was left alone.
+tr: This item is not in the Trash. It was left alone.
+
+en: Map network drive
+tr: Connect to server
+
+en: Map network drive...
+tr: Connect to server...
+
+en: Nothing found. Network discovery may be switched off. You can type \\server\share in the address bar.
+tr: This app does not look for computers by itself on a Mac. Connect to a server with its address.

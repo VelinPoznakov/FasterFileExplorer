@@ -225,9 +225,33 @@ fn what_does_not_work_yet_says_so() {
     let before = state(dir.path());
     let mut t = open(dir.path());
     t.click("note.txt", Modifiers::NONE);
-    t.act(Action::OpenWith);
+    t.act(Action::RunAsAdmin);
     t.idle();
     t.steps(20);
     assert!(t.h.query_all_by_label_contains(NOT_YET).next().is_some());
+    assert_eq!(state(dir.path()), before);
+}
+
+/// Only looks at the list: nothing may be opened.
+#[test]
+fn programs_to_open_with_are_listed() {
+    let dir = sample();
+    let before = state(dir.path());
+    let mut t = open(dir.path());
+    t.click("note.txt", Modifiers::NONE);
+    t.act(Action::OpenWith);
+    let listed = |t: &T| t.h.query_by_label_contains("TextEdit").is_some();
+    for _ in 0..3000 {
+        if listed(&t) {
+            break;
+        }
+        t.steps(1);
+        std::thread::sleep(std::time::Duration::from_millis(3));
+    }
+    assert!(listed(&t));
+    assert!(t.h.query_by_label_contains(", default").is_some());
+    t.key(Key::Escape, Modifiers::NONE);
+    t.steps(5);
+    assert!(!listed(&t));
     assert_eq!(state(dir.path()), before);
 }

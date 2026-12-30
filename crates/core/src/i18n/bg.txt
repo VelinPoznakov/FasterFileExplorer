@@ -898,6 +898,9 @@ tr: Свързване на мрежово устройство
 en: Map network drive...
 tr: Свързване на мрежово устройство...
 
+en: {drive} is not connected any more
+tr: {drive} вече не е свързано
+
 en: Pin
 tr: Закачане
 
@@ -2647,3 +2650,89 @@ tr: Прозорецът не може да участва във влачене
 
 msg: This name cannot be handed over.
 tr: Това име не може да бъде предадено.
+
+# ---- "Open with", servers, drives and the Trash on macOS ----
+
+en: Open "{name}" with
+tr: Отваряне на „{name}“ с
+
+en: Looking for programs...
+tr: Търсене на програми...
+
+en: The programs could not be looked up.
+tr: Програмите не можаха да бъдат намерени.
+
+en: No program says that it can open this item. You can choose one from all programs.
+tr: Никоя програма не посочва, че може да отвори този елемент. Може да изберете от всички програми.
+
+en: Default
+tr: По подразбиране
+
+en: {name}, default
+tr: {name}, по подразбиране
+
+en: Show all programs
+tr: Показване на всички програми
+
+en: Connect to server
+tr: Свързване със сървър
+
+en: Connect
+tr: Свързване
+
+en: Address of the server
+tr: Адрес на сървъра
+
+en: The address begins with smb://, afp:// or nfs://, or with https:// for WebDAV. macOS asks for your name and password.
+tr: Адресът започва с smb://, afp:// или nfs://, а за WebDAV – с https://. macOS ще ви попита за име и парола.
+
+en: The address has to begin with smb://, afp://, nfs:// or https://.
+tr: Адресът трябва да започва с smb://, afp://, nfs:// или https://.
+
+en: Leave out the password. macOS asks for it itself when it connects.
+tr: Не въвеждайте паролата тук. macOS сама я иска при свързването.
+
+en: The name of the server is missing or not valid.
+tr: Името на сървъра липсва или е невалидно.
+
+msg: macOS could not open this address.
+tr: macOS не можа да отвори този адрес.
+
+msg: macOS could not connect to the server: {reason}
+tr: macOS не можа да се свърже със сървъра: {reason}
+
+msg: This drive is not connected any more.
+tr: Това устройство вече не е свързано.
+
+msg: This drive is built into the computer. It cannot be ejected.
+tr: Това устройство е вградено в компютъра. То не може да се извади.
+
+msg: This drive is closed, but do not unplug it yet: another part of the same device is still in use. Eject that as well.
+tr: Това устройство е затворено, но още не го изключвайте: друга част от него все още се използва. Извадете и нея.
+
+en: Open in the Finder
+tr: Отваряне във Finder
+
+msg: Only the Finder shows what is in the Recycle Bin.
+tr: Само Finder показва какво има в кошчето.
+
+en: Looking at what is in there...
+tr: Преглеждане на съдържанието...
+
+en: The Recycle Bin could not be looked at.
+tr: Кошчето не можа да бъде прегледано.
+
+en: Items deleted on other drives or in iCloud Drive are not included. The Finder shows and empties them as well.
+tr: Елементите, изтрити от други устройства или от iCloud Drive, не са включени. Finder показва и изтрива и тях.
+
+msg: macOS does not let this app look into the Recycle Bin, so only the Finder can empty it. To do it here, give this app Full Disk Access in System Settings, under Privacy & Security.
+tr: macOS не позволява на това приложение да преглежда кошчето, затова само Finder може да го изпразни. За да става и оттук, дайте на приложението пълен достъп до диска в „Системни настройки“, раздел „Поверителност и сигурност“.
+
+msg: Not everything in the Recycle Bin can be looked at, so only the Finder can empty it.
+tr: Не всичко в кошчето може да се прегледа, затова само Finder може да го изпразни.
+
+msg: This item is not in the Recycle Bin. It was left alone.
+tr: Този елемент не е в кошчето. Оставен е непроменен.
+
+msg: This item was put there or changed after the question. It was left alone.
+tr: Този елемент е сложен там или променен след въпроса. Оставен е непроменен.

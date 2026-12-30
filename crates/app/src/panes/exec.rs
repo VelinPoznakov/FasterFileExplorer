@@ -61,7 +61,12 @@ pub fn handle(ctx: &egui::Context, app: &mut App, action: Action) -> Option<Acti
         Action::OpenSelection => open_selection(ctx, app),
         Action::OpenPath(path) => open_path(app, id, path),
         Action::OpenSelectionNewTab => open_in_tabs(app),
-        Action::OpenWith => with_one(app, launch::open_with),
+        Action::OpenWith if cfg!(windows) => with_one(app, launch::open_with),
+        Action::OpenWith => {
+            if let Some(path) = the_one(app) {
+                chrome::show_open_with(app, path);
+            }
+        }
         Action::RunAsAdmin => with_one(app, launch::run_as_admin),
         Action::OpenTerminal => open_terminal(app),
         Action::Properties => properties(app),
@@ -406,11 +411,18 @@ fn one_path(app: &App) -> Option<PathBuf> {
     app.pane().path_of(i)
 }
 
+/// The same, and says so if there are several.
+fn the_one(app: &mut App) -> Option<PathBuf> {
+    let path = one_path(app);
+    if path.is_none() && !app.pane().selection.is_empty() {
+        app.push(toast(tr("Select a single item in a folder to do this.")));
+    }
+    path
+}
+
 fn with_one(app: &mut App, call: fn(&Path) -> Result<(), String>) {
-    match one_path(app) {
-        Some(path) => try_in_background(app, move || call(&path)),
-        None if app.pane().selection.is_empty() => {}
-        None => app.push(toast(tr("Select a single item in a folder to do this."))),
+    if let Some(path) = the_one(app) {
+        try_in_background(app, move || call(&path));
     }
 }
 
