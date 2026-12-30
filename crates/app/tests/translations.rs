@@ -252,7 +252,7 @@ fn sources(krate: &str) -> Vec<Literal> {
             .to_string_lossy()
             .replace('\\', "/");
         // Test modules in files of their own.
-        if ["tests", "races", "i18n.rs", "testutil"]
+        if ["tests", "races", "monkey", "i18n.rs", "testutil"]
             .iter()
             .any(|t| name.contains(t))
         {
@@ -380,6 +380,7 @@ fn the_table_matches_the_program() {
     let mut all = sources("app");
     all.extend(sources("core"));
     all.extend(sources("update"));
+    all.extend(sources("shell"));
     let keys = keys(&all);
     assert!(keys.len() > 400, "the scan finds only {} texts", keys.len());
     let mut bad = Vec::new();

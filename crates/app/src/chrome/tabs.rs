@@ -143,16 +143,9 @@ fn tab(ui: &mut Ui, app: &mut App, t: &Theme, i: usize, width: f32) {
     let id = app.tabs[i].id;
     let active = i == app.active_tab;
     let loc = app.tabs[i].pane().location().clone();
-    let title = if app.tabs[i].panes.len() > 1 {
-        app.tabs[i]
-            .panes
-            .iter()
-            .map(|p| p.location().title())
-            .collect::<Vec<_>>()
-            .join(" | ")
-    } else {
-        loc.title()
-    };
+    let names = app.tabs[i].panes.iter();
+    let names = names.map(|p| app.chrome.places.name_of(p.location()));
+    let title = names.collect::<Vec<_>>().join(" | ");
     let (rect, _) = ui.allocate_exact_size(vec2(width, ui.available_height()), Sense::hover());
     let resp = ui.interact(rect, Id::unique(("tab", id)), Sense::click_and_drag());
     let rect = Rect::from_center_size(rect.center(), vec2(rect.width(), rect.height().min(30.0)));

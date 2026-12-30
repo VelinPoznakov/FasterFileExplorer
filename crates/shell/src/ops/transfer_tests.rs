@@ -742,15 +742,19 @@ fn cancel_in_the_middle_of_a_folder() {
             std::thread::yield_now();
         }
         handle.control.set_paused(true);
-        // What is being written at that moment is finished, which takes a slow drive a while.
-        std::thread::sleep(Duration::from_millis(if elsewhere() { 5_000 } else { 150 }));
-        let paused = handle.progress.lock().clone();
-        std::thread::sleep(Duration::from_millis(200));
-        assert_eq!(
-            handle.progress.lock().done,
-            paused.done,
-            "pause had no effect"
-        );
+        // What is being written at that moment is finished, which takes a slow drive a while. Without a pause the copy
+        // would come to its end.
+        let still = Duration::from_millis(if elsewhere() { 5_000 } else { 400 });
+        let (mut paused, mut since) = (handle.progress.lock().clone(), Instant::now());
+        while since.elapsed() < still {
+            assert!(start.elapsed() < PATIENCE, "no standstill");
+            std::thread::sleep(Duration::from_millis(5));
+            let now = handle.progress.lock().clone();
+            if now.done != paused.done {
+                (paused, since) = (now, Instant::now());
+            }
+        }
+        assert!(handle.outcome.is_empty(), "pause had no effect");
         assert!(paused.in_bytes && paused.total > size && paused.done < paused.total);
 
         let start = Instant::now();

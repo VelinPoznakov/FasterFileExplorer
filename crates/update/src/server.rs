@@ -9,6 +9,7 @@ struct Page {
     path: String,
     status: u16,
     /// Header lines; the length is added unless they mention it. "no length" leaves it out.
+    /// "ranges": parts can be asked for. "cut after 4": the connection breaks after that many bytes.
     head: String,
     body: Vec<u8>,
 }
@@ -43,10 +44,30 @@ impl Server {
                     }
                 }
                 let path = request.split(' ').nth(1).unwrap_or_default().to_owned();
+                let range = request
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Range: bytes="));
+                let from = range.and_then(|r| r.strip_suffix('-')?.parse::<usize>().ok());
                 requests.lock().unwrap().push(request);
                 let pages = pages.lock().unwrap();
                 let answer = match pages.iter().rev().find(|p| p.path == path) {
                     None => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec(),
+                    Some(page) if page.head.contains("ranges") || page.head.contains("cut") => {
+                        let from = from.filter(|_| page.head.contains("ranges"));
+                        let rest = &page.body[from.unwrap_or(0)..];
+                        let cut = page.head.split("cut after ").nth(1);
+                        let cut = cut.map_or(rest.len(), |n| n.parse().unwrap());
+                        let all = page.body.len();
+                        let begin = match from {
+                            Some(n) => {
+                                format!("206 X\r\nContent-Range: bytes {n}-{}/{all}", all - 1)
+                            }
+                            None => "200 X".into(),
+                        };
+                        let head =
+                            format!("HTTP/1.1 {begin}\r\nContent-Length: {}\r\n\r\n", rest.len());
+                        [head.as_bytes(), &rest[..cut.min(rest.len())]].concat()
+                    }
                     Some(page) => {
                         let length = if page.head.contains("Content-Length") {
                             page.head.clone()

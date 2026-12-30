@@ -1,11 +1,12 @@
 //! Previews that need foreign decoders (video, PDF) are made in a second process of this program, so that a crash or a
-//! hang there cannot affect the window. The helper has hardly any rights (see `process::Walls`): it is given an open file
+//! hang there cannot affect the window. The helper has hardly any rights (see `process`): it is given an open file
 //! to read.
 //! It is started when the first such preview is wanted, and ends when it has had nothing to do for a while.
 mod courtesy;
 mod pdf;
 mod process;
 mod protocol;
+mod store;
 mod stream;
 mod ten_bit;
 mod video;
@@ -14,7 +15,7 @@ mod worker;
 use crate::images::Image;
 use courtesy::Courtesy;
 use parking_lot::Mutex;
-use process::{Answer, Helper, Limits, Refusal, Walls};
+use process::{Answer, Helper, Limits, Refusal};
 use protocol::Kind;
 use std::ffi::OsString;
 use std::fs::File;
@@ -191,8 +192,8 @@ fn is_remote(path: &Path, file: &File) -> bool {
     .is_ok()
 }
 
-static DOCUMENTS: Client = Client::new(Walls::Container);
-static VIDEOS: Client = Client::new(Walls::LowRights);
+static DOCUMENTS: Client = Client::new();
+static VIDEOS: Client = Client::new();
 
 fn client(kind: Kind) -> &'static Client {
     match kind {
@@ -203,7 +204,6 @@ fn client(kind: Kind) -> &'static Client {
 
 /// Our side: one helper, one request at a time.
 struct Client {
-    walls: Walls,
     state: Mutex<State>,
     off: AtomicBool,
 }
@@ -219,9 +219,8 @@ struct State {
 }
 
 impl Client {
-    const fn new(walls: Walls) -> Self {
+    const fn new() -> Self {
         Self {
-            walls,
             state: Mutex::new(State {
                 helper: None,
                 failures: 0,
@@ -260,7 +259,7 @@ impl Client {
                 state.helper = None;
             }
             if state.helper.is_none() {
-                match Helper::start(self.walls, limits.start, give_up) {
+                match Helper::start(limits.start, give_up) {
                     Ok(helper) => {
                         state.helper = Some(helper);
                         state.has_worked = true;
