@@ -55,7 +55,7 @@ pub(super) fn read(file: &Path) -> io::Result<Option<Vec<u8>>> {
 }
 
 /// Keeps other windows from saving between our reading and writing. Without it after a while: saving matters more.
-pub(super) fn take_turn(file: &Path) -> Option<File> {
+pub(super) fn take_turn(file: &Path) -> Option<Turn> {
     let lock = with_suffix(file, ".lock");
     let begin = Instant::now();
     while begin.elapsed() < TURN {
@@ -67,6 +67,10 @@ pub(super) fn take_turn(file: &Path) -> Option<File> {
     }
     None
 }
+
+/// The lock file, which the system deletes when it is closed.
+#[cfg(windows)]
+type Turn = File;
 
 #[cfg(windows)]
 fn exclusive(lock: &Path) -> io::Result<File> {
@@ -81,13 +85,42 @@ fn exclusive(lock: &Path) -> io::Result<File> {
         .open(lock)
 }
 
-#[cfg(not(windows))]
-fn exclusive(lock: &Path) -> io::Result<File> {
-    OpenOptions::new()
+/// The lock file; it goes when this is dropped.
+#[cfg(unix)]
+pub(super) struct Turn {
+    path: PathBuf,
+    _file: File,
+}
+
+#[cfg(unix)]
+impl Drop for Turn {
+    fn drop(&mut self) {
+        // Still locked, so it is ours that is removed.
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(unix)]
+fn exclusive(lock: &Path) -> io::Result<Turn> {
+    use std::os::unix::fs::MetadataExt;
+    let file = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
-        .open(lock)
+        .open(lock)?;
+    file.try_lock()?;
+    // The one who had it before has removed it; by now somebody else may have created and locked a new one.
+    let is_current = std::fs::metadata(lock).is_ok_and(|now| {
+        file.metadata()
+            .is_ok_and(|ours| (ours.dev(), ours.ino()) == (now.dev(), now.ino()))
+    });
+    if !is_current {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    Ok(Turn {
+        path: lock.to_path_buf(),
+        _file: file,
+    })
 }
 
 /// The file's content with the changes that `mine` has made since `base`.
