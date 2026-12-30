@@ -76,6 +76,19 @@ fn attempt(from: &Path, to: &Path, patience: Patience, cancel_after: Option<Dura
     }
 }
 
+/// For files that are certainly suited.
+fn attempt_suited(from: &Path, to: &Path, patience: Patience) -> Tried {
+    let mut tried = attempt(from, to, patience, None);
+    // A virus scanner that has one of them open for a moment makes it a case for the system.
+    for _ in 0..5 {
+        if tried.result == Ok(false) {
+            std::thread::sleep(Duration::from_millis(100));
+            tried = attempt(from, to, patience, None);
+        }
+    }
+    tried
+}
+
 /// No two pieces are alike, so nothing can arrive at the wrong place unnoticed.
 fn noise(len: usize) -> Vec<u8> {
     let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ len as u64;
@@ -115,14 +128,7 @@ fn contents_arrive_whatever_the_size() {
         let data = noise(size);
         fs::write(&from, &data).unwrap();
         for patience in [DIRECT, CHANGING] {
-            let mut tried = attempt(&from, &to, patience, None);
-            // A virus scanner that has one of them open for a moment makes it a case for the system.
-            for _ in 0..5 {
-                if tried.result == Ok(false) {
-                    std::thread::sleep(Duration::from_millis(100));
-                    tried = attempt(&from, &to, patience, None);
-                }
-            }
+            let tried = attempt_suited(&from, &to, patience);
             assert_eq!(tried.result, Ok(true), "{size}");
             assert_eq!(tried.counted, size as u64);
             assert!(fs::read(&to).unwrap() == data, "{size} bytes differ");
@@ -200,7 +206,7 @@ fn everything_else_is_as_the_system_copies_it() {
             let stop = std::sync::atomic::AtomicI32::new(0);
             disk::copy_to(&from, &theirs, false, &stop, None, std::ptr::null_mut()).unwrap();
             for patience in [DIRECT, CHANGING] {
-                assert_eq!(attempt(&from, &ours, patience, None).result, Ok(true));
+                assert_eq!(attempt_suited(&from, &ours, patience).result, Ok(true));
                 let look = |path: &Path| {
                     let m = fs::metadata(path).unwrap();
                     let created_now = m.created().unwrap() > start;
@@ -360,7 +366,7 @@ fn nobody_writes_to_the_source_meanwhile() {
     assert_eq!(attempt(&from, &to, DIRECT, None).result, Ok(false));
     assert!(!to.exists());
     drop(writer);
-    assert_eq!(attempt(&from, &to, DIRECT, None).result, Ok(true));
+    assert_eq!(attempt_suited(&from, &to, DIRECT).result, Ok(true));
 }
 
 #[test]
@@ -479,7 +485,7 @@ fn a_piece_that_cannot_be_read_leaves_the_file_to_the_system() {
         assert_eq!(names(&d), ["from"]);
     }
     drop(other);
-    assert_eq!(attempt(&from, &to, DIRECT, None).result, Ok(true));
+    assert_eq!(attempt_suited(&from, &to, DIRECT).result, Ok(true));
 }
 
 /// Encrypting a file would create a key for the user, so only the decision is tested.

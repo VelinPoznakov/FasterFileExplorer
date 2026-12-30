@@ -1101,7 +1101,9 @@ fn can_undo_creation(folder: &Path) -> bool {
         return false;
     };
     // Whoever creates a file may do anything through that first handle. Its permissions only count for the next one.
-    let allowed = open(&path, DELETE.0 | FILE_READ_ATTRIBUTES.0, 0).is_ok();
+    // A virus scanner that has it open for a moment does not count: rights are checked before that.
+    let allowed = !open(&path, DELETE.0 | FILE_READ_ATTRIBUTES.0, 0)
+        .is_err_and(|e| !is(&e, ERROR_SHARING_VIOLATION));
     disk::dispose(&path, &file).is_ok() && allowed
 }
 
