@@ -1,6 +1,8 @@
-# Runs all tests. Failures become annotations, which can be read without opening the log.
+# Runs all tests, or those of the named packages. Failures become annotations, which can be read without opening the log.
+param([string[]]$Packages)
 $ErrorActionPreference = 'Continue'
-cargo test --workspace --locked --no-fail-fast 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath test.log
+$what = @(if ($Packages) { $Packages | ForEach-Object { '-p', $_ } } else { '--workspace' })
+cargo test @what --locked --no-fail-fast 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath test.log
 $code = $LASTEXITCODE
 if ($code -ne 0) {
     $lines = Get-Content test.log
