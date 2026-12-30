@@ -155,7 +155,8 @@ impl Transfer<'_> {
         if disk::facts(copy)?.size != size {
             return Err("The copy is not complete. The original was kept.".into());
         }
-        if self.mode == Mode::Far {
+        // Servers may report only now that they have no space or have lost the connection.
+        if self.mode == Mode::Far || !self.to.local {
             disk::sync_file(copy, false)?;
         }
         Ok(true)

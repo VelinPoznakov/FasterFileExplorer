@@ -83,13 +83,19 @@ pub(super) fn has_name(path: &Path) -> bool {
 }
 
 /// Components of a path, folded so that equal vectors mean the same path. Upper and lower case are the same, as on
-/// nearly every volume of a Mac.
+/// nearly every volume of a Mac, and so are both ways to store letters with marks.
 pub(crate) fn identity(path: &Path) -> Vec<Vec<u8>> {
     let Some(names) = names(path) else {
         return path.components().map(|c| os_key(c.as_os_str())).collect();
     };
     let mut key = vec![b"/".to_vec()];
-    key.extend(names.iter().map(|n| os_key(OsStr::from_bytes(n))));
+    key.extend(names.iter().map(|n| {
+        #[cfg(target_os = "macos")]
+        if let Ok(name) = std::str::from_utf8(n) {
+            return os_key(OsStr::new(&*crate::text::decomposed(name)));
+        }
+        os_key(OsStr::from_bytes(n))
+    }));
     key
 }
 

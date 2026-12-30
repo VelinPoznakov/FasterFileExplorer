@@ -6,7 +6,9 @@
 use super::copying::Buffer;
 use super::disk::{CHANGED, Dir, Facts, Kind, Result, Time, Trouble, Volume};
 use super::names::{NameSet, copy_name, free_name, temporary};
-use super::tree::{Node, Scan, children, is_finder_settings};
+use super::tree::{
+    self, Node, ONLY_IN_CLOUD, OTHER_DRIVE, Scan, children, is_finder_settings, is_only_in_cloud,
+};
 use super::{Engine, Moment, Replaced, Selected, copying, disk};
 use fx_core::entry::is_package_name;
 use fx_core::format;
@@ -72,6 +74,8 @@ struct Plan {
     made: Option<(OsString, Facts)>,
     /// Nothing is left at the source.
     gone: bool,
+    /// How often its name was taken after all.
+    tries: u32,
 }
 
 type Item = Node<Plan>;
@@ -173,6 +177,11 @@ pub fn run(
             Err(_) => return,
         }
     }
+    if !transfer.to.attributes {
+        tops.sort_by_key(|t| tree::is_attribute_name(&t.item.name));
+        tops.iter_mut()
+            .for_each(|t| tree::attribute_files_last(&mut t.item));
+    }
     if transfer.decide(&mut tops).is_err() || !transfer.has_room(&tops) {
         return;
     }
@@ -221,15 +230,17 @@ fn side(path: PathBuf, name: &OsStr, facts: &Facts) -> ConflictSide {
     }
 }
 
-/// Pipes, sockets and devices have no contents that could be copied.
-fn refuse_to_copy(facts: &Facts) -> Option<Trouble> {
-    (facts.kind == Kind::Special)
-        .then(|| "This is not a file with contents. It cannot be copied.".into())
+/// Pipes, sockets and devices have no contents that could be copied, and some files have theirs elsewhere.
+fn refuse_to_copy(dir: &Dir, name: &OsStr, facts: &Facts) -> Option<Trouble> {
+    if facts.kind == Kind::Special {
+        return Some("This is not a file with contents. It cannot be copied.".into());
+    }
+    is_only_in_cloud(dir, name).then(|| ONLY_IN_CLOUD.into())
 }
 
 /// Before anything is copied, instead of finding out afterwards that the original cannot be deleted.
-fn refuse_to_move(facts: &Facts) -> Option<Trouble> {
-    refuse_to_copy(facts).or_else(|| facts.is_locked().then(|| disk::LOCKED.into()))
+fn refuse_to_move(dir: &Dir, name: &OsStr, facts: &Facts) -> Option<Trouble> {
+    refuse_to_copy(dir, name, facts).or_else(|| facts.is_locked().then(|| disk::LOCKED.into()))
 }
 
 impl Transfer<'_> {
@@ -250,7 +261,7 @@ impl Transfer<'_> {
             } else {
                 refuse_to_copy
             };
-            if let Some(refusal) = refuse(&from.facts) {
+            if let Some(refusal) = refuse(&dir, &from.name, &from.facts) {
                 shared.error(&from.path, &refusal.text());
                 return Ok(None);
             }
@@ -360,6 +371,12 @@ impl Transfer<'_> {
         // One file to the user, whose parts belong together.
         let package = item.is_package() || there.is_dir() && is_package_name(wanted.as_bytes());
         if item.facts.is_dir() && there.is_dir() && !package {
+            // What this volume can do, and when it has written everything, has not been asked.
+            if there.device != self.device {
+                shared.error(path, OTHER_DRIVE);
+                item.plan.act = Act::Skip;
+                return;
+            }
             match self.compare_inside(source, item, path, (to, &wanted, &there), questions) {
                 Ok(()) => item.plan.act = Act::Merge(there),
                 Err(e) => {
@@ -808,6 +825,15 @@ impl Transfer<'_> {
 
     /// The destination is not as it was when the user was asked. Decides, or asks, once more.
     fn on_taken(&mut self, item: &mut Item, path: &Path, to: Place) -> Result<()> {
+        /// Some servers refuse a name as taken and find nothing there.
+        const MAX_TRIES: u32 = 100;
+        if !self.engine.shared.checkpoint() {
+            return Err(Trouble::Cancelled);
+        }
+        item.plan.tries += 1;
+        if item.plan.tries > MAX_TRIES {
+            return Err(Trouble::Exists);
+        }
         let (name, taken) = match &item.plan.act {
             Act::New(name, taken) => (name.clone(), *taken),
             _ => (item.wanted().to_owned(), Taken::Ask),

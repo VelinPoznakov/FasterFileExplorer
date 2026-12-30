@@ -264,6 +264,8 @@ pub struct Volume {
     /// Whether `How::New` and `How::Swap` can be relied on. FAT32 reports success for the latter, and replaces the item.
     pub exclusive_renames: bool,
     pub swaps: bool,
+    /// Not on another computer.
+    pub local: bool,
 }
 
 /// How a name is changed.
@@ -495,6 +497,7 @@ impl Dir {
             lasting_ids: has(0, libc::VOL_CAP_FMT_PERSISTENTOBJECTIDS),
             exclusive_renames: has(1, libc::VOL_CAP_INT_RENAME_EXCL),
             swaps: has(1, libc::VOL_CAP_INT_RENAME_SWAP),
+            local: info.f_flags & libc::MNT_LOCAL as u32 != 0,
         })
     }
 

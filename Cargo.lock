@@ -1210,6 +1210,8 @@ name = "fx_core"
 version = "0.2.0"
 dependencies = [
  "crossbeam-channel",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
  "parking_lot 0.13.0",
  "rayon",
  "serde",

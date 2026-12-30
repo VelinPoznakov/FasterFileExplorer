@@ -1,7 +1,6 @@
 //! Names: which ones are the same to a Mac, and free ones for copies.
 use fx_core::i18n::trf;
-use objc2::rc::autoreleasepool;
-use objc2_foundation::NSString;
+use fx_core::text::decomposed;
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -10,24 +9,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Longest name, in bytes.
 const MAX_NAME: usize = 255;
 
-/// The text with every letter apart from its marks. Old volumes store names like this, and to all of them both forms are the
-/// same name.
-fn decomposed(name: &str) -> String {
-    if name.is_ascii() {
-        return name.to_owned();
-    }
-    autoreleasepool(|_| {
-        NSString::from_str(name)
-            .decomposedStringWithCanonicalMapping()
-            .to_string()
-    })
-}
-
 /// Equal for all names that any volume could take for the same, and perhaps for some more. Only for planning ahead: what is
 /// the same in a folder is for the volume to say.
 pub fn key(name: &OsStr) -> Vec<u8> {
     match name.to_str() {
-        Some(text) => decomposed(&decomposed(text).to_uppercase().to_lowercase()).into_bytes(),
+        Some(text) => decomposed(&decomposed(text).to_uppercase().to_lowercase())
+            .into_owned()
+            .into_bytes(),
         None => name.as_bytes().to_vec(),
     }
 }

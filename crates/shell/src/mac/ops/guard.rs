@@ -26,11 +26,15 @@ const VITAL: [&str; 20] = [
     "/usr",
     "/var",
 ];
-const OF_THE_USER: [&str; 9] = [
+const OF_THE_USER: [&str; 12] = [
     "Desktop",
     "Documents",
     "Downloads",
     "Library",
+    // iCloud Drive, and the folders of other services. What goes there is deleted on all devices.
+    "Library/CloudStorage",
+    "Library/Mobile Documents",
+    "Library/Mobile Documents/com~apple~CloudDocs",
     "Movies",
     "Music",
     "Pictures",

@@ -39,6 +39,7 @@ use shared::Shared;
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStrExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -327,7 +328,76 @@ impl Engine {
                 .collect();
             items.retain(|i| i.folder.chain.is_disjoint(&selected));
         }
+        self.without_parts(&mut items);
         items
+    }
+
+    /// Leaves out files that belong to another selected one, see `tree::is_attribute_file`. The system takes them along, and
+    /// would delete them there if they had arrived first.
+    fn without_parts(&self, items: &mut Vec<Selected>) {
+        let parts: HashSet<_> = items
+            .iter()
+            .filter(|i| tree::is_attribute_name(&i.name))
+            .map(|i| {
+                let owner = OsStr::from_bytes(&i.name.as_bytes()[2..]).to_owned();
+                (i.folder.facts.id(), owner)
+            })
+            .collect();
+        if parts.is_empty() {
+            return;
+        }
+        let owners: HashSet<_> = items
+            .iter()
+            .map(|i| (i.folder.facts.id(), i.name.clone()))
+            .filter(|owner| parts.contains(owner))
+            .collect();
+        items.retain(|i| {
+            let Some(owner) = i.name.as_bytes().strip_prefix(b"._") else {
+                return true;
+            };
+            let owner = (i.folder.facts.id(), OsStr::from_bytes(owner).to_owned());
+            let is_part = |dir: Dir| {
+                dir.volume().is_ok_and(|v| !v.attributes) && tree::is_attribute_file(&dir, &i.name)
+            };
+            !(owners.contains(&owner) && i.folder.open().is_ok_and(is_part))
+        });
+    }
+
+    /// Why an item cannot be taken out of iCloud Drive by changing its name, if so: some of it is not on this computer.
+    /// Since macOS 14, the system downloads it by itself.
+    fn leaves_cloud(&self, item: &Selected, dest: &Folder) -> Option<Trouble> {
+        fn search(engine: &Engine, dir: &Dir, name: &OsStr, facts: &Facts) -> disk::Result<()> {
+            if !engine.shared.checkpoint() {
+                return Err(Trouble::Cancelled);
+            }
+            if !facts.is_dir() {
+                let missing = tree::is_only_in_cloud(dir, name);
+                return if missing {
+                    Err(tree::ONLY_IN_CLOUD.into())
+                } else {
+                    Ok(())
+                };
+            }
+            let inside = dir.known_child(name, facts)?;
+            for name in inside.names()? {
+                if let Some(facts) = inside.look(&name)? {
+                    search(engine, &inside, &name, &facts)?;
+                }
+            }
+            Ok(())
+        }
+        let is_cloud = |folder: &Folder| {
+            let names: Vec<&OsStr> = folder.real.iter().collect();
+            names
+                .windows(2)
+                .any(|w| w[0] == "Library" && w[1] == "Mobile Documents")
+        };
+        if !is_cloud(&item.folder) || is_cloud(dest) {
+            return None;
+        }
+        let dir = item.folder.open();
+        dir.and_then(|dir| search(self, &dir, &item.name, &item.facts))
+            .err()
     }
 
     /// Why an item must stay where it is, whatever happens to it afterwards.
@@ -499,16 +569,20 @@ impl Engine {
         for item in self.select(sources, moving, drive) {
             let is_dest = item.folder.facts.id() == dest.facts.id();
             let refusal = if item.facts.is_dir() && dest.chain.contains(&item.facts.id()) {
-                Some(INTO_ITSELF)
+                Some(INTO_ITSELF.into())
             } else if moving && is_dest {
-                Some("The item is already in this folder.")
+                Some("The item is already in this folder.".into())
             } else if moving {
-                self.refusal(&item)
+                let refusal = self.refusal(&item).map(Trouble::from);
+                refusal.or_else(|| self.leaves_cloud(&item, &dest))
             } else {
                 None
             };
             if let Some(refusal) = refusal {
-                self.shared.error(&item.path, refusal);
+                if refusal == Trouble::Cancelled {
+                    return;
+                }
+                self.shared.error(&item.path, &refusal.text());
             } else if is_dest {
                 beside.push((item, None));
             } else {
