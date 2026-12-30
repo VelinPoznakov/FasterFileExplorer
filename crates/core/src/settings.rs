@@ -502,6 +502,8 @@ mod tests {
               \"columns\": [[\"Size\", 80], [\"Rating\", 100], [\"Name\", 200], [\"Type\", null], [\"Size\", 90], [\"Created\", 1e9]],
               \"pinned\": [\"C:\\\\a\", 5, \"C:\\\\b\"],
               \"last_session\": [\"Home\", \"Nowhere\", {\"Folder\": \"C:\\\\a\"}],
+              \"second_panes\": [{\"tab\": 0}, {\"tab\": 0, \"beside\": \"Home\", \"location\": \"ThisPc\", \"left\": true}],
+              \"pane_split\": 7,
               \"folder_views\": {\"c:\\\\a\": {\"mode\": \"List\"}, \"c:\\\\b\": {\"mode\": \"Hologram\"}}}",
         );
         assert_eq!(files(&dir), ["settings.json"]);
@@ -516,6 +518,13 @@ mod tests {
             ],
             pinned: vec![r"C:\a".into(), r"C:\b".into()],
             last_session: vec![Location::Home, Location::Folder(r"C:\a".into())],
+            second_panes: vec![SecondPane {
+                tab: 0,
+                beside: Location::Home,
+                location: Location::ThisPc,
+                left: true,
+            }],
+            pane_split: 1.0,
             folder_views: HashMap::from([(r"c:\a".into(), view(ViewMode::List))]),
             folder_view_order: vec![r"c:\a".into()],
             ..Settings::default()

@@ -4,6 +4,7 @@ use crate::state::{App, Tab};
 use eframe::egui;
 use fx_core::Location;
 use fx_core::settings::{SecondPane, Settings, StartWith};
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -40,7 +41,7 @@ fn resumes(settings: &Settings, args: &[OsString]) -> bool {
     settings.start_with == StartWith::LastSession && !args.iter().any(given)
 }
 
-/// Second panes of the tabs with these locations.
+/// Second panes of the tabs with these locations; one per tab at most.
 pub fn initial_second_panes(
     settings: &Settings,
     args: &[OsString],
@@ -49,8 +50,10 @@ pub fn initial_second_panes(
     if !resumes(settings, args) {
         return Vec::new();
     }
-    let fits = |p: &&SecondPane| tabs.get(p.tab) == Some(&p.beside);
-    settings.second_panes.iter().filter(fits).cloned().collect()
+    let mut taken = HashSet::new();
+    let mut fits = |p: &&SecondPane| tabs.get(p.tab) == Some(&p.beside) && taken.insert(p.tab);
+    let panes = settings.second_panes.iter();
+    panes.filter(|p| fits(p)).cloned().collect()
 }
 
 /// The file named on the command line; its folder is opened by `initial_locations`.
@@ -234,6 +237,35 @@ mod tests {
         assert_eq!(select(&format!("/select,{text}")), Some(file.clone()));
         assert_eq!(select(dir.path().to_str().unwrap()), None);
         assert_eq!(select("--unknown"), None);
+    }
+
+    #[test]
+    fn second_panes_belong_to_their_tab() {
+        let second = |tab, beside, location| SecondPane {
+            tab,
+            beside,
+            location,
+            left: true,
+        };
+        let right = second(1, Location::RecycleBin, Location::Home);
+        let mut s = Settings {
+            start_with: StartWith::LastSession,
+            last_session: vec![Location::ThisPc, Location::RecycleBin],
+            second_panes: vec![
+                // Another window has saved other tabs, or the file was edited.
+                second(0, Location::Home, Location::Home),
+                right.clone(),
+                right.clone(),
+                second(7, Location::Home, Location::Home),
+            ],
+            ..Default::default()
+        };
+        let of =
+            |s: &Settings, a: &[OsString]| initial_second_panes(s, a, &initial_locations(s, a));
+        assert_eq!(of(&s, &[]), [right]);
+        assert_eq!(of(&s, &args(&["C:\\"])), []);
+        s.start_with = StartWith::ThisPc;
+        assert_eq!(of(&s, &[]), []);
     }
 
     #[test]
