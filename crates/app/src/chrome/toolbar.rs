@@ -497,11 +497,7 @@ fn more(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, rest: Vec<Block>, size: f
                 tr("What takes up the space"),
                 ToolKind::DriveMap,
             ),
-            (
-                Icon::Copy,
-                tr("Find duplicate files"),
-                ToolKind::Duplicates,
-            ),
+            (Icon::Copy, tr("Find duplicate files"), ToolKind::Duplicates),
             (Icon::DualPane, tr("Compare folders"), ToolKind::Compare),
         ] {
             item(ui, icon, text, "", true, Action::ShowTool(kind));
