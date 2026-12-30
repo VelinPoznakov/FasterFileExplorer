@@ -534,7 +534,8 @@ mod opengl {
 /// Text, icons, rounded and transparent shapes, a scaled image and a colour gradient, on top of the program.
 fn decorate(ctx: &Context, picture: &egui::TextureHandle) {
     let painter = ctx.debug_painter();
-    let at = |x: f32, y: f32| rect(420.0 + x, 260.0 + y, 90.0, 60.0);
+    // No edge lies exactly on the middle of a pixel: OpenGL, which counts rows from the bottom, decides those differently.
+    let at = |x: f32, y: f32| rect(420.1 + x, 260.1 + y, 90.0, 60.0);
     painter.rect_filled(at(0.0, 0.0), 14.0, Color32::from_black_alpha(140));
     painter.rect_filled(at(30.0, 25.0), 9.0, RED.gamma_multiply(0.35));
     let line = egui::Stroke::new(1.3, GREEN);
@@ -542,7 +543,7 @@ fn decorate(ctx: &Context, picture: &egui::TextureHandle) {
     painter.circle(pos2(620.0, 390.0), 31.3, BLUE, (2.0, WHITE));
     painter.line_segment([pos2(431.0, 421.0), pos2(613.0, 467.0)], line);
     painter.image(picture.id(), at(240.0, 10.0), ALL, WHITE);
-    painter.image(picture.id(), rect(660.0, 340.0, 5.0, 4.0), ALL, WHITE);
+    painter.image(picture.id(), rect(660.1, 340.1, 5.0, 4.0), ALL, WHITE);
     let shadow = egui::Shadow {
         offset: [4, 6],
         blur: 18,
@@ -621,7 +622,7 @@ fn pictures_look_like_those_of_opengl() {
                     std::fs::write(folder.join(file), bytes).unwrap();
                 }
             }
-            assert!(far * 1000 < all, "{far} of {all} pixels differ");
+            assert!(most <= 4, "a difference of {most}");
         }
     }
 }
