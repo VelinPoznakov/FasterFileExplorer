@@ -40,3 +40,8 @@ jobs:
       - name: Test
         shell: pwsh
         run: .github/test.ps1
+      - name: Open a window
+        if: ${{ !cancelled() }}
+        run: |
+          cargo build --locked
+          bash .github/window.sh
