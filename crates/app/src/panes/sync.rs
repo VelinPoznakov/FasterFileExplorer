@@ -174,6 +174,8 @@ pub fn refresh(ctx: &egui::Context, settings: &Settings, pane: &mut Pane) {
 
 /// Sort, group, filter or visibility rules changed.
 pub fn refresh_view(settings: &Settings, pane: &mut Pane) {
+    // Recognised by where the list is in memory, which a later one may take over before `view_changed` is reached.
+    pane.inner.columns = None;
     if pane.entries.len() > loader::INLINE || pane.inner.job.is_some() {
         pane.inner.pending.view = true;
         return;
