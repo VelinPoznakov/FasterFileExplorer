@@ -194,6 +194,29 @@ fn moving_a_folder_costs_little() {
     assert_eq!(f.check(), 30);
 }
 
+/// Between the listing of its parent and its own, another folder can take the place of a folder without being changed.
+#[test]
+fn a_listing_is_filed_under_the_right_folder() {
+    let f = Fixture::new();
+    f.write("a/x", "x");
+    f.write("b/y", "y");
+    let count = |folder: &str, id: &str| {
+        let id = locate(&f.root.join(id)).unwrap().id;
+        let mut found = 0;
+        list::enumerate_with(
+            &f.root.join(folder),
+            Ids::Of(id),
+            &mut DirBuffer::new(),
+            &|| false,
+            &mut |chunk| found += chunk.count(),
+        )
+        .map(|()| found)
+        .ok()
+    };
+    assert_eq!(count("a", "a"), Some(1));
+    assert_eq!(count("a", "b"), None);
+}
+
 /// While a file is open, its size can change without any news.
 #[test]
 fn folders_with_open_files_are_read() {

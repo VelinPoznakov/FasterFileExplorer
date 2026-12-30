@@ -8,7 +8,8 @@
 //!
 //! Known limits: other systems that write to the drive (dual boot) may leave no trace in the list, therefore everything is
 //! read anew after some days. The size that a folder shows for a file with several names (hard links) can lag behind, as it
-//! does without an index.
+//! does without an index. The same goes for a file that a program has kept open since before the list begins: NTFS itself
+//! brings the size in the folder up to date late, and the list has it only when the file is closed.
 mod build;
 mod file;
 mod journal;

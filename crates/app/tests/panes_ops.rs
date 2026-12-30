@@ -516,6 +516,34 @@ fn search_and_changes_in_results() {
     );
 }
 
+/// A search must not look complete when it is not.
+#[cfg(windows)]
+#[test]
+fn search_counts_folders_it_cannot_read() {
+    let dir = folder(&["open/", "open/needle.txt", "closed/", "closed/needle.txt"]);
+    let closed = dir.path().join("closed");
+    let rights = |change: &[&str]| {
+        let done = std::process::Command::new("icacls")
+            .arg(&closed)
+            .args(change)
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "{done:?}");
+    };
+    // "Everyone" by its number, as the name depends on the language. RD = list the folder.
+    rights(&["/deny", "*S-1-1-0:(RD)"]);
+    let mut t = T::open(dir.path());
+    t.act(Action::Search("needle".into()));
+    let done = |a: &fx_app::App| !a.pane().searching && a.pane().load == LoadState::Ready;
+    t.wait("results", done);
+    let found = (t.names().len(), t.pane().unread);
+    rights(&["/remove:d", "*S-1-1-0"]);
+    assert_eq!(found, (1, 1));
+    t.act(Action::Search("needle ext:txt".into()));
+    t.wait("everything", |a| done(a) && a.pane().view.order.len() == 2);
+    assert_eq!(t.pane().unread, 0);
+}
+
 #[test]
 fn inactive_tabs_catch_up() {
     let dir = folder(&["a.txt"]);

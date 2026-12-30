@@ -1,0 +1,26 @@
+# Plan for version 0.4
+
+Order: the errors found while 0.3 was reviewed, then speed. Nothing with a known way to lose data is released.
+
+## 1. Errors and gaps
+
+- Searches say how many folders they could not read: done.
+- Windows notices when a file changes while it is compressed.
+- Small files are extracted under a temporary name first, so that a crash cannot leave an incomplete one.
+- A cut that is made while an earlier one is still being pasted is not forgotten.
+- The list of licences is complete and checked.
+
+## 2. Speed
+
+- Searching a whole drive and adding up folder sizes: done on Windows with an index of our own (`crates/fs/src/index.rs`). It needs no
+  administrator rights and no Windows Search, and is checked against the list of changes that NTFS keeps, so it does not show anything outdated.
+  Only NTFS on built-in drives; everything else is read as before.
+- Large copies while the drive is still busy with earlier ones.
+- Pictures in the preview: to be measured.
+
+## Later
+
+macOS: emptying the Trash, ejecting drives, "Open with", connecting to servers, the menu of the system for files, links in zip files, updates by
+itself. An index there would need another source of changes (FSEvents).
+
+Code signing (Microsoft Store, SignPath Foundation): set aside by the owner on 2026-12-29 and again on 2026-12-30.
