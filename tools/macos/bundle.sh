@@ -13,8 +13,9 @@ program=FasterFileExplorer
 app="$out/$name.app"
 zip="$out/FasterFileExplorer-macos.zip"
 
-# The oldest system for which both halves are linked. Read by rustc.
-export MACOSX_DEPLOYMENT_TARGET=11.0
+# The oldest system for which both halves are linked. Read by rustc. Before macOS 14 files that are only in iCloud are
+# placeholders with other names, and the program has never run there.
+export MACOSX_DEPLOYMENT_TARGET=14.0
 cd "$root"
 version=$(cargo metadata --no-deps --locked --format-version 1 |
     python3 -c 'import json, sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "new_file_explorer"))')

@@ -79,12 +79,14 @@ type ShouldTerminate =
 extern "C-unwind" fn should_terminate(
     _: &AnyObject,
     _: Sel,
-    _: &NSApplication,
+    app: &NSApplication,
 ) -> NSApplicationTerminateReply {
     let window = WINDOW.lock().clone().filter(|_| BUSY.load(Relaxed));
     let Some(window) = window else {
         return NSApplicationTerminateReply::TerminateNow;
     };
+    // Nobody would see the question.
+    app.unhide(None);
     for command in [
         ViewportCommand::Minimized(false),
         ViewportCommand::Focus,

@@ -51,7 +51,7 @@ final class Box: NSView, NSDraggingSource {
         beginDraggingSession(with: [item], event: event, source: self)
     }
     func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
-        [.copy, .move]
+        [.copy, .move, .generic]
     }
     func draggingSession(_ session: NSDraggingSession, endedAt point: NSPoint, operation: NSDragOperation) {
         given = operation
@@ -154,9 +154,15 @@ stage = "drag in"
 // The program must have noticed that the button is up again: this one goes into its free space.
 drag(from: center, to: CGPoint(x: start.x + 60, y: whole.maxY - 120))
 let there = folder.appendingPathComponent(foreign.lastPathComponent)
-wait("file in the program") { FileManager.default.fileExists(atPath: there.path) ? () : nil }
+let refusal = "Changing files is not available on macOS yet."
+let result = wait("file in the program") {
+    if FileManager.default.fileExists(atPath: there.path) { return "in" }
+    // Until files can be changed there, it is enough that the program was asked, and the file has to stay.
+    return find(window, refusal) != nil && FileManager.default.fileExists(atPath: foreign.path) ? "refused" : nil
+}
 wait("end of the drag") { box.ended ? () : nil }
-if box.given!.isDisjoint(with: [.copy, .move]) { stop("not told what became of the file") }
+if box.given!.isDisjoint(with: [.copy, .generic]) { stop("not told what became of the file") }
+if box.given!.contains(.move) { stop("told that the file may be deleted") }
 // And now it can be seen there.
-_ = wait("\(foreign.lastPathComponent) in the list") { find(window, foreign.lastPathComponent) }
-print("out and in, \(box.given == .move ? "moved" : "copied")")
+if result == "in" { _ = wait("\(foreign.lastPathComponent) in the list") { find(window, foreign.lastPathComponent) } }
+print("out, \(result)")

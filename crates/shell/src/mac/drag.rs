@@ -164,18 +164,19 @@ pub fn keys(option: bool, command: bool) -> (bool, bool, bool) {
     (option && !command, command && !option, option && command)
 }
 
-/// What the program from which the files come permits.
+/// What the program from which the files come permits, and what it is told. Never that its files are moved: it might take
+/// that as leave to delete them, while we have not even begun.
 fn agree(wanted: DropAction, permitted: NSDragOperation) -> (DropAction, NSDragOperation) {
-    let candidates: &[(DropAction, NSDragOperation)] = match wanted {
+    let copy = (DropAction::Copy, NSDragOperation::Copy);
+    let link = (DropAction::Link, NSDragOperation::Link);
+    let relocate = (DropAction::Move, NSDragOperation::Generic);
+    let candidates: &[_] = match wanted {
         DropAction::None => &[],
-        DropAction::Copy => &[(DropAction::Copy, NSDragOperation::Copy)],
-        DropAction::Link => &[(DropAction::Link, NSDragOperation::Link)],
-        DropAction::Move => &[
-            (DropAction::Move, NSDragOperation::Move),
-            // This is all that is left while Command is held.
-            (DropAction::Move, NSDragOperation::Generic),
-            (DropAction::Copy, NSDragOperation::Copy),
-        ],
+        DropAction::Copy => &[copy],
+        DropAction::Link => &[link],
+        DropAction::Move if permitted.contains(NSDragOperation::Move) => &[relocate, copy],
+        // Many programs that only want to give a copy away permit `Generic` too. It is all that is left while Command is held.
+        DropAction::Move => &[copy, relocate],
     };
     let possible = candidates.iter().find(|c| permitted.contains(c.1));
     possible
@@ -309,6 +310,14 @@ mod tests {
         let of = |wanted, permitted| agree(wanted, permitted).0;
         assert_eq!(of(Move, NSDragOperation::Generic), Move);
         assert_eq!(of(Move, NSDragOperation::Copy), Copy);
+        assert_eq!(of(Move, NSDragOperation::Move), None);
+        for wanted in [Copy, Move, Link] {
+            let told = agree(wanted, all).1;
+            assert!(!told.intersects(NSDragOperation::Move | NSDragOperation::Delete));
+        }
+        let no_move = NSDragOperation::Copy | NSDragOperation::Generic | NSDragOperation::Link;
+        assert_eq!(of(Move, no_move), Copy);
+        assert_eq!(of(Move, no_move | NSDragOperation::Move), Move);
         assert_eq!(of(Copy, NSDragOperation::Move), None);
         assert_eq!(of(Link, NSDragOperation::Copy), None);
     }

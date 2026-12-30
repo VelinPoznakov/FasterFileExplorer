@@ -8,6 +8,7 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
+use std::time::SystemTime;
 use zip::System;
 use zip::result::ZipResult;
 use zip::write::{FullFileOptions, SimpleFileOptions};
@@ -32,14 +33,24 @@ pub(super) fn belongs_to_another(path: &Path) -> bool {
 pub(super) struct Details {
     mode: u32,
     companion: Option<Vec<u8>>,
+    /// Size and time of the last change.
+    state: Option<(u64, SystemTime)>,
 }
 
 impl Details {
     pub fn of(item: &File) -> io::Result<Self> {
+        let metadata = item.metadata()?;
         Ok(Self {
-            mode: item.metadata()?.mode(),
+            mode: metadata.mode(),
             companion: apple_double::read(item)?,
+            state: Some((metadata.len(), metadata.modified()?)),
         })
+    }
+
+    /// Whether the item is still as it was. If not, what has been read may be a mixture that never existed.
+    pub fn is_current(&self, item: &File) -> io::Result<bool> {
+        let metadata = item.metadata()?;
+        Ok(self.state == Some((metadata.len(), metadata.modified()?)))
     }
 
     pub fn of_dir(path: &Path) -> io::Result<Self> {

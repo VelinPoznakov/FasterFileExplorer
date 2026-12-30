@@ -834,4 +834,17 @@ mod tests {
         assert_eq!(stack.undo.len(), MAX_ENTRIES);
         assert_eq!(stack.undo[0].label, "150");
     }
+
+    /// Two items of one name, of which the second has replaced the first: what is there now belongs to neither place.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn letters_with_marks_are_the_same_however_they_are_stored() {
+        let (one, two) = ("dst/\u{439}", "dst/\u{438}\u{306}");
+        let both = outcome(vec![moved("one", one, false), moved("two", two, true)]);
+        assert_eq!(invert(&both), None);
+        let mut stack = UndoStack::default();
+        stack.push("Move".into(), &outcome(vec![moved("one", one, false)]));
+        stack.push("Move".into(), &outcome(vec![moved("two", two, true)]));
+        assert!(stack.undo.iter().all(|e| e.barrier));
+    }
 }

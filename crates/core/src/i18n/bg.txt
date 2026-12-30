@@ -2080,6 +2080,9 @@ tr: Пропуснато: символните връзки не се извли
 msg: The file keeps growing
 tr: Файлът продължава да расте
 
+msg: The file was changed while it was being compressed. Close the program that uses it and try again.
+tr: Файлът беше променен, докато се компресираше. Затворете програмата, която го използва, и опитайте отново.
+
 msg: The archive has several items of the same name; only the last one of each is extracted
 tr: В архива има няколко елемента с едно и също име; извлича се само последният от всяко
 
@@ -2569,6 +2572,9 @@ tr: Дискът не можа да се прочете или запише.
 
 msg: Too many folders inside of each other.
 tr: Твърде много папки една в друга.
+
+msg: This file is only in iCloud. Download it in the Finder first, then try again.
+tr: Този файл е само в iCloud. Първо го изтеглете във Finder и опитайте отново.
 
 msg: This is another drive that is only shown in this folder. It was left alone.
 tr: Това е друго устройство, което само се показва в тази папка. То е оставено непроменено.

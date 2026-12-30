@@ -20,7 +20,7 @@ pub fn run(engine: &Engine, items: Vec<Selected>) {
             engine,
             device: item.facts.device,
             skip_attribute_files: volume.as_ref().is_ok_and(|v| !v.attributes),
-            refuse: |_| None,
+            refuse: |_, _, _| None,
         };
         let mut node = Node::<()>::new(item.name.clone(), item.facts);
         if scan.tree(&dir, &mut node, &item.path).is_err() {
