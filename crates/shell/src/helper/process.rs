@@ -1,4 +1,5 @@
-//! Starts the helper with as few rights as possible.
+//! Starts the helper with as few rights as possible: no writing, no files but the ones handed over, no network, no other
+//! programs, and nothing of our process. If one of these walls cannot be put up there is no helper.
 use super::Spec;
 use super::protocol::{self, EXIT_IDLE};
 use crate::images::Image;
@@ -45,17 +46,6 @@ use windows::core::{Error, HSTRING, PCWSTR, PWSTR, Result, s, w};
 
 /// Memory the helper may use, far below what would disturb other programs.
 const MEMORY: usize = 512 << 20;
-/// How much a helper is shut in. Whatever the kind: no writing, no other programs, and nothing of our process. If the walls
-/// cannot be put up there is no helper; there are never lower ones instead.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Walls {
-    /// Low integrity and no privileges. Files of the user can still be read by path, and the network be reached.
-    LowRights,
-    /// Neither of these either. Not for videos: in there Windows does not find the decoders that come from its Store (HEVC,
-    /// VP9, AV1).
-    Container,
-}
-
 /// How long a helper may take. Time on the clock says little, as the computer may be busy with other things: the 5 s
 /// allowed once were exceeded by perfectly good videos. So what it does itself is measured too.
 #[derive(Clone, Copy, Debug)]
@@ -144,7 +134,6 @@ struct Effort {
 
 impl Helper {
     pub fn start(
-        walls: Walls,
         limit: Duration,
         stopped: &dyn Fn() -> bool,
     ) -> std::result::Result<Self, Refusal> {
@@ -158,10 +147,7 @@ impl Helper {
         };
         let job = step("job", job())?;
         let token = step("token", token())?;
-        let token = match walls {
-            Walls::LowRights => token,
-            Walls::Container => step("container", contained(&token))?,
-        };
+        let token = step("container", contained(&token))?;
         let ends = [raw(&child_requests), raw(&child_replies)];
         let process = step("process", spawn(&job, &token, &spec, ends))?;
         drop((child_requests, child_replies));
@@ -610,6 +596,14 @@ fn spawn(
     /// Libraries neither from other computers, nor by way of the old methods to get into every process.
     const NO_REMOTE_IMAGES: u64 = 1 << 52;
     const NO_EXTENSION_POINTS: u64 = 1 << 32;
+    /// Nor any that are not by Microsoft, or that a program with low rights has written.
+    const ONLY_MICROSOFT: u64 = 1 << 44;
+    const NO_LOW_LABEL_IMAGES: u64 = 1 << 56;
+    const PREFER_SYSTEM32: u64 = 1 << 60;
+    /// Using a handle that is not valid ends the process.
+    const STRICT_HANDLES: u64 = 1 << 24;
+    /// Reading fonts has been a way in more than once; those of the system are still there.
+    const NO_FOREIGN_FONTS: u64 = 1 << 48;
     let program = super::program()?;
     let mut command = OsString::from("\"");
     command.push(&program);
@@ -620,7 +614,13 @@ fn spawn(
     let folder = HSTRING::from(super::system_folder().as_os_str());
     let environment = environment();
     let jobs = [raw(job)];
-    let policy = NO_REMOTE_IMAGES | NO_EXTENSION_POINTS;
+    let policy = NO_REMOTE_IMAGES
+        | NO_EXTENSION_POINTS
+        | ONLY_MICROSOFT
+        | NO_LOW_LABEL_IMAGES
+        | PREFER_SYSTEM32
+        | STRICT_HANDLES
+        | NO_FOREIGN_FONTS;
     let mut attributes = Attributes::new(3)?;
     let mut info = PROCESS_INFORMATION::default();
     // SAFETY: everything passed lives until the end of this function; the command line may be written to.
