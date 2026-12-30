@@ -297,7 +297,10 @@ fn contents(ui: &mut Ui, app: &mut App, t: &Theme, which: SidePane) {
 fn nothing(ui: &mut Ui, app: &App, t: &Theme) {
     ui.add_space(24.0);
     ui.vertical_centered(|ui| {
-        ui.label(egui::RichText::new(app.pane().location().title()).font(medium(15.0)));
+        ui.label(
+            egui::RichText::new(app.chrome.places.name_of(app.pane().location()))
+                .font(medium(15.0)),
+        );
         let n = app.pane().view.order.len();
         widgets::dim(ui, t, trn(n as u64, "{n} item", "{n} items", &[]));
         ui.add_space(8.0);

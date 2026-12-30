@@ -381,6 +381,9 @@ tr: Дублиране
 en: Create shortcut
 tr: Създаване на пряк път
 
+en: {name} - Shortcut
+tr: {name} - Пряк път
+
 en: Shortcut to selection
 tr: Пряк път до избраното
 

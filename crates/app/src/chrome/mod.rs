@@ -455,7 +455,8 @@ fn close_request(ctx: &egui::Context, app: &mut App) {
 }
 
 fn update_title(ctx: &egui::Context, app: &mut App) {
-    let title = format!("{} - {}", app.pane().location().title(), crate::NAME);
+    let place = app.chrome.places.name_of(app.pane().location());
+    let title = format!("{place} - {}", crate::NAME);
     if app.chrome.window_title != title {
         ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
         app.chrome.window_title = title;
