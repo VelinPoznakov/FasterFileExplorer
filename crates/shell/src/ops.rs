@@ -37,6 +37,7 @@ use crate::util::{
 use copying::{Copying, Item, Taken};
 use crossbeam_channel::bounded;
 use fx_core::entry::{ATTR_DIRECTORY, ATTR_REPARSE_POINT};
+use fx_core::i18n::trf;
 use fx_core::ops::{
     OpControl, OpError, OpHandle, OpOutcome, OpProgress, OpRecord, OpRequest, Wake,
 };
@@ -814,6 +815,7 @@ fn create_shortcut(target: &Path, item: &IShellItem, dest_dir: &Path) -> Result<
         Some(name) => name.to_string_lossy().into_owned(),
         None => target.to_string_lossy().replace(['\\', ':', '/'], ""),
     };
+    let name = trf("{name} - Shortcut", &[("name", &name)]);
     // Reserve the name first: saving a link would overwrite an existing file.
     let mut number = 1;
     let path = loop {
@@ -822,7 +824,7 @@ fn create_shortcut(target: &Path, item: &IShellItem, dest_dir: &Path) -> Result<
         } else {
             format!(" ({number})")
         };
-        let path = dest_dir.join(format!("{name} - Shortcut{suffix}.lnk"));
+        let path = dest_dir.join(format!("{name}{suffix}.lnk"));
         match std::fs::File::create_new(disk_path(&path)) {
             Ok(_) => break path,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && number < 10_000 => {

@@ -37,6 +37,8 @@ pub struct State {
     pub asked: Option<Version>,
     /// The user has been told that this version has to be fetched by hand.
     pub told: Option<Version>,
+    /// SHA-256 of the program of which a part has been downloaded.
+    pub part: String,
     /// Programs that are or were being replaced.
     pub installs: Vec<Install>,
 }

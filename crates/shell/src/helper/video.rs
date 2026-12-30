@@ -38,6 +38,7 @@ pub(super) struct Library {
     create_attributes: CreateAttributes,
     create_byte_stream: CreateOver,
     create_reader: CreateReader,
+    register_decoder: super::store::RegisterLocal,
 }
 
 impl Library {
@@ -64,11 +65,14 @@ impl Library {
                 std::mem::transmute(get(s!("MFCreateMFByteStreamOnStream"))?);
             let create_reader = GetProcAddress(reader, s!("MFCreateSourceReaderFromByteStream"))?;
             let create_reader: CreateReader = std::mem::transmute(create_reader);
+            let register_decoder: super::store::RegisterLocal =
+                std::mem::transmute(get(s!("MFTRegisterLocal"))?);
             let library = Self {
                 create_media_type,
                 create_attributes,
                 create_byte_stream,
                 create_reader,
+                register_decoder,
             };
             startup(MF_VERSION, MFSTARTUP_LITE).ok().ok()?;
             Some(library)
@@ -125,7 +129,22 @@ const MAX_SEARCH: Duration = Duration::from_millis(700);
 pub fn frame(file: FileStream, content_type: &str, px: u32) -> Option<Image> {
     let library = Library::get()?;
     let stream: IStream = file.into();
-    let reader = library.reader(&stream, content_type).ok()?;
+    // The very beginning is often black or a logo.
+    let found = frame_at(library, &stream, content_type, px, &[1, 3, 5, 0]);
+    // Now and then Windows believes to be at the end of a camera recording after any search in it, though never without one.
+    found.or_else(|| frame_at(library, &stream, content_type, px, &[]))
+}
+
+/// The first frame that is not dark, looking from these tenths of the video on; without any, from where the video starts.
+/// A dark one is only taken if there is nothing better.
+fn frame_at(
+    library: &Library,
+    stream: &IStream,
+    content_type: &str,
+    px: u32,
+    tenths: &[u64],
+) -> Option<Image> {
+    let reader = library.reader(stream, content_type).ok()?;
     // SAFETY: plain calls on live objects.
     unsafe {
         reader
@@ -136,7 +155,13 @@ pub fn frame(file: FileStream, content_type: &str, px: u32) -> Option<Image> {
         let wanted = library.media_type().ok()?;
         wanted.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).ok()?;
         wanted.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32).ok()?;
-        reader.SetCurrentMediaType(VIDEO, None, &wanted).ok()?;
+        if reader.SetCurrentMediaType(VIDEO, None, &wanted).is_err() {
+            let format = native.GetGUID(&MF_MT_SUBTYPE).ok()?;
+            if !super::store::provide(&format, library.register_decoder) {
+                return None;
+            }
+            reader.SetCurrentMediaType(VIDEO, None, &wanted).ok()?;
+        }
         let turned = native.GetUINT32(&MF_MT_VIDEO_ROTATION).unwrap_or(0);
         let duration = reader
             .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
@@ -144,15 +169,18 @@ pub fn frame(file: FileStream, content_type: &str, px: u32) -> Option<Image> {
             .and_then(|v| u64::try_from(&v).ok())
             .unwrap_or(0);
 
-        // The very beginning is often black or a logo. A dark frame is only taken if there is nothing better.
         let mut dark = None;
-        for tenth in [1, 3, 5, 0] {
-            let position = i64::try_from(duration / 10 * tenth).unwrap_or(0);
-            if position == 0 && tenth != 0 {
+        let places = tenths
+            .iter()
+            .map(|t| Some(*t))
+            .chain(tenths.is_empty().then_some(None));
+        for tenth in places {
+            let position = i64::try_from(duration / 10 * tenth.unwrap_or(0)).unwrap_or(0);
+            if position == 0 && tenth.is_some_and(|t| t != 0) {
                 continue;
             }
             // The first frame needs no search, and some streams cannot be searched at all.
-            let first = duration == 0 && dark.is_none();
+            let first = tenth.is_none() || duration == 0 && dark.is_none();
             if !first
                 && reader
                     .SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(position))
