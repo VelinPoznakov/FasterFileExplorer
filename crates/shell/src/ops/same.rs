@@ -16,13 +16,37 @@ const PIECE: u64 = 1 << 20;
 #[cfg(test)]
 pub static COMPARED: parking_lot::Mutex<Vec<PathBuf>> = parking_lot::Mutex::new(Vec::new());
 
+/// Copies in this folder come back from the drive with a wrong bit.
+#[cfg(test)]
+pub static BAD_DRIVE: parking_lot::Mutex<Option<PathBuf>> = parking_lot::Mutex::new(None);
+
+#[cfg(test)]
+pub fn spoil(copy: &Path) {
+    let is_bad = |dir: &PathBuf| crate::util::plain(copy).starts_with(dir);
+    if BAD_DRIVE.lock().as_ref().is_some_and(is_bad) {
+        let mut data = std::fs::read(copy).unwrap();
+        if let Some(last) = data.last_mut() {
+            *last ^= 1;
+        }
+        std::fs::write(copy, data).unwrap();
+    }
+}
+
 /// Whether `copy` has all the contents of `original`. What has been compared is added to the progress. The caller sees to it that nobody writes to the original.
-pub fn has_contents_of(copy: &Path, original: &Path, crew: &Crew) -> Result<bool, Trouble> {
+/// `streams`: also those besides the main one.
+pub fn has_contents_of(
+    copy: &Path,
+    original: &Path,
+    streams: bool,
+    crew: &Crew,
+) -> Result<bool, Trouble> {
     #[cfg(test)]
     COMPARED.lock().push(crate::util::plain(original));
-    let mut streams = vec!["".into()];
-    streams.extend(disk::named_streams(original)?);
-    for stream in streams {
+    let mut names = vec!["".into()];
+    if streams {
+        names.extend(disk::named_streams(original)?);
+    }
+    for stream in names {
         let there = match open(copy, &stream) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             other => other?,
@@ -93,7 +117,7 @@ mod tests {
         let shared = Shared::new(Arc::default(), Arc::default(), quiet());
         let crew = Crew::new(&shared, 0, false);
         let (a, b) = (d.join("a"), d.join("b"));
-        let is_copy = || has_contents_of(&b, &a, &crew);
+        let is_copy = || has_contents_of(&b, &a, true, &crew);
         let piece = PIECE as usize;
         for len in [0, 1, piece - 1, piece, piece + 1, 2 * piece + 5] {
             let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();

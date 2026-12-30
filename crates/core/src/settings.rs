@@ -99,6 +99,8 @@ pub struct Settings {
     pub single_click_open: bool,
     pub compact: bool,
     pub confirm_recycle: bool,
+    /// Read every copy of a file back and compare it with the original (Windows).
+    pub check_copies: bool,
     pub folder_sizes: bool,
     /// Remember what is on the drives, so that searches need not read all of it (Windows).
     pub search_index: bool,
@@ -147,6 +149,7 @@ impl Default for Settings {
             single_click_open: false,
             compact: false,
             confirm_recycle: false,
+            check_copies: false,
             folder_sizes: false,
             search_index: true,
             side_pane: SidePane::None,

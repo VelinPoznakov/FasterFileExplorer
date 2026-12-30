@@ -156,6 +156,8 @@ pub struct Copying<'a> {
     taken: Taken,
     /// Delete the originals afterwards.
     moving: bool,
+    /// Compare each copy with its original.
+    check: bool,
     volume: Volume,
     threads: usize,
     roots: Vec<Root>,
@@ -194,6 +196,7 @@ impl<'a> Copying<'a> {
             },
             taken,
             moving,
+            check: engine.check,
             threads: volume.threads,
             volume,
             roots: Vec::new(),
@@ -711,7 +714,7 @@ impl<'a> Copying<'a> {
         self.files
             .iter()
             .filter(|f| f.fate != Fate::Skip)
-            .map(|f| f.size)
+            .map(|f| if self.check { 2 * f.size } else { f.size })
             .sum()
     }
 
@@ -1112,15 +1115,19 @@ impl<'a> Copying<'a> {
         };
         if direct {
             self.copy_data(file, &from, &to, crew)?;
-            if self.moving {
-                held::patiently(|| disk::flush(&to)).inspect_err(|_| {
-                    // Created by us just now, and not worth anything if it may be incomplete.
-                    if let Ok(facts) = held::facts(&to, false) {
-                        let _ = held::delete(&to, &facts.id);
-                    }
-                    crew.take_back(file.size);
-                })?;
-            }
+            let is_safe = || {
+                if self.moving {
+                    held::patiently(|| disk::flush(&to))?;
+                }
+                self.compare(&from, &to, crew)
+            };
+            is_safe().inspect_err(|_| {
+                // Created by us just now, and not worth anything if it may be incomplete.
+                if let Ok(facts) = held::facts(&to, false) {
+                    let _ = held::delete(&to, &facts.id);
+                }
+                crew.take_back(file.size);
+            })?;
             return Ok(done(false));
         }
         // What is there could not be deleted either.
@@ -1135,7 +1142,12 @@ impl<'a> Copying<'a> {
                 .map(Some),
             None => self.copy_data(file, &from, &temporary, crew).map(|()| None),
         };
-        let id = copied.inspect_err(|_| {
+        let compared = copied.and_then(|id| {
+            self.compare(&from, &temporary, crew)
+                .inspect_err(|_| crew.take_back(file.size))
+                .map(|()| id)
+        });
+        let id = compared.inspect_err(|_| {
             // Normally the system has done this already.
             let _ = std::fs::remove_file(&temporary);
         })?;
@@ -1200,7 +1212,22 @@ impl<'a> Copying<'a> {
         copy_by_system(file, from, to, false, crew)
     }
 
-    /// Same with rights to have until the copy is complete. Returns what was created.
+    /// If wanted: reads the copy back from the drive. Nobody else has been told about it yet.
+    fn compare(&self, from: &Path, to: &Path, crew: &Crew) -> Result<(), Trouble> {
+        if !self.check {
+            return Ok(());
+        }
+        #[cfg(test)]
+        same::spoil(to);
+        disk::forget(to);
+        if same::has_contents_of(to, from, self.volume.streams, crew)? {
+            Ok(())
+        } else {
+            Err(Trouble::Other(DIFFERENT.into()))
+        }
+    }
+
+    /// Same as `copy_data` with rights to have until the copy is complete. Returns what was created.
     fn copy_lent(
         &self,
         file: &File,
@@ -1336,7 +1363,7 @@ impl<'a> Copying<'a> {
                                 if before.changed != 0 {
                                     crew.expect(file.size);
                                 }
-                                same::has_contents_of(&target, &source, &crew)
+                                same::has_contents_of(&target, &source, true, &crew)
                             }
                         };
                         held::delete_unchanged(&source, before, sure, is_copied)
@@ -1520,6 +1547,8 @@ impl<'a> Copying<'a> {
         left
     }
 }
+
+const DIFFERENT: &str = "The copy was not the same as the original, so it was removed. Try again, and check the drive if this happens more than once.";
 
 struct Made {
     target: PathBuf,

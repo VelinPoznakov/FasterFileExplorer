@@ -16,8 +16,8 @@ use windows::Win32::Foundation::{
     ERROR_ELEVATION_REQUIRED, ERROR_ENCRYPTION_FAILED, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND,
     ERROR_HANDLE_DISK_FULL, ERROR_HANDLE_EOF, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER,
     ERROR_LOCK_VIOLATION, ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND, ERROR_PRIVILEGE_NOT_HELD,
-    ERROR_REQUEST_ABORTED, ERROR_SHARING_VIOLATION, FILETIME, HANDLE, HLOCAL, LocalFree,
-    WIN32_ERROR,
+    ERROR_REQUEST_ABORTED, ERROR_SHARING_VIOLATION, FILETIME, GENERIC_READ, HANDLE, HLOCAL,
+    LocalFree, WIN32_ERROR,
 };
 use windows::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW,
@@ -37,11 +37,11 @@ use windows::Win32::Storage::FileSystem::{
     FILE_ADD_FILE, FILE_ATTRIBUTE_NORMAL, FILE_DISPOSITION_FLAG_DELETE,
     FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
     FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_WRITE_ATTRIBUTES, FileDispositionInfo, FileDispositionInfoEx, FindClose, FindFirstFileW,
-    FindFirstStreamW, FindNextFileW, FindNextStreamW, FindStreamInfoStandard, GetDiskFreeSpaceExW,
-    GetDriveTypeW, GetVolumeInformationW, GetVolumePathNameW, MOVE_FILE_FLAGS,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_NO_BUFFERING, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_FLAGS_AND_ATTRIBUTES, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FileDispositionInfo, FileDispositionInfoEx, FindClose,
+    FindFirstFileW, FindFirstStreamW, FindNextFileW, FindNextStreamW, FindStreamInfoStandard,
+    GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeInformationW, GetVolumePathNameW, MOVE_FILE_FLAGS,
     MOVEFILE_REPLACE_EXISTING, MoveFileExW, PCOPYFILE2_PROGRESS_ROUTINE, SetFileAttributesW,
     SetFileInformationByHandle, SetFileTime, WIN32_FIND_DATAW, WIN32_FIND_STREAM_DATA,
 };
@@ -176,6 +176,14 @@ pub fn flush_open(path: &Path) -> std::result::Result<File, Trouble> {
         set_attributes(path, attrs)?;
     }
     Ok(result?)
+}
+
+/// Makes the system drop what it has of the file in memory, if possible: whoever reads it next gets what is on the drive.
+pub fn forget(path: &Path) {
+    // Only what has been written can be dropped.
+    let _ = flush(path);
+    // Opening it past the cache does the rest, unless another program has it open as well.
+    let _ = open(path, GENERIC_READ.0, FILE_FLAG_NO_BUFFERING.0);
 }
 
 /// Same for a folder and the names in it. Some drives cannot do that, and FAT only claims to have done it.

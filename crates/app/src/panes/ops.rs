@@ -110,6 +110,12 @@ pub fn launch(app: &mut App, op: Prepared) {
             dest_dir,
             entries,
         } => fx_fs::archive::start_extract(zip, dest_dir, entries, wake),
+        #[cfg(windows)]
+        request => {
+            fx_shell::ops::check_copies(app.settings.check_copies);
+            (app.panes.engine.run)(request, app.hwnd, wake)
+        }
+        #[cfg(not(windows))]
         request => (app.panes.engine.run)(request, app.hwnd, wake),
     };
     app.ops.push(RunningOp {
