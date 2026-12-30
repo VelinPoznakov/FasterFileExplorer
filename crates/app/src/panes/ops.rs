@@ -55,13 +55,15 @@ pub struct OpInner {
     pub(super) pane: Option<u64>,
     /// Start renaming the new item.
     pub(super) rename: bool,
-    /// Paste of a cut: clear the clipboard afterwards.
-    pub(super) cut: bool,
+    /// Paste of a cut (`FileClip::cut`): take it off the clipboard afterwards.
+    pub(super) cut: Option<u32>,
     pub(super) then: Option<Finish>,
     /// What an undo or redo was asked to do.
     pub(super) entry: Option<UndoEntry>,
     /// `PaneInner::moves` of every pane when the operation was started.
     pub(super) moves: Vec<(u64, u64)>,
+    /// Until it has ended.
+    pub(super) pause: Option<fx_fs::index::Pause>,
 }
 
 pub(super) type Finish = Box<dyn FnOnce(&mut App, &OpOutcome) + Send>;
@@ -97,8 +99,9 @@ pub fn launch(app: &mut App, op: Prepared) {
     let Prepared {
         label,
         request,
-        inner,
+        mut inner,
     } = op;
+    inner.pause = Some(fx_fs::index::pause());
     let wake = paced_wake(&app.ctx);
     let handle = match request {
         OpRequest::Compress { sources, zip } => fx_fs::archive::start_compress(sources, zip, wake),
@@ -261,9 +264,10 @@ fn finish(app: &mut App, op: RunningOp, outcome: OpOutcome) {
     if !outcome.records.is_empty() {
         undoing::stamp(app, new);
     }
-    if inner.cut && !outcome.records.is_empty() {
-        fx_shell::clipboard::finish_cut();
-        app.panes.cut = None;
+    if let Some(cut) = inner.cut
+        && !outcome.records.is_empty()
+    {
+        super::transfer::finish_cut(app, cut);
     }
     touch(app, &outcome);
     for pane in app.tabs.iter_mut().flat_map(|t| &mut t.panes) {

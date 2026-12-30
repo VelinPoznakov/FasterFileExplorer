@@ -101,8 +101,24 @@ pub fn show(ui: &mut Ui, app: &mut App) {
                     );
                     text = format!("{text}  \u{b7}  {scanned}");
                 }
+                let unread = (pane.unread > 0).then(|| {
+                    trn(
+                        pane.unread,
+                        "{n} folder could not be read",
+                        "{n} folders could not be read",
+                        &[],
+                    )
+                });
+                if let Some(unread) = &unread {
+                    text = format!("{text}  \u{b7}  {unread}");
+                }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.add(egui::Label::new(faint(&text)).truncate());
+                    let label = ui.add(egui::Label::new(faint(&text)).truncate());
+                    if unread.is_some() {
+                        label.on_hover_text(tr(
+                            "You have no permission to look into them, so there may be more results.",
+                        ));
+                    }
                 });
             });
         });

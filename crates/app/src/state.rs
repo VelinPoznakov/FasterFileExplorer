@@ -39,6 +39,8 @@ pub struct Pane {
     pub filter: String,
     /// Live counter while a search runs.
     pub scanned: u64,
+    /// Folders that a finished search could not look into.
+    pub unread: u64,
     pub searching: bool,
     /// Private state of the panes module (loader, watcher, rename box, scroll, type-ahead...).
     pub inner: panes::PaneInner,
@@ -418,6 +420,7 @@ impl App {
             folder_view,
             filter: String::new(),
             scanned: 0,
+            unread: 0,
             searching: false,
             inner: panes::PaneInner::default(),
         };

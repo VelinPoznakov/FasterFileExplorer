@@ -13,6 +13,7 @@ mod dialogs;
 mod explorer_entry;
 mod fonts;
 mod icons;
+pub mod indexing;
 mod keys;
 mod language;
 mod menu;

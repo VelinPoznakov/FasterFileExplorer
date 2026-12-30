@@ -1,6 +1,7 @@
 //! Input that arrives at an awkward moment: while a listing streams in, or between a change on disk and its display.
 //! The background work is replaced by hand-fed channels, so every order of events can be played through.
 use super::loader::{Job, Load, Msg, Snapshot, Update, build};
+use super::transfer::{self, Cut, Transfer};
 use super::{merge, sync};
 use crate::Action;
 use crate::state::{App, LoadState, Pane};
@@ -81,7 +82,7 @@ impl T {
             tx.send(Msg::Done {
                 last: None,
                 result: Ok(()),
-                truncated: false
+                found: Default::default()
             })
             .is_ok()
         );
@@ -187,11 +188,11 @@ fn select_all_covers_what_is_still_coming() {
         view,
         spec,
     });
-    let (result, truncated) = (Ok(()), false);
+    let (result, found) = (Ok(()), Default::default());
     let end = Msg::Done {
         last,
         result,
-        truncated,
+        found,
     };
     assert!(tx.send(end).is_ok());
     t.h.run_steps(2);
@@ -566,6 +567,44 @@ fn copying() -> (T, Arc<Mutex<Vec<OpRequest>>>, impl Fn()) {
         assert!(tx.send(outcome).is_ok());
     };
     (t, seen, finish)
+}
+
+/// Only looks at the clipboard: with another state than the current one, nothing is taken off it.
+#[test]
+fn files_cut_while_an_earlier_cut_is_pasted_stay_cut() {
+    let mut t = T::listed(&["mine"]);
+    let dir = t.pane().location().folder().unwrap().to_path_buf();
+    let (seen, tx) = slow_engine(&mut t);
+    let source = std::env::temp_dir().join("elsewhere").join("report");
+    let now = fx_shell::clipboard::sequence();
+    let earlier = Transfer::Move {
+        cut: Some(now.wrapping_sub(1)),
+    };
+    transfer::transfer(t.app(), vec![source.clone()], dir.clone(), earlier);
+    t.h.run_steps(2);
+    assert_eq!(seen.lock().len(), 1);
+    let mine = dir.join("mine");
+    t.app().panes.cut = Some(Cut::new(std::slice::from_ref(&mine)));
+    let moved = OpRecord::Moved {
+        from: source,
+        to: dir.join("report"),
+        replaced: false,
+    };
+    let outcome = OpOutcome {
+        records: vec![moved],
+        ..Default::default()
+    };
+    assert!(tx.send(outcome).is_ok());
+    t.h.run_steps(2);
+    assert!(t.app().ops.is_empty());
+    let kept = t
+        .app()
+        .panes
+        .cut
+        .as_ref()
+        .is_some_and(|c| c.contains(&mine));
+    // Unless somebody uses this computer meanwhile.
+    assert!(kept || fx_shell::clipboard::sequence() != now);
 }
 
 fn deleted(t: &mut T, name: &str) -> OpRequest {

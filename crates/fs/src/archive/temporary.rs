@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 mod system;
 
 pub(super) use system::Temporary;
+#[cfg(windows)]
+pub(super) use system::Vanishing;
 
 // Computer, process number, process start, running number. On Windows the names are those of the copy engine
 // (`fx_shell::ops::held`), so that each cleans up after the other. The two must stay the same. This engine counts from far

@@ -308,6 +308,9 @@ impl Chunk<'_> {
     pub fn is_bulk(&self) -> bool {
         true
     }
+    pub fn is_known(&self) -> bool {
+        false
+    }
 }
 
 impl<'a> Iterator for Chunk<'a> {

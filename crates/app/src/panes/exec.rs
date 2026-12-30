@@ -76,7 +76,7 @@ pub fn handle(ctx: &egui::Context, app: &mut App, action: Action) -> Option<Acti
         Action::PasteShortcut => transfer::paste_shortcut(app),
         Action::CopyPath => copy_path(app),
         Action::CopyTo(dest) => send_to(app, dest, Transfer::Copy),
-        Action::MoveTo(dest) => send_to(app, dest, Transfer::Move { cut: false }),
+        Action::MoveTo(dest) => send_to(app, dest, Transfer::Move { cut: None }),
         // Pseudo targets such as the Recycle Bin have been translated by chrome before.
         Action::Drop { dest, .. } if !dest.is_absolute() => {}
         Action::Drop {
@@ -85,7 +85,7 @@ pub fn handle(ctx: &egui::Context, app: &mut App, action: Action) -> Option<Acti
             action,
         } => match action {
             DropAction::Copy => transfer::transfer(app, paths, dest, Transfer::Copy),
-            DropAction::Move => transfer::transfer(app, paths, dest, Transfer::Move { cut: false }),
+            DropAction::Move => transfer::transfer(app, paths, dest, Transfer::Move { cut: None }),
             DropAction::Link => transfer::link(app, paths, dest),
             DropAction::None => {}
         },

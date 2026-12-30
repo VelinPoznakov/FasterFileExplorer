@@ -2,7 +2,6 @@ pub use crate::types::FileClip;
 use crate::util::{
     Global, answer_sent_messages, data_object, drop_effect, hdrop_paths, message, set_drop_effect,
 };
-use parking_lot::Mutex;
 use std::path::PathBuf;
 use std::time::Duration;
 use windows::Win32::Foundation::{HANDLE, HWND};
@@ -19,9 +18,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
 use windows::core::{Error, PCWSTR, Result as WinResult, w};
-
-/// Clipboard state (`sequence`) of the last cut that we put there or handed out.
-static CUT: Mutex<Option<u32>> = Mutex::new(None);
 
 /// Other programs hold the clipboard open for moments at a time. Some do so while waiting for this very thread to
 /// render data it has offered a moment ago, hence the need to answer them.
@@ -60,7 +56,6 @@ pub fn set_files(paths: &[PathBuf], cut: bool) -> Result<(), String> {
     // pasted at least until then.
     // SAFETY: plain call.
     let _ = patiently(|| unsafe { OleFlushClipboard() });
-    *CUT.lock() = cut.then(sequence);
     Ok(())
 }
 
@@ -158,9 +153,8 @@ pub fn get_files() -> Option<FileClip> {
     };
     // Explorer offers "copy or link" for a copy and "move" alone for a cut.
     let cut = effect.contains(DROPEFFECT_MOVE) && !effect.contains(DROPEFFECT_COPY);
-    if cut {
-        *CUT.lock() = Some(sequence());
-    }
+    // Only now, as fetching data that is rendered late counts as a change.
+    let cut = cut.then(sequence);
     (!paths.is_empty()).then_some(FileClip { paths, cut })
 }
 
@@ -170,11 +164,12 @@ pub fn has_files() -> bool {
     unsafe { IsClipboardFormatAvailable(u32::from(CF_HDROP.0)) }.is_ok()
 }
 
-/// UI-THREAD. After a cut+paste completed: clear the clipboard if it still holds that cut.
-pub fn finish_cut() {
-    let Some(cut) = CUT.lock().take() else { return };
-    if let Ok(open) = Opened::new(true)
-        // Checked with the clipboard open, when nobody else can change it.
+/// UI-THREAD. After a cut+paste completed: clear the clipboard if it still holds that cut (`FileClip::cut`), and not
+/// something that was cut or copied while the files were being moved.
+pub fn finish_cut(cut: u32) {
+    if sequence() == cut
+        && let Ok(open) = Opened::new(true)
+        // Checked again with the clipboard open, when nobody else can change it.
         && sequence() == cut
     {
         let _ = open.put(&[]);
@@ -271,42 +266,35 @@ mod tests {
             get_files(),
             Some(FileClip {
                 paths: paths.clone(),
-                cut: false
+                cut: None
             })
         );
-        finish_cut();
-        assert!(has_files(), "a copy must not be cleared");
 
         set_files(&paths, true).unwrap();
         // Rendered for good: no data object of ours is needed any more.
         // SAFETY: plain call.
         assert!(patiently(|| unsafe { OleFlushClipboard() }).is_ok());
-        assert_eq!(
-            get_files(),
-            Some(FileClip {
-                paths: paths.clone(),
-                cut: true
-            })
-        );
-        // Somebody copies something else in the meantime.
+        let clip = get_files().unwrap();
+        assert_eq!(clip.paths, paths);
+        let first = clip.cut.unwrap();
+        // Something else is copied or cut in the meantime, and the latter even pasted.
         set_files(&paths[..1], false).unwrap();
-        finish_cut();
+        finish_cut(first);
         assert!(has_files());
-        set_files(&paths, true).unwrap();
-        get_files().unwrap();
-        finish_cut();
+        set_files(&paths[..1], true).unwrap();
+        finish_cut(first);
+        let second = get_files().unwrap().cut.unwrap();
+        finish_cut(first);
+        assert!(has_files());
+        finish_cut(second);
         assert!(!has_files() && get_files().is_none());
 
         // Too long or too many for shell items: plain file list.
         let long = vec![dir.join("n".repeat(200)).join("m".repeat(200)); 3];
         set_files(&long, true).unwrap();
-        assert_eq!(
-            get_files(),
-            Some(FileClip {
-                paths: long,
-                cut: true
-            })
-        );
+        let clip = get_files().unwrap();
+        assert_eq!(clip.paths, long);
+        assert!(clip.cut.is_some());
 
         // Not recorded in the clipboard history, unlike `set_text` itself.
         // SAFETY: valid string.

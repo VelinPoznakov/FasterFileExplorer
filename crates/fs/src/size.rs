@@ -1,4 +1,5 @@
-use crate::list::{self, DirBuffer};
+use crate::index::{At, Buffers, Known};
+use crate::list;
 use crate::walk::{self, Visitor};
 use fx_core::CancelToken;
 use parking_lot::Mutex;
@@ -25,6 +26,15 @@ impl std::ops::AddAssign for DirSize {
 /// `dirs` does not count `path` itself. A file counts as itself, a link as nothing, a missing item as inaccessible.
 /// Every name of a hard-linked file counts in full.
 pub fn dir_size(path: &Path, cancel: &CancelToken) -> Option<DirSize> {
+    size_in(Known::below, path, cancel)
+}
+
+/// `known`: finds out what is known about the folders below the roots.
+fn size_in(
+    known: impl FnOnce(&[PathBuf]) -> (Known, Vec<Option<At>>),
+    path: &Path,
+    cancel: &CancelToken,
+) -> Option<DirSize> {
     if cancel.is_cancelled() {
         return None;
     }
@@ -40,11 +50,14 @@ pub fn dir_size(path: &Path, cancel: &CancelToken) -> Option<DirSize> {
         // On an error the folder may still be readable (its parent may not be): let the traversal find out.
         _ => {}
     }
+    let roots = [list::verbatim(path)];
+    let (known, places) = known(&roots);
     let sizer = Sizer {
+        known,
         cancel,
         total: Mutex::default(),
     };
-    walk::run(&sizer, vec![list::verbatim(path)]);
+    walk::run(&sizer, roots.into_iter().zip(places).collect());
     if cancel.is_cancelled() {
         None
     } else {
@@ -53,43 +66,52 @@ pub fn dir_size(path: &Path, cancel: &CancelToken) -> Option<DirSize> {
 }
 
 struct Sizer<'a> {
+    known: Known,
     cancel: &'a CancelToken,
     total: Mutex<DirSize>,
 }
 
 struct Local {
-    buffer: DirBuffer,
+    buffer: Buffers,
     size: DirSize,
 }
 
 impl Visitor for Sizer<'_> {
-    type Task = PathBuf;
+    type Task = (PathBuf, Option<At>);
     type Local = Local;
 
     fn local(&self) -> Local {
         Local {
-            buffer: DirBuffer::new(),
+            buffer: Buffers::new(),
             size: DirSize::default(),
         }
     }
 
-    fn run(&self, dir: PathBuf, local: &mut Local, spawn: &mut dyn FnMut(&mut Vec<PathBuf>)) {
+    fn run(
+        &self,
+        (dir, at): Self::Task,
+        local: &mut Local,
+        spawn: &mut dyn FnMut(&mut Vec<Self::Task>),
+    ) {
         let Local { buffer, size } = local;
         let mut subdirs = Vec::new();
-        let result = list::enumerate(&dir, buffer, &|| self.stopped(), &mut |chunk| {
-            for raw in chunk {
-                if raw.is_dir() {
-                    size.dirs += 1;
-                    if !raw.is_link() {
-                        subdirs.push(list::child(&dir, &raw.os_name()));
+        let result = self
+            .known
+            .enumerate(&dir, at, buffer, &|| self.stopped(), &mut |chunk| {
+                for raw in chunk {
+                    if raw.is_dir() {
+                        size.dirs += 1;
+                        if !raw.is_link() {
+                            let at = self.known.child(at, &raw);
+                            subdirs.push((list::child(&dir, &raw.os_name()), at));
+                        }
+                    } else {
+                        size.files += 1;
+                        size.bytes = size.bytes.saturating_add(raw.size);
                     }
-                } else {
-                    size.files += 1;
-                    size.bytes = size.bytes.saturating_add(raw.size);
                 }
-            }
-            spawn(&mut subdirs);
-        });
+                spawn(&mut subdirs);
+            });
         if result.is_err() {
             size.inaccessible += 1;
         }

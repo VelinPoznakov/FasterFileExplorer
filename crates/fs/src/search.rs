@@ -1,10 +1,12 @@
 use crate::content::{Buffers, Needles};
-use crate::list::{self, DirBuffer, RawEntry};
+use crate::index::{At, Buffers as Listings, Known};
+use crate::list::{self, Chunk, RawEntry};
 use crate::walk::{self, Visitor};
 use fx_core::query::Query;
 use fx_core::text::name_key;
 use fx_core::{CancelToken, Entry};
 use std::collections::HashSet;
+use std::io;
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -46,21 +48,43 @@ pub fn search(
     scanned: &AtomicU64,
     on_batch: &(dyn Fn(Vec<Entry>) + Sync),
 ) -> SearchStats {
+    search_in(Known::below, roots, query, opts, cancel, scanned, on_batch)
+}
+
+/// `known`: finds out what is known about the folders below the roots.
+pub(crate) fn search_in(
+    known: impl FnOnce(&[PathBuf]) -> (Known, Vec<Option<At>>),
+    roots: &[PathBuf],
+    query: &Query,
+    opts: SearchOptions,
+    cancel: &CancelToken,
+    scanned: &AtomicU64,
+    on_batch: &(dyn Fn(Vec<Entry>) + Sync),
+) -> SearchStats {
     let mut keys = HashSet::new();
-    let tasks: Vec<Task> = roots
+    let roots: Vec<PathBuf> = roots
         .iter()
         .filter(|r| keys.insert(path_key(r)))
-        .map(|r| Task::Folder(Arc::from(r.as_path())))
+        .cloned()
+        .collect();
+    let (known, places) = known(&roots);
+    let tasks: Vec<Task> = roots
+        .iter()
+        .zip(places)
+        .map(|(r, at)| Task::Folder(Arc::from(r.as_path()), at))
         .collect();
     if tasks.len() < 2 {
         keys.clear();
     }
     let searcher = Searcher {
+        starts: &roots,
         query,
         needles: Needles::new(query.content.iter().map(String::as_str)),
+        dated: query.has_date(),
         opts,
         cancel,
         roots: keys,
+        known,
         scanned,
         own_scanned: AtomicU64::new(0),
         hits: AtomicU64::new(0),
@@ -87,18 +111,22 @@ fn path_key(path: &Path) -> String {
 }
 
 enum Task {
-    Folder(Arc<Path>),
+    Folder(Arc<Path>, Option<At>),
     /// The metadata terms match, the content has to be looked at.
     Files(Vec<Entry>),
 }
 
 struct Searcher<'a> {
+    starts: &'a [PathBuf],
     query: &'a Query,
     needles: Needles,
+    /// Whether the query asks for dates.
+    dated: bool,
     opts: SearchOptions,
     cancel: &'a CancelToken,
     /// `path_key`s of the roots if there are several: each is walked once on its own, never as part of another one.
     roots: HashSet<String>,
+    known: Known,
     scanned: &'a AtomicU64,
     own_scanned: AtomicU64,
     /// Also counts the hits beyond the limit.
@@ -109,7 +137,7 @@ struct Searcher<'a> {
 }
 
 struct Local {
-    dir: DirBuffer,
+    dir: Listings,
     content: Buffers,
     hits: Vec<Entry>,
     sent: Instant,
@@ -124,7 +152,13 @@ impl Searcher<'_> {
         self.opts.include_hidden && (self.opts.include_system || raw.attrs & ATTR_SYSTEM == 0)
     }
 
-    fn folder(&self, dir: Arc<Path>, local: &mut Local, spawn: &mut dyn FnMut(&mut Vec<Task>)) {
+    fn folder(
+        &self,
+        dir: Arc<Path>,
+        at: Option<At>,
+        local: &mut Local,
+        spawn: &mut dyn FnMut(&mut Vec<Task>),
+    ) {
         let Local {
             dir: buffer,
             hits,
@@ -133,7 +167,11 @@ impl Searcher<'_> {
         } = local;
         let mut tasks = Vec::new();
         let mut files = Vec::new();
-        let result = list::enumerate(&dir, buffer, &|| self.stopped(), &mut |chunk| {
+        // What is shown always comes from the drive: NTFS does not tell the index when it brings the size of a file up to date
+        // that a program keeps open.
+        let mut look_again = false;
+        let mut take = |chunk: Chunk<'_>, look_again: &mut bool| {
+            let from_index = chunk.is_known();
             let mut count = 0;
             for raw in chunk {
                 count += 1;
@@ -144,11 +182,19 @@ impl Searcher<'_> {
                 if raw.is_dir() && !raw.is_link() {
                     let path = list::child(&dir, entry.os_name());
                     if self.roots.is_empty() || !self.roots.contains(&path_key(&path)) {
-                        tasks.push(Task::Folder(path.into()));
+                        let at = self.known.child(at, &raw);
+                        tasks.push(Task::Folder(path.into(), at));
                     }
                 }
-                if !self.matches(&entry) {
+                // Nobody tells the index when the date of a folder changes.
+                let undated = from_index && self.dated && raw.is_dir();
+                if !(self.matches(&entry) || undated && self.query.may_match(&entry)) {
                     continue;
+                }
+                if from_index {
+                    *look_again = true;
+                    tasks.clear();
+                    return;
                 }
                 if self.needles.is_empty() {
                     entry.parent = Some(dir.clone());
@@ -168,8 +214,20 @@ impl Searcher<'_> {
             }
             spawn(&mut tasks);
             self.send_if_due(hits, sent);
-        });
-        if result.is_err() {
+        };
+        let stop = || self.stopped();
+        let mut result = self
+            .known
+            .enumerate(&dir, at, buffer, &stop, &mut |c| take(c, &mut look_again));
+        if look_again {
+            result = self
+                .known
+                .enumerate_drive(&dir, at, buffer, &stop, &mut |c| take(c, &mut look_again));
+        }
+        // One that has been deleted in the meantime is not missed, except if it is where the search begins.
+        if result.is_err_and(|e| {
+            e.kind() != io::ErrorKind::NotFound || self.starts.iter().any(|s| **s == *dir)
+        }) {
             self.inaccessible.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -211,7 +269,7 @@ impl Visitor for Searcher<'_> {
             .checked_sub(BATCH_INTERVAL)
             .unwrap_or_else(Instant::now);
         Local {
-            dir: DirBuffer::new(),
+            dir: Listings::new(),
             content: Buffers::new(),
             hits: Vec::new(),
             sent,
@@ -220,7 +278,7 @@ impl Visitor for Searcher<'_> {
 
     fn run(&self, task: Task, local: &mut Local, spawn: &mut dyn FnMut(&mut Vec<Task>)) {
         match task {
-            Task::Folder(dir) => self.folder(dir, local, spawn),
+            Task::Folder(dir, at) => self.folder(dir, at, local, spawn),
             Task::Files(files) => {
                 for file in files {
                     if self.stopped() {

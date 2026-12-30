@@ -19,7 +19,9 @@ information and private file names from screenshots.
    cargo test --workspace
    ```
 
-4. Open the pull request against `dev`. The `main` branch only holds versions that are ready to be released.
+4. If you have added, removed or updated a library, run `python tools/third-party.py`, which writes the list of their licenses
+   again.
+5. Open the pull request against `dev`. The `main` branch only holds versions that are ready to be released.
 
 ## Rules that protect people's files
 

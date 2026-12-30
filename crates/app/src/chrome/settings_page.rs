@@ -74,6 +74,14 @@ pub(super) fn show(ui: &mut Ui, app: &mut App, t: &Theme, fresh: bool) -> After 
                 &mut s.folder_sizes,
                 tr("Calculate folder sizes in the background"),
             );
+            if cfg!(windows) {
+                widgets::check(
+                    ui,
+                    t,
+                    &mut s.search_index,
+                    tr("Keep a list of all files for fast searches"),
+                );
+            }
             widgets::check(ui, t, &mut s.show_checkboxes, tr("Item check boxes"));
             widgets::section(ui, t, tr("Behaviour"));
             widgets::check(

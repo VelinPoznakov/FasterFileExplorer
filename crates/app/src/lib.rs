@@ -118,6 +118,7 @@ pub fn run(mut args: Vec<OsString>) {
     let file = settings_file();
     let settings = file.as_deref().map(Settings::load).unwrap_or_default();
     chrome::set_language(&settings);
+    chrome::indexing::begin(&settings);
     let mut opening = Opening {
         startup: Some(state::Startup::begin(&settings, &args)),
         settings,

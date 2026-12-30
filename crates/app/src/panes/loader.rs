@@ -190,7 +190,7 @@ pub enum Msg {
     Done {
         last: Option<Snapshot>,
         result: Result<(), Failure>,
-        truncated: bool,
+        found: Found,
     },
 }
 
@@ -277,7 +277,7 @@ impl Collector<'_> {
             spec: self.spec.clone(),
         }
     }
-    fn finish(mut self, result: Result<(), Failure>, truncated: bool) {
+    fn finish(mut self, result: Result<(), Failure>, found: Found) {
         if self.cancel.is_cancelled() {
             return;
         }
@@ -288,7 +288,7 @@ impl Collector<'_> {
         let _ = self.tx.send(Msg::Done {
             last,
             result,
-            truncated,
+            found,
         });
         (self.wake)();
     }
@@ -299,6 +299,15 @@ enum Stage {
     Empty,
     Waiting,
     Streaming,
+}
+
+/// What a search has to say about itself.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Found {
+    /// There are more results.
+    pub truncated: bool,
+    /// So many folders could not be read.
+    pub unread: u64,
 }
 
 pub struct Request {
@@ -375,11 +384,11 @@ pub fn start(req: Request, wake: Wake) -> Load {
             interval: Duration::from_millis(80),
         };
         if let Location::Search { root, query } = &req.loc {
-            let truncated = search(root.as_deref(), query, &req.spec, &cancel, &scanned, &mut c);
-            c.finish(Ok(()), truncated);
+            let found = search(root.as_deref(), query, &req.spec, &cancel, &scanned, &mut c);
+            c.finish(Ok(()), found);
         } else {
             let result = list(&req.loc, &cancel, &mut |batch| c.add(batch));
-            c.finish(result, false);
+            c.finish(result, Found::default());
         }
     });
     load
@@ -392,7 +401,7 @@ fn search(
     cancel: &CancelToken,
     scanned: &AtomicU64,
     c: &mut Collector,
-) -> bool {
+) -> Found {
     let roots = match root {
         Some(r) => vec![r.to_path_buf()],
         None => {
@@ -406,7 +415,7 @@ fn search(
     };
     let query = Query::parse(query, now_filetime(), system::utc_offset_secs());
     if query.is_empty() {
-        return false;
+        return Found::default();
     }
     let opts = SearchOptions {
         include_hidden: spec.show_hidden,
@@ -429,7 +438,11 @@ fn search(
                 Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
             }
         }
-        worker.join().is_ok_and(|stats| stats.truncated)
+        let stats = worker.join().unwrap_or_default();
+        Found {
+            truncated: stats.truncated,
+            unread: stats.inaccessible_dirs,
+        }
     })
 }
 

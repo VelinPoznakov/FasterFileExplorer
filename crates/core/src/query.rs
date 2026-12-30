@@ -72,6 +72,21 @@ impl Query {
             .iter()
             .all(|term| term.matcher.matches(entry) != term.negate)
     }
+    pub fn has_date(&self) -> bool {
+        self.terms.iter().any(|term| term.is_date())
+    }
+    /// Like `matches_meta` for an entry whose date is not known: false only if no date would make it match.
+    pub fn may_match(&self, entry: &Entry) -> bool {
+        self.terms
+            .iter()
+            .all(|term| term.is_date() || term.matcher.matches(entry) != term.negate)
+    }
+}
+
+impl Term {
+    fn is_date(&self) -> bool {
+        matches!(self.matcher, Matcher::Modified(..))
+    }
 }
 
 impl Matcher {
