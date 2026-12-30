@@ -37,6 +37,7 @@ It copies, moves, renames and deletes files, puts them into the Trash, undoes th
 - **macOS blocks it at the first start,** because it is not registered with Apple. If you want to run it anyway: try to open it once, then go to System Settings > Privacy & Security, scroll down and click "Open Anyway"
 - It does not update itself. New versions have to be downloaded by hand
 - Zip files made by the app leave out links between files and say so. Do not use them to pack Mac apps, which often contain such links
+- Folders that macOS does not let the app read are left out of searches without a message. You can allow them in System Settings > Privacy & Security > Files and Folders
 - Not tried on a real Mac yet: files that are only in iCloud, network drives, and pulling out a USB stick during a move
 - If the app or the Mac crashes during a move to another drive, a file named `~remove-….tmp` can be left. It is an original whose complete copy has already arrived
 - Not possible yet: emptying the Trash, ejecting drives, "Open with" and connecting to servers. Please use the Finder for these

@@ -28,12 +28,20 @@ Order: errors first, then slow spots, then macOS. Nothing with a known way to lo
 
 ## 3. macOS
 
-- Needs a Mac for real use, GitHub's macOS machines for tests, and Apple's paid membership for a start without being blocked.
-- Done: the whole program builds there and browses, searches, previews and opens files, with the places, volumes, fonts, language and colours of the
-  system. It cannot change files: everything that would says so, and a test on GitHub's Macs goes through all these actions.
-- Next: an app bundle to start it from the Finder, icons and pictures, the menu bar and the shortcuts of the Mac, files on the clipboard and dragging,
-  and only then copying and moving (`clonefile` on APFS), trash and updates. Writing only after the same safety tests and an independent review as on
-  Windows.
+- Done: the app for Apple and Intel processors (macOS 14 or newer), copying, moving, renaming, deleting, Trash, undo, zip files, files on the
+  clipboard, dragging, icons, pictures and shortcuts. Two reviews by others looked for ways to lose files; what they found is fixed and tested.
+  All of it runs on GitHub's Macs before every release.
+- Before anybody should rely on it: a round by hand on a real Mac, with iCloud Drive, a stick pulled out during a move, a network folder, the
+  questions of macOS about private folders, and drags to and from the Finder, Photos and Mail.
+- Missing: emptying the Trash, ejecting drives, "Open with", connecting to servers, the menu of the system for files, links in zip files,
+  updates by itself, and a start without being blocked (Apple's paid membership).
+
+## 4. Found in the reviews, for the next version
+
+- A search says nothing about folders that it may not read (`SearchStats::inaccessible_dirs` is counted, not shown). On a Mac this can be Documents.
+- Windows: a file that changes while it is being compressed is stored without a warning, as only macOS notices it.
+- Windows: cutting files while an earlier cut is still being pasted can be forgotten when that one ends. Nothing is lost.
+- Extracting: files under 1 MB get their final name at once, so a crash can leave one incomplete.
 
 ## Later
 
