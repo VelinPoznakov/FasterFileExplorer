@@ -1,6 +1,7 @@
 //! Opening things through `/usr/bin/open`, which does what a double click in the Finder does. No shell is involved, and only
 //! absolute paths are passed on, so no name can be misread as an option or a command.
-use super::{NO_CHANGES_YET, NOT_YET};
+use super::NOT_YET;
+pub use super::ops::attributes::set_attributes;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -80,10 +81,6 @@ pub fn resolve_shortcut(_: &Path) -> Option<PathBuf> {
 
 pub fn shortcut_on_server(_: &Path) -> Option<PathBuf> {
     None
-}
-
-pub fn set_attributes(_: &Path, _: u32, _: u32) -> Result<(), String> {
-    Err(NO_CHANGES_YET.into())
 }
 
 #[cfg(test)]

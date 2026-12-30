@@ -4,7 +4,7 @@ use crate::read::SF_DATALESS;
 use fx_core::Entry;
 use fx_core::entry::{
     ATTR_DIRECTORY, ATTR_HIDDEN, ATTR_PACKAGE, ATTR_READONLY, ATTR_RECALL_ON_DATA_ACCESS,
-    ATTR_REPARSE_POINT, REPARSE_TAG_MOUNT_POINT, REPARSE_TAG_SYMLINK,
+    ATTR_REPARSE_POINT, REPARSE_TAG_MOUNT_POINT, REPARSE_TAG_SYMLINK, is_package_name,
 };
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::OpenOptions;
@@ -238,7 +238,7 @@ impl<'a> Record<'a> {
         let is_mount = mount & (libc::DIR_MNTSTATUS_MNTPOINT | DIR_MNTSTATUS_TRIGGER) != 0;
         for (applies, attr) in [
             (kind == VDIR, ATTR_DIRECTORY),
-            (kind == VDIR && is_package(name), ATTR_PACKAGE),
+            (kind == VDIR && is_package_name(name), ATTR_PACKAGE),
             (kind == VLNK || is_mount, ATTR_REPARSE_POINT),
             (
                 name.starts_with(b".") || flags & libc::UF_HIDDEN != 0,
@@ -266,60 +266,6 @@ impl<'a> Record<'a> {
             is_mount,
             links,
         })
-    }
-}
-
-/// Folders that Finder shows as one file. It asks Launch Services, which also knows the types that installed programs
-/// have declared; these are the usual ones.
-fn is_package(name: &[u8]) -> bool {
-    const EXTENSIONS: &[&str] = &[
-        "action",
-        "app",
-        "appex",
-        "aplibrary",
-        "band",
-        "bundle",
-        "component",
-        "download",
-        "dsym",
-        "fcpbundle",
-        "idea",
-        "imovielibrary",
-        "kext",
-        "key",
-        "logicx",
-        "mdimporter",
-        "mpkg",
-        "musiclibrary",
-        "numbers",
-        "pages",
-        "photoslibrary",
-        "pkg",
-        "playground",
-        "plugin",
-        "prefpane",
-        "qlgenerator",
-        "rtfd",
-        "saver",
-        "scptd",
-        "sparsebundle",
-        "tvlibrary",
-        "vst",
-        "vst3",
-        "wdgt",
-        "webarchive",
-        "workflow",
-        "xcarchive",
-        "xcdatamodeld",
-        "xcodeproj",
-        "xcworkspace",
-        "xpc",
-    ];
-    match name.iter().rposition(|&b| b == b'.') {
-        None | Some(0) => false,
-        Some(dot) => EXTENSIONS
-            .iter()
-            .any(|e| e.as_bytes().eq_ignore_ascii_case(&name[dot + 1..])),
     }
 }
 
