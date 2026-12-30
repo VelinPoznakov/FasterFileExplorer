@@ -7,7 +7,7 @@ use fx_core::entry::{ATTR_DIRECTORY, ATTR_READONLY};
 use std::ffi::{OsString, c_void};
 use std::fs::{File, OpenOptions};
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::ptr::null_mut;
 use std::sync::atomic::AtomicI32;
@@ -20,26 +20,30 @@ use windows::Win32::Foundation::{
     WIN32_ERROR,
 };
 use windows::Win32::Security::Authorization::{
-    GetNamedSecurityInfoW, GetSecurityInfo, SE_FILE_OBJECT, SetNamedSecurityInfoW, SetSecurityInfo,
+    ConvertSecurityDescriptorToStringSecurityDescriptorW,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, GetSecurityInfo,
+    SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW, SetSecurityInfo,
 };
 use windows::Win32::Security::{
     ACE_HEADER, ACL, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, GetAce,
-    GetSecurityDescriptorControl, INHERITED_ACE, OBJECT_INHERIT_ACE, OBJECT_SECURITY_INFORMATION,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
-    UNPROTECTED_DACL_SECURITY_INFORMATION,
+    GetKernelObjectSecurity, GetSecurityDescriptorControl, INHERITED_ACE, OBJECT_INHERIT_ACE,
+    OBJECT_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    SE_DACL_AUTO_INHERIT_REQ, SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
+    SetKernelObjectSecurity, SetSecurityDescriptorControl, UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
 use windows::Win32::Storage::FileSystem::{
-    BusTypeNvme, BusTypeRAID, COPY_FILE_FAIL_IF_EXISTS, COPYFILE2_EXTENDED_PARAMETERS, CopyFile2,
-    CreateDirectoryW, FILE_ATTRIBUTE_NORMAL, FILE_DISPOSITION_FLAG_DELETE,
+    BusTypeNvme, BusTypeRAID, COPY_FILE_FAIL_IF_EXISTS, COPYFILE_FLAGS,
+    COPYFILE2_EXTENDED_PARAMETERS, CREATE_NEW, CopyFile2, CreateDirectoryW, CreateFileW,
+    FILE_ATTRIBUTE_NORMAL, FILE_DISPOSITION_FLAG_DELETE,
     FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
     FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES,
-    FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES, FileDispositionInfo, FileDispositionInfoEx,
-    FindClose, FindFirstFileW, FindFirstStreamW, FindNextFileW, FindNextStreamW,
-    FindStreamInfoStandard, GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeInformationW,
-    GetVolumePathNameW, MOVE_FILE_FLAGS, MOVEFILE_REPLACE_EXISTING, MoveFileExW,
-    PCOPYFILE2_PROGRESS_ROUTINE, SetFileAttributesW, SetFileInformationByHandle, SetFileTime,
-    WIN32_FIND_DATAW, WIN32_FIND_STREAM_DATA,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_WRITE_ATTRIBUTES, FileDispositionInfo, FileDispositionInfoEx, FindClose, FindFirstFileW,
+    FindFirstStreamW, FindNextFileW, FindNextStreamW, FindStreamInfoStandard, GetDiskFreeSpaceExW,
+    GetDriveTypeW, GetVolumeInformationW, GetVolumePathNameW, MOVE_FILE_FLAGS,
+    MOVEFILE_REPLACE_EXISTING, MoveFileExW, PCOPYFILE2_PROGRESS_ROUTINE, SetFileAttributesW,
+    SetFileInformationByHandle, SetFileTime, WIN32_FIND_DATAW, WIN32_FIND_STREAM_DATA,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{
@@ -49,7 +53,7 @@ use windows::Win32::System::Ioctl::{
     StorageDeviceSeekPenaltyProperty,
 };
 use windows::Win32::System::WindowsProgramming::{DRIVE_FIXED, DRIVE_REMOVABLE};
-use windows::core::{BOOL, Error, HSTRING};
+use windows::core::{BOOL, Error, HSTRING, PWSTR};
 
 /// Why a step did not happen.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -120,18 +124,24 @@ pub fn handle(file: &File) -> HANDLE {
     HANDLE(file.as_raw_handle())
 }
 
-/// Copies one file with all its streams, attributes and the modification time. The target must not exist. An unfinished
-/// target is removed by the system. `cancel`: non-zero stops the copy.
-pub fn copy_new(
+/// Copies one file with all its streams, attributes and the modification time. An unfinished target is removed by the
+/// system. `over`: the target is there already, as an empty file of ours; otherwise it must not exist. `cancel`: non-zero
+/// stops the copy.
+pub fn copy_to(
     from: &Path,
     to: &Path,
+    over: bool,
     cancel: &AtomicI32,
     routine: PCOPYFILE2_PROGRESS_ROUTINE,
     context: *mut c_void,
 ) -> Step {
     let parameters = COPYFILE2_EXTENDED_PARAMETERS {
         dwSize: size_of::<COPYFILE2_EXTENDED_PARAMETERS>() as u32,
-        dwCopyFlags: COPY_FILE_FAIL_IF_EXISTS,
+        dwCopyFlags: if over {
+            COPYFILE_FLAGS(0)
+        } else {
+            COPY_FILE_FAIL_IF_EXISTS
+        },
         pfCancel: cancel.as_ptr().cast::<BOOL>(),
         pProgressRoutine: routine,
         pvCallbackContext: context,
@@ -377,6 +387,117 @@ impl Drop for Rights {
     fn drop(&mut self) {
         // SAFETY: allocated by the system for us.
         unsafe { LocalFree(Some(HLOCAL(self.descriptor.0))) };
+    }
+}
+
+/// A list of rights exactly as the drive keeps it. In units that are aligned as the system needs it.
+#[derive(Clone, Debug)]
+pub struct StoredRights(Vec<u64>);
+
+impl StoredRights {
+    /// Of an open file (READ_CONTROL).
+    pub fn of(file: &File) -> std::result::Result<Self, Trouble> {
+        let what = DACL_SECURITY_INFORMATION.0;
+        let mut len = 0;
+        // SAFETY: valid handle; only asks for the size. The second time the buffer is passed with its size.
+        unsafe {
+            let _ = GetKernelObjectSecurity(handle(file), what, None, 0, &mut len);
+            let mut data = vec![0u64; (len as usize).div_ceil(8)];
+            let sd = PSECURITY_DESCRIPTOR(data.as_mut_ptr().cast());
+            GetKernelObjectSecurity(handle(file), what, Some(sd), len, &mut len)?;
+            Ok(Self(data))
+        }
+    }
+
+    fn from_text(text: &HSTRING) -> std::result::Result<Self, Trouble> {
+        let (mut sd, mut len) = (PSECURITY_DESCRIPTOR::default(), 0);
+        // SAFETY: valid string; the descriptor is allocated by the system with the length it states, and freed here.
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                text,
+                SDDL_REVISION_1,
+                &mut sd,
+                Some(&mut len),
+            )?;
+            let mut data = vec![0u64; (len as usize).div_ceil(8)];
+            std::ptr::copy_nonoverlapping(
+                sd.0.cast::<u8>(),
+                data.as_mut_ptr().cast(),
+                len as usize,
+            );
+            LocalFree(Some(HLOCAL(sd.0)));
+            Ok(Self(data))
+        }
+    }
+
+    /// The same, but before everything else the owner may do anything.
+    pub fn with_owner(&self) -> std::result::Result<Self, Trouble> {
+        let mut data = self.0.clone();
+        let sd = PSECURITY_DESCRIPTOR(data.as_mut_ptr().cast());
+        let mut text = PWSTR::null();
+        // SAFETY: a copy of a valid descriptor; the string is allocated by the system and freed here.
+        let text = unsafe {
+            let what = DACL_SECURITY_INFORMATION;
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                sd,
+                SDDL_REVISION_1,
+                what,
+                &mut text,
+                None,
+            )?;
+            let owned = text.to_string();
+            LocalFree(Some(HLOCAL(text.0.cast())));
+            owned.unwrap_or_default()
+        };
+        match text.split_once('(') {
+            Some((start, rest)) => Self::from_text(&format!("{start}{OWNER}({rest}").into()),
+            None => Err(Trouble::Denied),
+        }
+    }
+
+    /// Of an open file (WRITE_DAC). Nothing is determined anew, so that they are the same afterwards even where the rights of
+    /// the folder cannot be read.
+    pub fn put_on(&self, file: &File) -> Step {
+        let mut data = self.0.clone();
+        let sd = PSECURITY_DESCRIPTOR(data.as_mut_ptr().cast());
+        let (mut control, mut revision) = (0u16, 0u32);
+        // SAFETY: valid handle; the descriptor is a copy of a valid one.
+        unsafe {
+            GetSecurityDescriptorControl(sd, &mut control, &mut revision)?;
+            if control & SE_DACL_AUTO_INHERITED.0 != 0 {
+                // Otherwise the system drops this mark.
+                let both = SE_DACL_AUTO_INHERIT_REQ | SE_DACL_AUTO_INHERITED;
+                SetSecurityDescriptorControl(sd, both, both)?;
+            }
+            SetKernelObjectSecurity(handle(file), DACL_SECURITY_INFORMATION, sd)?;
+        }
+        Ok(())
+    }
+}
+
+/// Full access for the owner.
+const OWNER: &str = "(A;;FA;;;OW)";
+
+/// New empty file that only its owner may use, with full rights and whatever the folder says about that.
+pub fn create_for_owner(path: &Path, access: u32) -> std::result::Result<File, Trouble> {
+    let mut rights = StoredRights::from_text(&format!("D:P{OWNER}").into())?;
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: rights.0.as_mut_ptr().cast(),
+        ..Default::default()
+    };
+    // SAFETY: valid string; the descriptor outlives the call, and the new handle is ours alone.
+    unsafe {
+        let file = CreateFileW(
+            &HSTRING::from(path),
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            Some(&attributes),
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )?;
+        Ok(File::from(OwnedHandle::from_raw_handle(file.0)))
     }
 }
 
@@ -764,7 +885,7 @@ mod tests {
         fs::write(&b, "old").unwrap();
         let stop = AtomicI32::new(0);
         assert_eq!(
-            copy_new(&a, &b, &stop, None, null_mut()),
+            copy_to(&a, &b, false, &stop, None, null_mut()),
             Err(Trouble::Exists)
         );
         assert_eq!(rename_new(&a, &b), Err(Trouble::Exists));
@@ -798,7 +919,7 @@ mod tests {
         assert_eq!(fs::read(&b).unwrap(), b"new");
         fs::create_dir(&a).unwrap();
         assert_eq!(
-            copy_new(&b, &a, &stop, None, null_mut()),
+            copy_to(&b, &a, false, &stop, None, null_mut()),
             Err(Trouble::Exists)
         );
         assert_eq!(rename_new(&b, &a), Err(Trouble::Exists));
@@ -810,7 +931,7 @@ mod tests {
         assert!(held::delete(&a, &id).is_err() && a.join("x").exists());
         stop.store(1, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(
-            copy_new(&b, &dir.join("c"), &stop, None, null_mut()),
+            copy_to(&b, &dir.join("c"), false, &stop, None, null_mut()),
             Err(Trouble::Cancelled)
         );
         assert!(!dir.join("c").exists());

@@ -124,22 +124,29 @@ enum Way {
 }
 
 /// Copies the file `from` with everything belonging to it to the new file `to`, both literal paths.
-/// `Ok(false)`: not suitable for this, there is no `to`, and `crew` knows of no progress.
-pub fn copy(from: &Path, to: &Path, crew: &Crew) -> Result<bool, Trouble> {
+/// `over`: it is there already, as an empty file of ours.
+/// `Ok(false)`: not suitable for this, there is no `to` (unless `over`), and `crew` knows of no progress.
+pub fn copy(from: &Path, to: &Path, over: bool, crew: &Crew) -> Result<bool, Trouble> {
     let fast = |path: &Path| path.parent().is_some_and(disk::is_fast);
     if !fast(from) || !fast(to) {
         return Ok(false);
     }
-    copy_by(from, to, crew, PATIENCE)
+    copy_by(from, to, over, crew, PATIENCE)
 }
 
-fn copy_by(from: &Path, to: &Path, crew: &Crew, patience: Patience) -> Result<bool, Trouble> {
+fn copy_by(
+    from: &Path,
+    to: &Path,
+    over: bool,
+    crew: &Crew,
+    patience: Patience,
+) -> Result<bool, Trouble> {
     let counted = AtomicU64::new(0);
     let result = Source::open(from).and_then(|source| {
         if patience.or_system && !source.is_cached(crew)? {
             return Err(Stop::Unsuited);
         }
-        let target = Target::create(to, source.size)?;
+        let target = Target::create(to, over, source.size)?;
         Line::new(&source, &target, crew, &counted, patience).run()?;
         target.finish(&source)
     });
@@ -354,10 +361,10 @@ struct Target<'a> {
 }
 
 impl<'a> Target<'a> {
-    fn create(path: &'a Path, size: u64) -> Result<Self, Stop> {
+    fn create(path: &'a Path, over: bool, size: u64) -> Result<Self, Stop> {
         let direct = OpenOptions::new()
             .write(true)
-            .create_new(true)
+            .create_new(!over)
             .access_mode(GENERIC_READ.0 | GENERIC_WRITE.0 | DELETE.0)
             // Nobody may move or delete it meanwhile. Writing is for our own second handle.
             .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)

@@ -2,7 +2,7 @@
 //! saved anew, a folder makes way for a link that leads elsewhere. So everything that destroys something opens the item
 //! first, compares it with what is known, and then works through that same handle.
 use super::clock::{self, Clock};
-use super::disk::{self, Rights, Step, Trouble, handle, open};
+use super::disk::{self, Rights, Step, StoredRights, Trouble, handle, open};
 use super::names::{NameSet, exact};
 use fx_core::entry::{ATTR_DIRECTORY, ATTR_REPARSE_POINT};
 use parking_lot::Mutex;
@@ -13,8 +13,8 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::path::{Component, Path, PathBuf};
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
 use windows::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_INVALID_FUNCTION, ERROR_INVALID_LEVEL, ERROR_INVALID_PARAMETER,
     ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION,
@@ -22,13 +22,14 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO,
-    FILE_CASE_SENSITIVE_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS, FILE_LIST_DIRECTORY,
-    FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_STANDARD_INFO, FILE_WRITE_ATTRIBUTES,
-    FileAttributeTagInfo, FileBasicInfo, FileCaseSensitiveInfo, FileIdExtdDirectoryInfo,
-    FileIdExtdDirectoryRestartInfo, FileIdInfo, FileRenameInfo, FileRenameInfoEx, FileStandardInfo,
-    GETFINALPATHNAMEBYHANDLE_FLAGS, GetFileInformationByHandle, GetFileInformationByHandleEx,
-    GetFinalPathNameByHandleW, READ_CONTROL, SetFileInformationByHandle, WRITE_DAC,
+    FILE_CASE_SENSITIVE_INFO, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_ID_EXTD_DIR_INFO,
+    FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+    FILE_RENAME_INFO, FILE_STANDARD_INFO, FILE_WRITE_ATTRIBUTES, FileAttributeTagInfo,
+    FileBasicInfo, FileCaseSensitiveInfo, FileIdExtdDirectoryInfo, FileIdExtdDirectoryRestartInfo,
+    FileIdInfo, FileRenameInfo, FileRenameInfoEx, FileStandardInfo, GETFINALPATHNAMEBYHANDLE_FLAGS,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
+    READ_CONTROL, SetFileInformationByHandle, WRITE_DAC,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -319,10 +320,22 @@ pub fn is_alias(a: &Path, b: &Path) -> bool {
 pub struct Pinned {
     file: File,
     pub facts: Facts,
+    /// We certainly may delete whatever is in it.
+    pub may_clear: bool,
 }
 
 /// `expected`: identity from an earlier look; any other folder is refused, and so is a link (unless `follow`).
 pub fn pin(path: &Path, expected: Option<&Id>, follow: bool) -> Result<Pinned, Trouble> {
+    pin_with(path, expected, follow, 0)
+}
+
+/// `more`: rights that are needed as well.
+fn pin_with(
+    path: &Path,
+    expected: Option<&Id>,
+    follow: bool,
+    more: u32,
+) -> Result<Pinned, Trouble> {
     let flags = FILE_FLAG_BACKUP_SEMANTICS.0
         | if follow {
             0
@@ -337,7 +350,7 @@ pub fn pin(path: &Path, expected: Option<&Id>, follow: bool) -> Result<Pinned, T
             .open(path)
     };
     // Reading the list is what makes the missing permission to delete (4) count.
-    let list = FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0;
+    let list = FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0 | more;
     let file = match attempt(list, 3) {
         // Somebody has already opened it for deleting or renaming. The identity is checked all the same.
         Err(e) if is(&e, ERROR_SHARING_VIOLATION) => attempt(list, 7)?,
@@ -347,7 +360,17 @@ pub fn pin(path: &Path, expected: Option<&Id>, follow: bool) -> Result<Pinned, T
     if !facts.is_dir() || (facts.is_link && !follow) || expected.is_some_and(|id| *id != facts.id) {
         return Err(Trouble::Other(CHANGED.into()));
     }
-    Ok(Pinned { file, facts })
+    Ok(Pinned {
+        file,
+        facts,
+        may_clear: more & FILE_DELETE_CHILD.0 != 0,
+    })
+}
+
+/// Same for a folder in which files are created, some of which may have to be deleted again.
+pub fn pin_for_new(path: &Path, expected: &Id) -> Result<Pinned, Trouble> {
+    pin_with(path, Some(expected), false, FILE_DELETE_CHILD.0)
+        .or_else(|_| pin_target(path, expected))
 }
 
 /// Same for a folder that only receives something, and may not be readable for us.
@@ -357,7 +380,11 @@ pub fn pin_target(path: &Path, expected: &Id) -> Result<Pinned, Trouble> {
             let file = open(path, FILE_READ_ATTRIBUTES.0, FILE_FLAG_OPEN_REPARSE_POINT.0)?;
             let facts = facts_of(&file)?;
             if facts.id == *expected {
-                Ok(Pinned { file, facts })
+                Ok(Pinned {
+                    file,
+                    facts,
+                    may_clear: false,
+                })
             } else {
                 Err(Trouble::Other(CHANGED.into()))
             }
@@ -787,6 +814,16 @@ impl Temporary {
         Ok(())
     }
 
+    /// Same for a file created with `lent` rights, which end with this. At every moment it either can be deleted or is complete.
+    pub fn place_lent(self, to: &Path, lent: &Lent) -> Step {
+        let file = open(&self.path, WRITE_DAC.0, FILE_FLAG_OPEN_REPARSE_POINT.0)?;
+        lent.more.put_on(&file)?;
+        self.place_new(to)?;
+        // If only this fails, its owner may do more with the file than others, which is no reason to make a fuss.
+        let _ = lent.usual.put_on(&file);
+        Ok(())
+    }
+
     /// In the place of the file that was shown. `keep_identity`: with its creation time and permissions.
     pub fn place_over(mut self, to: &Path, shown: &Facts, keep_identity: bool) -> Step {
         if keep_identity && !shown.is_link && std::fs::symlink_metadata(to).is_ok() {
@@ -970,8 +1007,79 @@ pub fn clean_up(folder: &Path) {
     }
 }
 
-/// Whether files we create in `folder` can be renamed and deleted by us. Otherwise a temporary file could not be got rid of.
-pub fn can_undo_creation(folder: &Path) -> bool {
+/// Where a folder does not even let the creator of a file delete it, an incomplete one could not be removed if this process
+/// came to a sudden end. So its owner gets full rights to it from the first moment until it is complete.
+#[derive(Clone, Debug)]
+pub struct Lent {
+    /// The rights every new file gets in the folder.
+    usual: Arc<StoredRights>,
+    /// Those, and full rights for the owner.
+    more: Arc<StoredRights>,
+}
+
+impl Lent {
+    fn in_folder(folder: &Path) -> Result<Self, Trouble> {
+        // Of this one nothing but the rights is of interest. It is never seen by anybody.
+        let path = folder.join(temporary_name());
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .access_mode(DELETE.0 | READ_CONTROL.0)
+            .open(&path)?;
+        let usual = StoredRights::of(&file);
+        disk::dispose(&path, &file)?;
+        let usual = usual?;
+        let this = Self {
+            more: Arc::new(usual.with_owner()?),
+            usual: Arc::new(usual),
+        };
+        // Not on every server does this have the effect it should. If it has not, the file still goes with its handle.
+        let path = folder.join(temporary_name());
+        let file = this.create(&path)?;
+        let works = open(&path, Self::NEEDED, 0)
+            .map_err(Trouble::from)
+            .and_then(|file| this.usual.put_on(&file));
+        disk::dispose(&path, &file)?;
+        works.map(|()| this)
+    }
+
+    /// All that is done with a file that has these rights.
+    const NEEDED: u32 = DELETE.0
+        | WRITE_DAC.0
+        | FILE_GENERIC_READ.0
+        | FILE_GENERIC_WRITE.0
+        | FILE_WRITE_ATTRIBUTES.0;
+
+    /// Creates the empty file `path`.
+    pub fn create(&self, path: &Path) -> Result<File, Trouble> {
+        disk::create_for_owner(path, DELETE.0)
+    }
+}
+
+/// What can be done with an unfinished file in a folder.
+#[derive(Clone, Debug)]
+pub enum Unfinished {
+    /// We may rename and delete it.
+    Removable,
+    /// Only if it is created in this way.
+    WithLentRights(Lent),
+    /// It could not be got rid of, so there must be none under a temporary name.
+    Stuck,
+}
+
+/// Tried out, because rights can be more complicated than one would think.
+pub fn unfinished_in(folder: &Path) -> Unfinished {
+    if can_undo_creation(folder) {
+        return Unfinished::Removable;
+    }
+    match Lent::in_folder(folder) {
+        Ok(lent) => Unfinished::WithLentRights(lent),
+        Err(_) => Unfinished::Stuck,
+    }
+}
+
+/// Whether files we create in `folder` can be renamed and deleted by us.
+fn can_undo_creation(folder: &Path) -> bool {
     let path = folder.join(temporary_name());
     let mut options = OpenOptions::new();
     options

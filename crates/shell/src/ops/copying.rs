@@ -6,7 +6,7 @@
 //! not safely at its new place.
 use super::crew::Crew;
 use super::disk::{self, Trouble, Volume};
-use super::held::{self, Entry, Facts, Holds, Id, Pinned, Temporary};
+use super::held::{self, Entry, Facts, Holds, Id, Lent, Pinned, Temporary, Unfinished};
 use super::large;
 use super::names::{NameSet, copy_name, free_name, taken_in};
 use super::same;
@@ -107,8 +107,15 @@ struct File {
     fate: Fate,
     /// The file that is in the way, as it was shown to the user.
     shown: Option<Facts>,
-    /// Set once copied: what the original was like when it was.
-    done: OnceLock<Facts>,
+    done: OnceLock<Done>,
+}
+
+/// Set once a file has been copied.
+struct Done {
+    /// What the original was like then.
+    before: Facts,
+    /// The copy had another name until it was complete.
+    renamed: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -719,11 +726,11 @@ impl<'a> Copying<'a> {
                             .hold(file.folder)
                             .and_then(|()| self.copy_file(file, &crew, &board));
                         match result {
-                            Ok(before) => {
+                            Ok(done) => {
                                 if !self.moving && self.loses_streams(file) {
                                     without_streams.lock().push(i);
                                 }
-                                let _ = file.done.set(before);
+                                let _ = file.done.set(done);
                                 self.roots[file.root].touched.store(true, Ordering::Relaxed);
                             }
                             Err(trouble) => {
@@ -1037,8 +1044,8 @@ impl<'a> Copying<'a> {
         })
     }
 
-    /// Returns what the original was like when it was copied. The caller holds both folders.
-    fn copy_file(&self, file: &File, crew: &Crew, board: &Board) -> Result<Facts, Trouble> {
+    /// The caller holds both folders.
+    fn copy_file(&self, file: &File, crew: &Crew, board: &Board) -> Result<Done, Trouble> {
         let folder = &self.folders[file.folder];
         let (from, to) = (
             folder.source.join(&file.name),
@@ -1051,19 +1058,32 @@ impl<'a> Copying<'a> {
         } else {
             held::facts(&from, false)?
         };
+        let done = |renamed| Done { before, renamed };
         if before.is_dir() {
             return Err(Trouble::Other(held::CHANGED.into()));
         }
         if file.is_link {
             self.copy_link(file, &from, &to)?;
-            return Ok(before);
+            return Ok(done(false));
         }
         let shown = file.shown.as_ref().filter(|_| file.fate == Fate::Replace);
         if let Some(shown) = shown {
             held::may_replace(&from, &to, shown)?;
         }
-        if shown.is_none() && (before.size < LARGE || !board.allows_temporary(file.folder)) {
-            self.copy_data(file, &from, &to, crew)?;
+        // A small one as well where nobody could remove it if it stayed incomplete.
+        let is_small = shown.is_none() && before.size < LARGE;
+        let unfinished = if is_small && board.may_clear(file.folder) {
+            Unfinished::Removable
+        } else {
+            board.unfinished(file.folder)
+        };
+        let (direct, lent) = match &unfinished {
+            Unfinished::Removable => (is_small, None),
+            Unfinished::WithLentRights(lent) => (false, Some(lent)),
+            Unfinished::Stuck => (shown.is_none(), None),
+        };
+        if direct {
+            self.copy_data(file, &from, &to, None, crew)?;
             if self.moving {
                 disk::flush(&to).inspect_err(|_| {
                     // Created by us just now, and not worth anything if it may be incomplete.
@@ -1073,14 +1093,15 @@ impl<'a> Copying<'a> {
                     crew.take_back(file.size);
                 })?;
             }
-            return Ok(before);
+            return Ok(done(false));
         }
-        if !board.allows_temporary(file.folder) {
+        // What is there could not be deleted either.
+        if shown.is_some() && !matches!(unfinished, Unfinished::Removable) {
             return Err(Trouble::Denied);
         }
         // Next to its place first; what is there stays intact until the new file is complete.
         let temporary = folder.target.join(held::temporary_name());
-        self.copy_data(file, &from, &temporary, crew)
+        self.copy_data(file, &from, &temporary, lent, crew)
             .inspect_err(|_| {
                 // Normally the system has done this already.
                 let _ = std::fs::remove_file(&temporary);
@@ -1091,7 +1112,10 @@ impl<'a> Copying<'a> {
                 disk::flush(temporary.path())?;
             }
             match shown {
-                None => temporary.place_new(&to),
+                None => match lent {
+                    Some(lent) => temporary.place_lent(&to, lent),
+                    None => temporary.place_new(&to),
+                },
                 Some(shown) => {
                     // The same folder under two names, which even its identity may not reveal: then the new file has
                     // appeared next to the original as well, and the original is what would be replaced.
@@ -1104,7 +1128,7 @@ impl<'a> Copying<'a> {
             }
         };
         place().inspect_err(|_| crew.take_back(file.size))?;
-        Ok(before)
+        Ok(done(true))
     }
 
     /// Moves of links to another volume.
@@ -1120,14 +1144,31 @@ impl<'a> Copying<'a> {
         Temporary::adopt(temporary)?.place_over(to, shown, false)
     }
 
-    fn copy_data(&self, file: &File, from: &Path, to: &Path, crew: &Crew) -> Result<(), Trouble> {
-        if file.size >= large::WORTH && large::copy(from, to, crew)? {
-            return Ok(());
+    /// `lent`: rights to have until the copy is complete.
+    fn copy_data(
+        &self,
+        file: &File,
+        from: &Path,
+        to: &Path,
+        lent: Option<&Lent>,
+        crew: &Crew,
+    ) -> Result<(), Trouble> {
+        // Closed again at once: the system wants to have the file for itself.
+        let create = || lent.map_or(Ok(()), |lent| lent.create(to).map(drop));
+        create()?;
+        if file.size >= large::WORTH {
+            if large::copy(from, to, lent.is_some(), crew)? {
+                return Ok(());
+            }
+            if held::is_gone(to) {
+                create()?;
+            }
         }
         let mut current = Current { crew, counted: 0 };
-        let result = disk::copy_new(
+        let result = disk::copy_to(
             from,
             to,
+            lent.is_some(),
             &crew.stop,
             Some(progress),
             (&raw mut current).cast(),
@@ -1150,10 +1191,7 @@ impl<'a> Copying<'a> {
     fn make_names_last(&self, copied: &[usize]) {
         let mut safe = HashSet::new();
         for file in copied.iter().rev().map(|&i| &self.files[i]) {
-            let renamed = |before: &held::Facts| {
-                !before.is_link && (before.size >= LARGE || file.fate == Fate::Replace)
-            };
-            if file.done.get().is_some_and(renamed) && !safe.contains(&file.folder) {
+            if file.done.get().is_some_and(|d| d.renamed) && !safe.contains(&file.folder) {
                 let target = self.folders[file.folder].target.join(file.target_name());
                 if disk::flush(&target).is_ok() {
                     safe.insert(file.folder);
@@ -1173,7 +1211,7 @@ impl<'a> Copying<'a> {
         let board = Board::new(self, copied.iter().copied());
         crew.each(self.threads, copied.len(), |n| {
             let file = &self.files[copied[n]];
-            let Some(before) = file.done.get() else {
+            let Some(Done { before, .. }) = file.done.get() else {
                 return;
             };
             let folder = &self.folders[file.folder];
@@ -1386,7 +1424,8 @@ struct Board<'a> {
     folders: &'a [Folder],
     /// Source and target.
     holds: Holds<(Pinned, Pinned)>,
-    temporary: Vec<OnceLock<bool>>,
+    may_clear: Vec<AtomicBool>,
+    unfinished: Vec<OnceLock<Unfinished>>,
 }
 
 impl<'a> Board<'a> {
@@ -1396,7 +1435,8 @@ impl<'a> Board<'a> {
         Self {
             folders,
             holds,
-            temporary: folders.iter().map(|_| OnceLock::new()).collect(),
+            may_clear: folders.iter().map(|_| AtomicBool::new(false)).collect(),
+            unfinished: folders.iter().map(|_| OnceLock::new()).collect(),
         }
     }
 
@@ -1404,10 +1444,10 @@ impl<'a> Board<'a> {
         self.holds.hold(folder, || {
             let place = &self.folders[folder];
             let id = place.target_id.ok_or(Trouble::Exists)?;
-            Ok((
-                held::pin_target(&place.source, &place.source_id)?,
-                held::pin_target(&place.target, &id)?,
-            ))
+            let source = held::pin_target(&place.source, &place.source_id)?;
+            let target = held::pin_for_new(&place.target, &id)?;
+            self.may_clear[folder].store(target.may_clear, Ordering::Relaxed);
+            Ok((source, target))
         })
     }
 
@@ -1415,14 +1455,20 @@ impl<'a> Board<'a> {
         self.holds.release(folder);
     }
 
-    /// Whether we could remove a temporary file from the target folder again. Asked once, when unfinished files of a
-    /// process of ours that no longer exists are removed as well.
-    fn allows_temporary(&self, folder: usize) -> bool {
-        *self.temporary[folder].get_or_init(|| {
+    /// We certainly may delete whatever is in the target folder. Costs nothing, unlike `unfinished`. The folder is held.
+    fn may_clear(&self, folder: usize) -> bool {
+        self.may_clear[folder].load(Ordering::Relaxed)
+    }
+
+    /// Whether we could remove an unfinished file from the target folder again. Asked once, when those of a process of ours
+    /// that no longer exists are removed as well.
+    fn unfinished(&self, folder: usize) -> Unfinished {
+        let find_out = || {
             let target = &self.folders[folder].target;
             held::clean_up(target);
-            held::can_undo_creation(target)
-        })
+            held::unfinished_in(target)
+        };
+        self.unfinished[folder].get_or_init(find_out).clone()
     }
 }
 

@@ -1,8 +1,9 @@
 //! Changes that are hard to notice while files are copied or moved, and copies that end in the middle.
-use super::fidelity::tool;
+use super::fidelity::{sddl, tool};
 use super::safety_tests::{WAYS, has_stopped, transfer, wait_for_an_odd_second};
 use super::tests::{
-    HARD_LINKS, PATIENCE, RIGHTS, STREAMS, elsewhere, missing, mv, quiet, read, temp, write,
+    HARD_LINKS, LINKS, PATIENCE, RIGHTS, STREAMS, copy, elsewhere, missing, mv, names, quiet, read,
+    run, temp, write,
 };
 use super::transfer_tests::answered;
 use super::*;
@@ -328,4 +329,194 @@ fn a_second_change_of_a_target_on_a_server_is_noticed() {
             assert_eq!((read(&target), read(&source)), ("OLD".into(), "new".into()));
         }
     }
+}
+
+const KILLED_DIR: &str = "FX_KILLED_COPY_DIR";
+
+#[test]
+fn copy_to_be_killed() {
+    if let Some(dir) = std::env::var_os(KILLED_DIR).map(PathBuf::from) {
+        fs::write(dir.join("started"), "").unwrap();
+        run(copy(&[&dir.join("s/F")], &dir.join("t"), false));
+    }
+}
+
+fn may_not_delete_in(folder: &Path) {
+    assert!(tool(
+        "icacls",
+        &[
+            folder.to_str().unwrap(),
+            "/deny",
+            "*S-1-1-0:(OI)(CI)(DE,DC)"
+        ]
+    ));
+}
+
+/// Whoever may create files in a folder but not delete them could not even remove such a file.
+#[test]
+fn a_killed_copy_is_not_taken_for_a_file_where_nothing_may_be_deleted() {
+    if missing(RIGHTS) {
+        return;
+    }
+    let mut problems = Vec::new();
+    // One large file, or many small ones of which some are always under way.
+    let mut kinds = vec![(1, 400 << 20)];
+    kinds.resize(9, (100, 300 << 10));
+    for (count, len) in kinds {
+        let (_t, d) = temp();
+        let from = d.join("s/F");
+        fs::create_dir_all(&from).unwrap();
+        fs::create_dir(d.join("t")).unwrap();
+        let data = vec![0xAB; len];
+        for i in 0..count {
+            fs::write(from.join(format!("f{i}")), &data).unwrap();
+        }
+        may_not_delete_in(&d.join("t"));
+        let begun = || {
+            let into = d.join("t/F");
+            into.exists()
+                && names(&into)
+                    .iter()
+                    .any(|n| fs::metadata(into.join(n)).is_ok_and(|m| m.len() > 0))
+        };
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "ops::change_tests::copy_to_be_killed"])
+            .env(KILLED_DIR, &d)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        while !begun() && start.elapsed() < PATIENCE {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let left = names(&d.join("t/F"));
+        let bad: Vec<_> = left
+            .iter()
+            .filter(|n| {
+                !n.starts_with("~copy-") && fs::read(d.join("t/F").join(n)).unwrap() != data
+            })
+            .collect();
+        println!("{} files, incomplete: {bad:?}", left.len());
+        // What is left is removed by the next copy, although nobody may delete anything here.
+        fs::create_dir(d.join("s2")).unwrap();
+        write(&d.join("s2/F/new"), "new");
+        let out = run(copy(&[&d.join("s2/F")], &d.join("t"), false));
+        let after = names(&d.join("t/F"));
+        tool("icacls", &[d.join("t").to_str().unwrap(), "/reset", "/T"]);
+        if !bad.is_empty() || !out.errors.is_empty() || after.iter().any(|n| n.starts_with('~')) {
+            problems.push(format!(
+                "{count} files: incomplete {bad:?}, then {after:?} {out:?}"
+            ));
+        }
+    }
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// Ways to say that files may be created but not deleted.
+const NO_DELETING: [(&str, &[&str]); 4] = [
+    ("denied", &["/deny", "*S-1-1-0:(OI)(CI)(DE,DC)"]),
+    (
+        "denied, rights of the older kind",
+        &["/deny", "*S-1-1-0:(OI)(CI)(DE,DC)"],
+    ),
+    (
+        "not even its owner may do as he likes",
+        &[
+            "/deny",
+            "*S-1-1-0:(OI)(CI)(DE,DC)",
+            "/grant",
+            "*S-1-3-4:(OI)(CI)(RX)",
+        ],
+    ),
+    (
+        "only creating is allowed",
+        &[
+            "/inheritance:r",
+            "/grant",
+            "*S-1-1-0:(CI)(RX,WD,AD)",
+            "*S-1-1-0:(OI)(IO)(R)",
+        ],
+    ),
+];
+
+/// The way in which such files are copied leaves no traces: they are like any other copy, with the rights of any other file
+/// created there.
+#[test]
+fn copies_are_as_usual_where_nothing_may_be_deleted() {
+    if missing(RIGHTS | STREAMS | LINKS) {
+        return;
+    }
+    for (kind, args) in NO_DELETING {
+        for moving in [false, true] {
+            let what = format!("{kind}, moving {moving}");
+            let (_t, d) = temp();
+            let started = std::time::SystemTime::now();
+            std::thread::sleep(Duration::from_millis(20));
+            let from = d.join("s");
+            fs::create_dir(&from).unwrap();
+            fidelity::build(&from);
+            fs::remove_dir(from.join("links/cycle")).unwrap();
+            fs::remove_dir(from.join("links/junction")).unwrap();
+            // Only moves take that along.
+            fs::remove_file(format!("{}:note", from.join("folder stream").display())).unwrap();
+            fs::write(from.join("huge.bin"), vec![7; 70 << 20]).unwrap();
+            let (plain, strict) = (d.join("plain"), d.join("strict"));
+            fs::create_dir(&plain).unwrap();
+            fs::create_dir(&strict).unwrap();
+            if kind.ends_with("kind") {
+                fidelity::old_style_rights(&strict);
+            }
+            assert!(tool(
+                "icacls",
+                &[&[strict.to_str().unwrap()], args].concat()
+            ));
+            assert!(run(copy(&[&from], &plain, false)).errors.is_empty());
+            let (out, _) = answered(transfer(moving, &[&from], &strict), true, |_| {
+                Resolution::Skip
+            });
+
+            let (mut plain, mut there) = (
+                fidelity::describe(&plain, started),
+                fidelity::describe(&strict, started),
+            );
+            let mut wrong = Vec::new();
+            for (name, line) in &mut there {
+                let path = strict.join(name);
+                if path.is_file() {
+                    let usual = path.with_file_name("usual");
+                    if !usual.exists() {
+                        fs::write(&usual, "").unwrap();
+                    }
+                    if sddl(&path) != sddl(&usual) {
+                        wrong.push(format!("{name} {} {}", sddl(&path), sddl(&usual)));
+                    }
+                }
+                assert!(!name.contains("~copy-"), "{what}: {name}");
+                *line = without_rights(line);
+            }
+            plain
+                .values_mut()
+                .for_each(|line| *line = without_rights(line));
+            if kind == "only creating is allowed" {
+                // Nobody can give folders their attributes and dates there.
+                there.retain(|name, _| strict.join(name).is_file());
+                plain.retain(|name, _| there.contains_key(name));
+            }
+            tool("icacls", &[strict.to_str().unwrap(), "/reset", "/T", "/C"]);
+            let differences = fidelity::differences(&there, &plain);
+            assert!(differences.is_empty(), "{what}: {differences}");
+            assert!(wrong.is_empty(), "{what}: {wrong:#?}");
+            assert!(there.len() > 19 && out.errors.is_empty(), "{what}: {out:?}");
+            assert_eq!(from.exists(), !moving, "{what}");
+        }
+    }
+}
+
+fn without_rights(line: &str) -> String {
+    let (before, rest) = line.split_once(" acl ").unwrap();
+    let after = rest.rfind(" hash ").map_or("", |i| &rest[i..]);
+    format!("{before}{after}")
 }

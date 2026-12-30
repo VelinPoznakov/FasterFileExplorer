@@ -65,7 +65,7 @@ fn attempt(from: &Path, to: &Path, patience: Patience, cancel_after: Option<Dura
         crew.run(
             1,
             || once.lock().take(),
-            |()| *result.lock() = copy_by(from, to, &crew, patience),
+            |()| *result.lock() = copy_by(from, to, false, &crew, patience),
         );
     });
     *SLOW.lock() = None;
@@ -191,7 +191,7 @@ fn everything_else_is_as_the_system_copies_it() {
             let (ours, theirs) = (name("ours"), name("theirs"));
             let start = std::time::SystemTime::now() - Duration::from_secs(1);
             let stop = std::sync::atomic::AtomicI32::new(0);
-            disk::copy_new(&from, &theirs, &stop, None, std::ptr::null_mut()).unwrap();
+            disk::copy_to(&from, &theirs, false, &stop, None, std::ptr::null_mut()).unwrap();
             for patience in [DIRECT, CHANGING] {
                 assert_eq!(attempt(&from, &ours, patience, None).result, Ok(true));
                 let look = |path: &Path| {
@@ -290,7 +290,7 @@ fn a_full_drive_is_noticed_before_the_start() {
     let _alone = ALONE.lock();
     let (_t, d) = temp();
     let size = disk::Volume::of(&d).free + (1 << 40);
-    let result = Target::create(&d.join("to"), size).err();
+    let result = Target::create(&d.join("to"), false, size).err();
     assert!(
         matches!(result, Some(Stop::Trouble(Trouble::Full))),
         "{result:?}"
@@ -319,7 +319,7 @@ fn a_source_that_shrinks_or_grows_is_not_taken_for_complete() {
             .custom_flags(FILE_FLAG_OVERLAPPED.0)
             .open(&from)
             .unwrap();
-        let target = Target::create(&to, source.size).unwrap();
+        let target = Target::create(&to, false, source.size).unwrap();
         let writer = OpenOptions::new().write(true).open(&from).unwrap();
         writer.set_len((size as i64 + change) as u64).unwrap();
         let counted = AtomicU64::new(0);
@@ -391,7 +391,7 @@ fn pausing_stops_the_work_and_loses_nothing() {
     let shared = Shared::new(Arc::default(), control.clone(), quiet());
     let crew = Crew::new(&shared, 0, true);
     let source = Source::open(&from).unwrap();
-    let target = Target::create(&to, source.size).unwrap();
+    let target = Target::create(&to, false, source.size).unwrap();
     let counted = AtomicU64::new(0);
     control.set_paused(true);
     std::thread::scope(|scope| {
@@ -478,18 +478,27 @@ fn a_slow_drive_gets_a_rest() {
     *SLOW.lock() = None;
     let shared = Shared::new(Arc::default(), Arc::default(), quiet());
     let crew = Crew::new(&shared, 0, true);
-    assert_eq!(copy_by(&from, &d.join("1"), &crew, CHANGING), Ok(true));
-    assert_eq!(copy_by(&from, &d.join("2"), &crew, DIRECT), Ok(false));
+    assert_eq!(
+        copy_by(&from, &d.join("1"), false, &crew, CHANGING),
+        Ok(true)
+    );
+    assert_eq!(
+        copy_by(&from, &d.join("2"), false, &crew, DIRECT),
+        Ok(false)
+    );
     assert!(!d.join("2").exists());
     *SLOW.lock() = None;
-    assert_eq!(copy_by(&from, &d.join("2"), &crew, DIRECT), Ok(true));
+    assert_eq!(copy_by(&from, &d.join("2"), false, &crew, DIRECT), Ok(true));
     // Found out soon enough, the file goes back to the system.
     fs::write(&from, noise(PIECE * THREADS * 8)).unwrap();
     let or_system = Patience {
         or_system: true,
         ..CHANGING
     };
-    assert_eq!(copy_by(&from, &d.join("3"), &crew, or_system), Ok(false));
+    assert_eq!(
+        copy_by(&from, &d.join("3"), false, &crew, or_system),
+        Ok(false)
+    );
     assert!(!d.join("3").exists());
     *SLOW.lock() = None;
 }
@@ -571,9 +580,17 @@ fn large_speed() {
             let start = Instant::now();
             // Each round finds out for itself how fast the drive is.
             *SLOW.lock() = None;
-            let done = ours == 1 && copy(&from, &temporary, &crew).unwrap();
+            let done = ours == 1 && copy(&from, &temporary, false, &crew).unwrap();
             if !done {
-                disk::copy_new(&from, &temporary, &crew.stop, None, std::ptr::null_mut()).unwrap();
+                disk::copy_to(
+                    &from,
+                    &temporary,
+                    false,
+                    &crew.stop,
+                    None,
+                    std::ptr::null_mut(),
+                )
+                .unwrap();
             }
             disk::rename_new(&temporary, &to).unwrap();
             let complete = start.elapsed();
