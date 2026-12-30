@@ -329,7 +329,7 @@ fn no_temporary_name_survives_a_broken_undo() {
 
 /// Waits until a paused operation has come to its stop, however long it takes on a busy computer. False: it was finished
 /// before the pause.
-pub(super) fn has_stopped(handle: &fx_core::ops::OpHandle) -> bool {
+fn has_stopped(handle: &fx_core::ops::OpHandle) -> bool {
     let start = Instant::now();
     let control = Arc::as_ptr(&handle.control) as usize;
     loop {

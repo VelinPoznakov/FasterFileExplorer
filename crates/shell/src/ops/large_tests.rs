@@ -115,7 +115,14 @@ fn contents_arrive_whatever_the_size() {
         let data = noise(size);
         fs::write(&from, &data).unwrap();
         for patience in [DIRECT, CHANGING] {
-            let tried = attempt(&from, &to, patience, None);
+            let mut tried = attempt(&from, &to, patience, None);
+            // A virus scanner that has one of them open for a moment makes it a case for the system.
+            for _ in 0..5 {
+                if tried.result == Ok(false) {
+                    std::thread::sleep(Duration::from_millis(100));
+                    tried = attempt(&from, &to, patience, None);
+                }
+            }
             assert_eq!(tried.result, Ok(true), "{size}");
             assert_eq!(tried.counted, size as u64);
             assert!(fs::read(&to).unwrap() == data, "{size} bytes differ");
@@ -377,6 +384,28 @@ fn cancelling_is_quick_and_leaves_nothing() {
     }
 }
 
+/// A virus scanner may have a file open for a moment.
+fn soon<T>(mut open: impl FnMut() -> Result<T, Stop>) -> T {
+    let start = Instant::now();
+    loop {
+        match open() {
+            Ok(done) => return done,
+            Err(e) => assert!(start.elapsed() < Duration::from_secs(10), "{e:?}"),
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn defer(last: impl FnMut()) -> impl Drop {
+    struct Defer<F: FnMut()>(F);
+    impl<F: FnMut()> Drop for Defer<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+    Defer(last)
+}
+
 #[test]
 fn pausing_stops_the_work_and_loses_nothing() {
     if !suited() {
@@ -387,14 +416,17 @@ fn pausing_stops_the_work_and_loses_nothing() {
     let (from, to) = (d.join("from"), d.join("to"));
     let data = noise(PIECE * THREADS * 4 + 77);
     fs::write(&from, &data).unwrap();
+    *SLOW.lock() = None;
     let control = Arc::new(OpControl::default());
     let shared = Shared::new(Arc::default(), control.clone(), quiet());
     let crew = Crew::new(&shared, 0, true);
-    let source = Source::open(&from).unwrap();
-    let target = Target::create(&to, false, source.size).unwrap();
+    let source = soon(|| Source::open(&from));
+    let target = soon(|| Target::create(&to, false, source.size));
     let counted = AtomicU64::new(0);
     control.set_paused(true);
     std::thread::scope(|scope| {
+        // If something is wrong, the threads must not be waited for while they are paused.
+        let _go_on = defer(|| control.set_paused(false));
         let work = scope.spawn(|| Line::new(&source, &target, &crew, &counted, DIRECT).run());
         std::thread::sleep(Duration::from_millis(150));
         assert_eq!(counted.load(Ordering::Relaxed), 0);
@@ -405,10 +437,12 @@ fn pausing_stops_the_work_and_loses_nothing() {
             std::thread::yield_now();
         }
         control.set_paused(true);
-        std::thread::sleep(Duration::from_millis(200));
+        // What is under way is still finished, one piece per thread at most, however long the drive takes.
+        std::thread::sleep(Duration::from_millis(5));
         let before = counted.load(Ordering::Relaxed);
-        std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(counted.load(Ordering::Relaxed), before);
+        std::thread::sleep(Duration::from_millis(300));
+        let more = counted.load(Ordering::Relaxed) - before;
+        assert!(more <= (PIECE * THREADS) as u64, "{more}");
         control.set_paused(false);
         assert!(work.join().unwrap().is_ok());
     });

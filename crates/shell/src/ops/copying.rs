@@ -1210,6 +1210,8 @@ impl<'a> Copying<'a> {
 
     /// Deletes what has arrived safely at the other volume; returns which roots are gone completely.
     fn delete_sources(&self) -> Vec<bool> {
+        #[cfg(test)]
+        super::change_tests::copied(&self.roots[0].source);
         let shared = self.shared;
         let crew = Crew::new(shared, 0, false);
         let copied: Vec<usize> = (0..self.files.len())
