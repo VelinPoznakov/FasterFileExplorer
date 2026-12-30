@@ -149,7 +149,7 @@ impl Row {
     /// Lay out a text of this row, or take it from the last frame. `slot` tells the texts of a row apart; 0 is the name.
     pub fn text(&self, p: &Painter, slot: usize, t: Text) -> Arc<Galley> {
         // Folders of search results often differ at the end only.
-        let path = t.text.contains('\\');
+        let path = t.text.contains(std::path::MAIN_SEPARATOR);
         self.lay_out(p, slot, t, path).0
     }
 

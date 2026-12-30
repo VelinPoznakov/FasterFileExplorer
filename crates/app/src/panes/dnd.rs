@@ -562,7 +562,7 @@ fn ghost(ctx: &egui::Context, app: &mut App, action: DropAction, target: Option<
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 

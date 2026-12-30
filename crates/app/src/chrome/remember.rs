@@ -211,6 +211,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn round_trip_and_vanished_entries() {
         let dir = tempfile::tempdir().unwrap();
@@ -233,6 +234,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn unplugged_drives_are_dropped() {
         let mut r = sample(Path::new("C:\\"));
@@ -251,6 +253,7 @@ mod tests {
         assert_eq!(r.cloud.len(), 1, "the share stays, the folder on Q: goes");
     }
 
+    #[cfg(windows)]
     #[test]
     fn damaged_files_are_ignored() {
         let dir = tempfile::tempdir().unwrap();

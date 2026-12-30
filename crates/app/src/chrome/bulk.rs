@@ -489,7 +489,7 @@ mod tests {
         assert_eq!(taken[dir.path()], HashSet::from([name_key("other.txt")]));
         assert!(
             read_taken(&[BulkItem {
-                path: dir.path().join("gone\\x"),
+                path: dir.path().join("gone/x"),
                 is_dir: false,
                 modified: 0
             }])

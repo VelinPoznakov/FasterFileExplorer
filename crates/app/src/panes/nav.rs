@@ -145,7 +145,7 @@ fn child_towards(to: &Location, from: &Location) -> Option<std::ffi::OsString> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 

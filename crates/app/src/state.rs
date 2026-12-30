@@ -12,7 +12,7 @@ use fx_core::view::ViewModel;
 use fx_core::{Entry, Location};
 use fx_shell::images::{ImageKey, ImageLoader};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -126,7 +126,9 @@ pub struct ImageCache {
 
 /// Key of a path in `Specials`.
 pub fn special_key(path: &Path) -> String {
-    path.to_string_lossy().trim_end_matches('\\').to_lowercase()
+    path.to_string_lossy()
+        .trim_end_matches(MAIN_SEPARATOR)
+        .to_lowercase()
 }
 
 /// Memory of a cached image. To know that a file has none takes some as well.

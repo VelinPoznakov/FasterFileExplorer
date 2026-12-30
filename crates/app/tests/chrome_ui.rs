@@ -240,7 +240,7 @@ fn address_is_edited_completed_and_checked() {
     assert_eq!(Path::new(&shown), dir.path());
 
     // Everything is selected, so typing replaces it. Tab completes from the disk.
-    type_text(&mut ui, &format!("{}\\alp", dir.path().display()));
+    type_text(&mut ui, &dir.path().join("alp").to_string_lossy());
     wait_ui(&mut ui, "completion", |ui| {
         ui.query_by_role_and_label(Role::ListBoxOption, "alpha")
             .is_some()
@@ -248,7 +248,7 @@ fn address_is_edited_completed_and_checked() {
     press(&mut ui, Modifiers::NONE, Key::Tab);
     assert_eq!(
         ui.get_by_label("Address").value().unwrap_or_default(),
-        format!("{}\\alpha\\", dir.path().display())
+        dir.path().join("alpha").join("").to_string_lossy()
     );
     press(&mut ui, Modifiers::NONE, Key::Enter);
     wait(&mut ui, "navigation", |a| {
@@ -1762,6 +1762,7 @@ fn copied(ui: &mut Ui) -> Option<String> {
     None
 }
 
+#[cfg(windows)]
 #[test]
 fn the_address_bar_has_the_names_of_the_drives() {
     let dir = temp();

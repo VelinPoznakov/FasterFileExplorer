@@ -2531,3 +2531,23 @@ tr: Без „.{old}“ накрая програмите може вече да
 
 en: With “.{new}” instead of “.{old}” at the end, programs may not be able to open this file any more. Press Enter again to rename it anyway, or Esc to keep the old name.
 tr: С „.{new}“ вместо „.{old}“ накрая програмите може вече да не могат да отварят този файл. Натиснете отново Enter, за да го преименувате въпреки това, или Esc, за да остане старото име.
+
+# ---- macOS, where files cannot be changed yet ----
+
+en: Changing files is not available on macOS yet.
+tr: Промяната на файлове още не е възможна в macOS.
+
+msg: This is not available on macOS yet.
+tr: Това още не е възможно в macOS.
+
+msg: Extracting archives is not supported on macOS yet
+tr: Разархивирането още не се поддържа в macOS
+
+msg: Creating archives is not supported on macOS yet
+tr: Създаването на архиви още не се поддържа в macOS
+
+msg: The clipboard could not be changed.
+tr: Клипбордът не можа да бъде променен.
+
+msg: macOS could not open this: {error}
+tr: macOS не можа да отвори това: {error}
