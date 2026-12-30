@@ -17,7 +17,8 @@ Order: errors first, then slow spots, then macOS. Nothing with a known way to lo
 
 - Start: a waiting background process, as a prototype first.
 - Large files that are not in the file cache; other kinds of drives.
-- Shortening long names while scrolling.
+- Shortening long names while scrolling: measured, not worth a change (100,000 files with 150 characters each: 1 to 3 ms per frame, 16.7 ms are
+  available at 60 Hz).
 - Everything in the comparison with Windows Explorer where the lead is small.
 
 ## 3. macOS
