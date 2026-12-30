@@ -10,7 +10,7 @@ use crate::state::{App, LoadState, Pane};
 use crate::{Action, chrome};
 use eframe::egui;
 use fx_core::Location;
-use fx_core::entry::{ATTR_HIDDEN, ATTR_READONLY};
+use fx_core::entry::ATTR_HIDDEN;
 use fx_core::i18n::{tr, tr_msg, trf, trn};
 use fx_core::ops::{OpRecord, OpRequest};
 use fx_core::rename::unique_name;
@@ -325,13 +325,11 @@ fn open_from_archive(app: &mut App, zip: PathBuf, item: String) {
 fn open_read_only(app: &App, mut temp: temps::Temp, path: PathBuf, archive: String) {
     let open = app.panes.engine.open.clone();
     background(app, move || {
-        let ready = launch::set_attributes(&path, ATTR_READONLY, 0)
-            .and_then(|()| temp.note(&path).map_err(|e| e.to_string()));
-        if let Err(e) = ready {
+        if let Err(e) = temp.keep(&path) {
             // Better not at all than a copy in which work gets lost.
             let text = trf(
                 "Could not open a read-only copy from {archive}: {error}",
-                &[("archive", &archive), ("error", &tr_msg(&e))],
+                &[("archive", &archive), ("error", &tr_msg(&e.to_string()))],
             );
             return Some(Box::new(move |_, app| app.push(toast(text))));
         }

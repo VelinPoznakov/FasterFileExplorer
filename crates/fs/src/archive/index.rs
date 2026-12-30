@@ -15,8 +15,8 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
-use zip::ZipArchive;
 use zip::read::ZipArchiveMetadata;
+use zip::{System, ZipArchive};
 
 /// Deeper paths do not occur in practice, but could be used to blow up the memory needed.
 pub(super) const MAX_DEPTH: usize = 256;
@@ -34,7 +34,23 @@ pub(super) struct Item {
     /// 0 = unknown
     pub created: u64,
     pub attrs: u32,
+    /// Rights as on Unix, if the archive has them. Never more than reading, writing and executing.
+    pub mode: Option<u32>,
 }
+
+impl Item {
+    /// Rights of the extracted item. The user must be able to work with it, whatever the archive says.
+    pub fn file_mode(&self) -> u32 {
+        self.mode.map_or(0o666, |m| m | 0o600)
+    }
+
+    pub fn dir_mode(&self) -> u32 {
+        self.mode.map_or(NEW_DIR_MODE, |m| m | 0o700)
+    }
+}
+
+/// Of folders about which the archive says nothing.
+pub(super) const NEW_DIR_MODE: u32 = 0o777;
 
 pub(super) struct Index {
     pub metadata: Arc<ZipArchiveMetadata>,
@@ -91,10 +107,24 @@ pub(super) fn decode_name(raw: &[u8], page: &CodePage) -> String {
     }
 }
 
-pub(super) fn normalize(name: &str) -> String {
+/// What separates folders in the paths of items. On Windows no name can contain a backslash; elsewhere it can.
+#[cfg(windows)]
+pub(super) const SEPARATORS: &[char] = &['/', '\\'];
+#[cfg(target_os = "macos")]
+pub(super) const SEPARATORS: &[char] = &['/'];
+
+/// The same for a name as stored: some programs for Windows write backslashes, although they should not.
+fn separators_of(system: System) -> &'static [char] {
+    match system {
+        System::Unix | System::OsDarwin => SEPARATORS,
+        _ => &['/', '\\'],
+    }
+}
+
+pub(super) fn normalize(name: &str, separators: &[char]) -> String {
     let mut path = String::with_capacity(name.len());
     for part in name
-        .split(['/', '\\'])
+        .split(separators)
         .filter(|p| !p.is_empty() && *p != ".")
     {
         if !path.is_empty() {
@@ -128,7 +158,8 @@ impl Index {
             let name = decode_name(entry.name_raw(), page);
             let extra = extra_data(&directory, entry.central_header_start().checked_sub(start));
             let (modified, created) = time::from_extra(extra.unwrap_or_default());
-            let is_dir = name.ends_with(['/', '\\']);
+            let separators = separators_of(entry.system());
+            let is_dir = name.ends_with(separators);
             let is_symlink = entry.is_symlink();
             let mut attrs = entry.external_attributes()
                 & (ATTR_READONLY | ATTR_HIDDEN | ATTR_SYSTEM | ATTR_ARCHIVE);
@@ -139,7 +170,7 @@ impl Index {
                 attrs |= ATTR_REPARSE_POINT;
             }
             items.push(Item {
-                path: normalize(&name),
+                path: normalize(&name, separators),
                 is_dir,
                 is_symlink,
                 encrypted: entry.encrypted(),
@@ -149,6 +180,7 @@ impl Index {
                     .unwrap_or(0),
                 created: created.unwrap_or(0),
                 attrs,
+                mode: unix_mode(entry.system(), entry.external_attributes()),
                 name,
             });
         }
@@ -161,12 +193,15 @@ impl Index {
 
     pub fn folder(&self, inner: &str) -> io::Result<Vec<Entry>> {
         let folders = self.folders.get_or_init(|| self.build_folders());
-        folders.get(&normalize(inner)).cloned().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("There is no folder \"{inner}\" in the archive"),
-            )
-        })
+        folders
+            .get(&normalize(inner, SEPARATORS))
+            .cloned()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("There is no folder \"{inner}\" in the archive"),
+                )
+            })
     }
 
     fn build_folders(&self) -> HashMap<String, Vec<Entry>> {
@@ -240,8 +275,13 @@ impl Tree {
     }
 }
 
+fn unix_mode(system: System, attributes: u32) -> Option<u32> {
+    let mode = attributes >> 16;
+    (system != System::Dos && mode != 0).then_some(mode & 0o777)
+}
+
 /// Parent folder ("" = root) and leaf name.
-fn split(path: &str) -> (&str, &str) {
+pub(super) fn split(path: &str) -> (&str, &str) {
     path.rsplit_once('/').unwrap_or(("", path))
 }
 

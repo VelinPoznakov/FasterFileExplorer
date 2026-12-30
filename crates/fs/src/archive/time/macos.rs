@@ -22,6 +22,29 @@ pub(in crate::archive) fn from_dos(time: DateTime) -> u64 {
     fx_core::format::filetime_from_unix(seconds)
 }
 
+/// `None` outside of 1980..=2107.
+pub(in crate::archive) fn to_dos(ticks: u64) -> Option<DateTime> {
+    let seconds = i64::try_from(ticks / 10_000_000).ok()? - 11_644_473_600;
+    // SAFETY: as above for the zeroes; valid pointers to live locals.
+    let local = unsafe {
+        let mut local: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&seconds, &mut local).is_null() {
+            return None;
+        }
+        local
+    };
+    let byte = |v: libc::c_int| u8::try_from(v).ok();
+    DateTime::from_date_and_time(
+        u16::try_from(local.tm_year + 1900).ok()?,
+        byte(local.tm_mon + 1)?,
+        byte(local.tm_mday)?,
+        byte(local.tm_hour)?,
+        byte(local.tm_min)?,
+        byte(local.tm_sec)?,
+    )
+    .ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -43,6 +66,12 @@ mod tests {
                 (y as i32 - 1900, mo as i32 - 1, d as i32, h as i32)
             );
             assert_eq!((local.tm_min, local.tm_sec), (34, 56));
+            let back = to_dos(ticks).unwrap();
+            assert_eq!(
+                (back.datepart(), back.timepart()),
+                (dos.datepart(), dos.timepart())
+            );
         }
+        assert!(to_dos(0).is_none() && to_dos(u64::MAX).is_none());
     }
 }

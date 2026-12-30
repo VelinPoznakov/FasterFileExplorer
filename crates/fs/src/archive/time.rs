@@ -3,22 +3,28 @@
 #[cfg_attr(target_os = "macos", path = "time/macos.rs")]
 mod system;
 
-pub(super) use system::from_dos;
-#[cfg(windows)]
-pub(super) use system::to_dos;
+pub(super) use system::{from_dos, to_dos};
 
 /// 1601-01-01 to 1970-01-01 in 100 ns units.
 const UNIX_EPOCH: i64 = 116_444_736_000_000_000;
+
+/// Seconds since 1970 for the "extended timestamp", which has room for the years up to 2038.
+#[cfg(target_os = "macos")]
+pub(super) fn to_unix(ticks: u64) -> Option<u32> {
+    let seconds = (i64::try_from(ticks).ok()? - UNIX_EPOCH).div_euclid(10_000_000);
+    i32::try_from(seconds).ok()?.try_into().ok()
+}
 
 pub(super) fn from_unix(seconds: i32) -> u64 {
     (UNIX_EPOCH + i64::from(seconds) * 10_000_000) as u64
 }
 
 /// Exact UTC times (modified, created) from the extra data of a central directory record. The NTFS field has both, the
-/// "extended timestamp" only the first one.
+/// "extended timestamp" only the first one. The programs of macOS write an older field, which is read there only.
 pub(super) fn from_extra(mut extra: &[u8]) -> (Option<u64>, Option<u64>) {
     const NTFS: u16 = 0x000A;
     const EXTENDED: u16 = 0x5455;
+    const OLD_UNIX: u16 = 0x5855;
     let mut unix = None;
     while let Some((&[id0, id1, len0, len1], rest)) = extra.split_first_chunk::<4>() {
         let Some((data, rest)) =
@@ -48,6 +54,12 @@ pub(super) fn from_extra(mut extra: &[u8]) -> (Option<u64>, Option<u64>) {
                     unix = Some(from_unix(i32::from_le_bytes([a, b, c, d])));
                 }
             }
+            // Accessed, then modified.
+            OLD_UNIX if cfg!(target_os = "macos") => {
+                if let [_, _, _, _, a, b, c, d, ..] = *data {
+                    unix.get_or_insert(from_unix(i32::from_le_bytes([a, b, c, d])));
+                }
+            }
             _ => {}
         }
     }
@@ -72,6 +84,9 @@ mod tests {
             from_extra(&[&unix[..], &[1, 2, 0, 0], &ntfs].concat()),
             (Some(5), Some(7))
         );
+        let old = [0x55, 0x58, 8, 0, 9, 0, 0, 0, 1, 0, 0, 0];
+        let expected = cfg!(target_os = "macos").then(|| from_unix(1));
+        assert_eq!(from_extra(&old), (expected, None));
         assert_eq!(from_extra(&[0x55, 0x54, 200, 0, 1]), (None, None));
         assert_eq!(from_extra(&[]), (None, None));
     }

@@ -136,7 +136,6 @@ fn bench_tree() {
     run("content:missing");
 }
 
-#[cfg(windows)]
 #[test]
 #[ignore = "benchmark"]
 fn bench_archive() {

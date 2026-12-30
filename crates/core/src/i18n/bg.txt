@@ -2086,6 +2086,12 @@ tr: В архива има няколко елемента с едно и същ
 msg: The item is larger than the archive says
 tr: Елементът е по-голям от посоченото в архива
 
+msg: This is not a regular file
+tr: Това не е обикновен файл
+
+msg: The additional attributes of the item are too large
+tr: Допълнителните атрибути на елемента са твърде големи
+
 msg: The item is incomplete
 tr: Елементът е непълен
 
@@ -2590,17 +2596,11 @@ tr: Имената, които започват с точка, са винаги
 
 # ---- macOS, where files cannot be changed yet ----
 
-en: Changing files is not available on macOS yet.
+msg: Changing files is not available on macOS yet.
 tr: Промяната на файлове още не е възможна в macOS.
 
 msg: This is not available on macOS yet.
 tr: Това още не е възможно в macOS.
-
-msg: Extracting archives is not supported on macOS yet
-tr: Разархивирането още не се поддържа в macOS
-
-msg: Creating archives is not supported on macOS yet
-tr: Създаването на архиви още не се поддържа в macOS
 
 msg: The clipboard could not be changed.
 tr: Клипбордът не можа да бъде променен.

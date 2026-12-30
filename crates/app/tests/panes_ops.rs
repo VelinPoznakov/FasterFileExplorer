@@ -394,7 +394,6 @@ fn duplicate_copy_and_move() {
     assert!(dir.path().join("dest").join("a.txt").exists());
 }
 
-#[cfg(windows)]
 #[test]
 fn zip_round_trip() {
     let dir = folder(&["docs/", "docs/deep/", "readme.txt"]);
@@ -448,7 +447,6 @@ fn zip_round_trip() {
     );
 }
 
-#[cfg(windows)]
 #[test]
 fn path_into_a_zip_file_opens_the_archive() {
     let dir = folder(&["docs/", "docs/x.txt"]);
@@ -651,7 +649,6 @@ fn a_drive_can_be_released_for_ejecting() {
     t.wait("watched again", |a| a.pane().view.order.len() == 2);
 }
 
-#[cfg(windows)]
 #[test]
 fn files_open_in_their_program() {
     let dir = folder(&["a.txt", "docs/", "docs/x.txt"]);
