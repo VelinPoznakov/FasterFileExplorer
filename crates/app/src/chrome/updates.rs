@@ -286,7 +286,7 @@ mod tests {
     #[test]
     fn every_state_has_a_complete_text() {
         let v = Version(0, 3, 0);
-        let blocked = Obstacle::InTheWay("C:\\Apps\\X.new.exe".into());
+        let blocked = Obstacle::InTheWay("C:/Apps/X.new.exe".into());
         let done = |o| Status::Done(o);
         for (status, offer) in [
             (Status::Checking, Offer::Nothing),
@@ -332,7 +332,7 @@ mod tests {
         let (text, _) = describe(
             &done(Outcome::ByHand(
                 v,
-                Obstacle::InTheWay("C:\\Apps\\X.new.exe".into()),
+                Obstacle::InTheWay("C:/Apps/X.new.exe".into()),
             )),
             true,
         );

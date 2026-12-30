@@ -426,6 +426,7 @@ fn scrolls_with_the_wheel_and_keeps_its_place() {
     assert!((t.rect(&top).top() - before).abs() < 1.5);
 }
 
+#[cfg(windows)]
 #[test]
 fn the_entry_in_the_menu_of_windows_explorer_is_off_until_wanted() {
     use fx_shell::register::Entry;

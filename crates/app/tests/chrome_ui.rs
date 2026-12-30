@@ -931,8 +931,8 @@ fn conflict(name: &str, new: (u64, u64), old: (u64, u64), old_is_dir: bool) -> C
         modified: modified * 10_000_000 + 134_000_000_000_000_000,
     };
     Conflict {
-        source: side("C:\\from", new, false),
-        target: side("C:\\to", old, old_is_dir),
+        source: side("C:/from", new, false),
+        target: side("C:/to", old, old_is_dir),
     }
 }
 
@@ -1138,6 +1138,7 @@ fn properties_show_facts_without_moving_and_rename() {
     });
 }
 
+#[cfg(windows)]
 #[test]
 fn properties_change_attributes_of_several_items() {
     let dir = temp();
@@ -1378,6 +1379,7 @@ fn long_lists_use_the_room_they_have() {
 
 // ---- what is remembered ----
 
+#[cfg(windows)]
 #[test]
 fn the_second_start_shows_the_sidebar_at_once() {
     let dir = temp();

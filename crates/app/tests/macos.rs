@@ -26,8 +26,12 @@ fn open(dir: &Path) -> T {
         ..Default::default()
     };
     let mut t = T::with(loc(dir), settings);
+    let opened = t.h.state().opened.clone();
     let engine = Engine {
-        open: Arc::new(|_| Ok(())),
+        open: Arc::new(move |p| {
+            opened.lock().unwrap().push(p.to_path_buf());
+            Ok(())
+        }),
         ..Engine::default()
     };
     set_engine(t.app(), engine);
@@ -89,6 +93,11 @@ fn browsing_searching_and_previews() {
         std::thread::sleep(std::time::Duration::from_millis(3));
     }
     assert!(label(&t, "1 line"), "preview");
+    let opened = t.h.state().opened.clone();
+    t.double_click("note.txt");
+    t.wait("program", |_| {
+        *opened.lock().unwrap() == [dir.path().join("note.txt")]
+    });
 
     t.act(Action::Search("inside".into()));
     t.wait("result", |a| {
@@ -162,6 +171,7 @@ fn nothing_can_be_changed() {
     t.idle();
     assert_eq!(state(dir.path()), before);
     // A file inside of an archive would have to be written somewhere to be opened.
+    let mut t = open(dir.path());
     t.double_click("docs.zip");
     t.wait("archive", |a| {
         matches!(a.pane().location(), Location::Archive { .. }) && a.pane().load == LoadState::Ready
