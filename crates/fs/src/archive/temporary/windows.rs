@@ -15,10 +15,11 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Storage::FileSystem::{
     DELETE, FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
-    FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
-    FILE_DISPOSITION_INFO_EX_FLAGS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_INFO_BY_HANDLE_CLASS,
-    FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FileDispositionInfo, FileDispositionInfoEx,
-    FileRenameInfo, SetFileInformationByHandle,
+    FILE_DISPOSITION_FLAG_ON_CLOSE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO,
+    FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS, FILE_FLAG_DELETE_ON_CLOSE,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_INFO_BY_HANDLE_CLASS, FILE_READ_ATTRIBUTES,
+    FILE_RENAME_INFO, FileDispositionInfo, FileDispositionInfoEx, FileRenameInfo,
+    SetFileInformationByHandle,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -95,6 +96,74 @@ impl Drop for Temporary {
         if !self.placed {
             dispose(&self.file);
         }
+    }
+}
+
+/// A new file under its final name, which Windows removes as soon as it is closed, unless `keep` was called before. Windows
+/// also closes it when this process is killed. Unlike a temporary name this costs next to nothing.
+///
+/// Others can open the file meanwhile if they do not mind that it may be deleted, and whether it goes or stays does not depend
+/// on them. Only `can_keep` tells whether the disk supports this. After a power failure an unfinished file can be left, as with every other way that does not wait for the disk.
+pub(in crate::archive) struct Vanishing {
+    path: PathBuf,
+    file: File,
+}
+
+impl Vanishing {
+    /// Fails with `AlreadyExists` instead of replacing anything.
+    pub fn create(folder: &Folder, name: &OsStr) -> io::Result<Self> {
+        let path = child(folder.path(), name);
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .access_mode(GENERIC_WRITE.0 | DELETE.0 | FILE_READ_ATTRIBUTES.0)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0)
+            .open(&path)?;
+        Ok(Self { path, file })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn file(&self) -> &File {
+        &self.file
+    }
+
+    /// The content is complete. After an error the file is gone.
+    pub fn keep(self) -> io::Result<()> {
+        // "On close" without "delete" takes back what the file was created with.
+        let info = FILE_DISPOSITION_INFO_EX {
+            Flags: FILE_DISPOSITION_FLAG_ON_CLOSE,
+        };
+        // SAFETY: a live structure that belongs to the class, with its size.
+        unsafe {
+            SetFileInformationByHandle(
+                HANDLE(self.file.as_raw_handle()),
+                FileDispositionInfoEx,
+                (&raw const info).cast(),
+                size_of_val(&info) as u32,
+            )
+        }?;
+        Ok(())
+    }
+
+    /// Whether files in `folder` can be kept: not on FAT and exFAT, and not on every server. Tried with a file of its own.
+    pub fn can_keep(folder: &Folder) -> bool {
+        let Ok(trial) = Self::create(folder, OsStr::new(&new_name())) else {
+            return false;
+        };
+        // For removing it afterwards. Where that is not allowed, the trial must not leave anything behind.
+        let Ok(second) = OpenOptions::new()
+            .access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0)
+            .open(trial.path())
+        else {
+            return false;
+        };
+        let path = trial.path.clone();
+        let kept = trial.keep().is_ok() && path.symlink_metadata().is_ok();
+        dispose(&second);
+        kept
     }
 }
 

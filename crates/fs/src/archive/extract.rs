@@ -3,6 +3,8 @@ use super::index::{self, Index, Item, NEW_DIR_MODE};
 use super::job::Job;
 use super::output::{Unfinished, create_unique, is_disk_full, message};
 use super::plan::{self, Plan};
+#[cfg(windows)]
+use super::temporary::Vanishing;
 use super::temporary::{self, Temporary};
 use crate::list;
 use std::borrow::Cow;
@@ -15,6 +17,8 @@ use std::os::macos::fs::FileTimesExt;
 #[cfg(windows)]
 use std::os::windows::fs::FileTimesExt;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 use zip::ZipReadOptions;
@@ -86,6 +90,8 @@ pub(super) fn run(job: &Job, zip: &Path, dest_dir: &Path, entries: Option<&[Stri
         plan: &plan,
         dest: &dest,
         mark: Mark::of(zip),
+        #[cfg(windows)]
+        can_keep: OnceLock::new(),
     };
     let (dirs, mut created) = run.create_dirs();
     created.extend(run.extract_files(&dirs));
@@ -161,6 +167,9 @@ struct Run<'a> {
     plan: &'a Plan,
     dest: &'a Folder,
     mark: Option<Mark>,
+    /// `Vanishing::can_keep`: everything is extracted to the same disk.
+    #[cfg(windows)]
+    can_keep: OnceLock<bool>,
 }
 
 /// A new top-level item: position in the archive (for a stable order) and name.
@@ -465,7 +474,7 @@ impl<'a> Worker<'a> {
         let write_error = |e: io::Error| (e.to_string(), is_disk_full(&e));
         let mut source = open_item(run, &mut self.archive, item)?;
 
-        let output = Output::create(dir, name, meta).map_err(write_error)?;
+        let output = Output::create(run, dir, name, meta).map_err(write_error)?;
         if let Some(mark) = &run.mark {
             mark.begin(output.file(), name).map_err(write_error)?;
         }
@@ -532,24 +541,34 @@ fn open_item<'a>(
         .map_err(zip_error)
 }
 
-/// From this size on a file has a temporary name until it is complete. Writing the smaller ones takes a few milliseconds,
-/// and there may be very many of them.
+/// From this size on a file has a temporary name until it is complete. There may be very many smaller ones, which would take
+/// more than one and a half times as long (measured: 10,000 files of a few KB).
 const LARGE: u64 = 1024 * 1024;
 
 /// A file being extracted. It is removed if it is dropped before it is finished.
 enum Output<'a> {
-    /// Under its final name.
+    /// Under its final name. Not even a killed process leaves it behind unfinished.
+    #[cfg(windows)]
+    Vanishing(String, Vanishing),
+    /// Under its final name, where nothing better is possible.
     Small(Unfinished<'a>),
     Large(Temporary),
 }
 
 impl<'a> Output<'a> {
-    fn create(dir: &'a Folder, name: &str, item: &Item) -> io::Result<Self> {
+    #[cfg_attr(target_os = "macos", allow(unused_variables))]
+    fn create(run: &Run, dir: &'a Folder, name: &str, item: &Item) -> io::Result<Self> {
         let mode = item.file_mode();
         if item.size >= LARGE {
             // In the folder where it is going to stay: renaming into another one takes 150 ms instead of 7 on NTFS while
             // eight threads are at it, and could leave the file with the permissions of the wrong folder.
             return Temporary::create(dir, mode).map(Self::Large);
+        }
+        #[cfg(windows)]
+        if *run.can_keep.get_or_init(|| Vanishing::can_keep(dir)) {
+            let create = |name: &OsStr| Vanishing::create(dir, name);
+            let (name, file) = create_unique(dir, name, false, create)?;
+            return Ok(Self::Vanishing(name, file));
         }
         let (name, file) = create_unique(dir, name, false, |name| dir.create_file(name, mode))?;
         Ok(Self::Small(Unfinished::new(dir, name, file)))
@@ -557,6 +576,8 @@ impl<'a> Output<'a> {
 
     fn file(&self) -> &File {
         match self {
+            #[cfg(windows)]
+            Self::Vanishing(_, file) => file.file(),
             Self::Small(unfinished) => &unfinished.file,
             Self::Large(temporary) => temporary.file(),
         }
@@ -564,6 +585,8 @@ impl<'a> Output<'a> {
 
     fn path(&self) -> Cow<'_, Path> {
         match self {
+            #[cfg(windows)]
+            Self::Vanishing(_, file) => file.path().into(),
             Self::Small(unfinished) => unfinished.path().into(),
             Self::Large(temporary) => temporary.path().into(),
         }
@@ -574,6 +597,8 @@ impl<'a> Output<'a> {
         // After everything has been written, because that changes the time.
         set_times(self.file(), item);
         match self {
+            #[cfg(windows)]
+            Self::Vanishing(name, file) => file.keep().map(|()| name),
             Self::Small(unfinished) => Ok(unfinished.finish()),
             Self::Large(mut temporary) => {
                 let (name, ()) =

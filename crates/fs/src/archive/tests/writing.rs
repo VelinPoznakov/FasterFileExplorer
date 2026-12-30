@@ -581,6 +581,25 @@ fn many_small_files_and_name_races() {
         .filter(|(_, content)| content.is_some())
         .count();
     assert_eq!(files, 800);
+
+    // The same with files that are not in folders.
+    let names: Vec<String> = (0..200).map(|i| format!("f{i}.txt")).collect();
+    let items: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), n.as_bytes())).collect();
+    let zip = zip_in(&t, &items);
+    let dest = t.path().join("flat");
+    fs::create_dir(&dest).unwrap();
+    let handles = [(); 2].map(|()| start_extract(zip.clone(), dest.clone(), None, no_wake()));
+    for h in &handles {
+        let out = finish(h);
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        assert_eq!(created(&out).len(), 200);
+    }
+    let mut contents: Vec<_> = tree(&dest).into_values().flatten().collect();
+    contents.sort();
+    let mut expected: Vec<_> = names.iter().map(|n| n.as_bytes().to_vec()).collect();
+    expected.extend(expected.clone());
+    expected.sort();
+    assert_eq!(contents, expected);
 }
 
 /// Runs `action` once, in the middle of the first file: after its first chunk has been written.
@@ -755,6 +774,76 @@ fn a_killed_process_leaves_nothing_that_looks_finished() {
         fs::remove_dir_all(&target).unwrap();
         fs::create_dir(&target).unwrap();
     }
+}
+
+/// Small files have their final name from the start.
+#[cfg(windows)]
+#[test]
+fn a_killed_process_leaves_no_small_files_unfinished() {
+    let t = tempfile::tempdir().unwrap();
+    let d = t.path();
+    let target = d.join("target");
+    fs::create_dir(&target).unwrap();
+    let data = noise(900_000);
+    fs::write(d.join("big.zip"), zip_bytes(&[("small", &data)])).unwrap();
+    killed("extract", d);
+    // Gone when the last one closes it, which may be a virus scanner.
+    let start = std::time::Instant::now();
+    while !keys(&target).is_empty() && start.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(keys(&target), [""; 0]);
+    assert!(extract(&d.join("big.zip"), &target, None).errors.is_empty());
+    assert!(fs::read(target.join("small")).unwrap() == data);
+}
+
+#[cfg(windows)]
+#[test]
+fn small_files_stay_although_others_have_them_open() {
+    let t = tempfile::tempdir().unwrap();
+    let dest = t.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let data = noise(900_000);
+    let zip = zip_in(&t, &[("small", &data)]);
+    let path = dest.join("small");
+    // Like a virus scanner: opened while it is being written, and closed long after.
+    let (reader_tx, reader) = crossbeam_channel::bounded(1);
+    let seen = path.clone();
+    let wake = in_the_middle(move || reader_tx.send(File::open(&seen).unwrap()).unwrap());
+    let out = finish(&start_extract(zip, dest.clone(), None, wake));
+    assert!(out.errors.is_empty(), "{out:?}");
+    let reader = reader.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert!(fs::read(&path).unwrap() == data);
+    drop(reader);
+    assert!(fs::read(&path).unwrap() == data);
+    assert_eq!(keys(&dest), ["small"]);
+}
+
+/// As on a disk that does not support it, small files are written in the simple way.
+#[cfg(windows)]
+#[test]
+fn small_files_where_nothing_may_be_deleted() {
+    let t = tempfile::tempdir().unwrap();
+    let dest = t.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let icacls = |args: &[&str]| {
+        let mut command = std::process::Command::new("icacls");
+        let out = command.arg(&dest).args(args).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    icacls(&["/deny", "*S-1-1-0:(OI)(CI)(DE,DC)"]);
+    let zip = zip_in(&t, &[("one", b"1"), ("folder/two", b"2")]);
+    let can_keep = temporary::Vanishing::can_keep(&folder::Folder::open(&dest).unwrap());
+    let out = extract(&zip, &dest, None);
+    let there = tree(&dest);
+    icacls(&["/remove:d", "*S-1-1-0", "/t"]);
+    assert!(!can_keep);
+    assert!(out.errors.is_empty(), "{out:?}");
+    assert_eq!(
+        there.keys().collect::<Vec<_>>(),
+        ["folder", "folder/two", "one"]
+    );
+    assert_eq!(there["one"].as_deref(), Some(&b"1"[..]));
 }
 
 #[test]
