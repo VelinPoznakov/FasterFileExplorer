@@ -1,4 +1,4 @@
-//! Navigation pane with the sections Favorites (home, pinned folders), Saved searches, Cloud and Locations (drives as a folder tree, network,
+//! Navigation pane with the sections Favorites (home, pinned folders), Saved searches, Tags, Cloud and Locations (drives as a folder tree, network,
 //! Recycle Bin). In narrow windows it is hidden and slides over the file list when asked for.
 use super::fonts::medium;
 use super::icons::{self, Icon};
@@ -14,6 +14,7 @@ use fx_core::Location;
 use fx_core::i18n::{msg, tr, trf, trn};
 use fx_core::location::same_path;
 use fx_core::settings::SavedSearch;
+use fx_core::tags::Tag;
 use fx_shell::places::DriveKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -70,6 +71,7 @@ enum Kind {
     Virtual(Location),
     Pin(usize),
     Search(SavedSearch),
+    Tag(Tag),
     Cloud,
     Drive(usize),
     Folder,
@@ -102,6 +104,7 @@ impl Row {
         match &self.kind {
             Kind::Virtual(l) => Some(l.clone()),
             Kind::Search(s) => Some(s.location()),
+            Kind::Tag(tag) => Some(tag.location()),
             _ => self
                 .path
                 .as_deref()
@@ -143,6 +146,14 @@ fn rows(app: &App) -> Vec<Row> {
     }
     for s in &app.settings.saved_searches {
         v.push(Row::new(Kind::Search(s.clone()), 0, s.name.as_str(), None));
+    }
+    let tags = app.tags.now();
+    let used = tags.in_use();
+    if !used.is_empty() {
+        v.push(section(tr("Tags")));
+    }
+    for tag in used.iter() {
+        v.push(Row::new(Kind::Tag(tag), 0, tags.name(tag), None));
     }
     if !places.settled() {
         return v;
@@ -352,6 +363,7 @@ fn is_current(row: &Row, here: &Location) -> bool {
     match (&row.kind, here) {
         (Kind::Virtual(l), h) => l == h,
         (Kind::Search(s), h) => s.location() == *h,
+        (Kind::Tag(tag), h) => Tag::of_location(h) == Some(*tag),
         (_, Location::Folder(h)) => row.path.as_deref().is_some_and(|p| same_path(p, h)),
         _ => false,
     }
@@ -384,6 +396,7 @@ fn show_row(ui: &mut Ui, app: &mut App, t: &Theme, row: &Row, rect: Rect, here: 
     let id = match (&row.kind, &row.path) {
         (Kind::Pin(_), Some(p)) => Id::unique(("side-pin", p.as_os_str())),
         (Kind::Search(s), _) => Id::unique(("side-search", &s.query, s.root.as_deref())),
+        (Kind::Tag(tag), _) => Id::unique(("side-tag", tag)),
         (kind, path) => Id::unique((
             "side",
             std::mem::discriminant(kind),
@@ -446,6 +459,15 @@ fn row_icon(ui: &Ui, app: &mut App, row: &Row, rect: Rect, current: bool) {
         let t = app.chrome.theme;
         let color = if current { t.on_accent } else { t.accent_text };
         icons::paint(ui.painter(), rect.center(), Icon::Search, 15.0, color);
+        return;
+    }
+    if let Kind::Tag(tag) = row.kind {
+        let t = app.chrome.theme;
+        let p = ui.painter();
+        p.circle_filled(rect.center(), 6.0, t.tag(tag));
+        if current {
+            p.circle_stroke(rect.center(), 6.0, Stroke::new(1.0, t.on_accent));
+        }
         return;
     }
     let pic = match (&row.kind, &row.path) {
@@ -558,6 +580,11 @@ fn clicks(ui: &Ui, app: &mut App, row: &Row, resp: &Response) {
         if key(egui::Key::Delete) {
             app.push(Action::RemoveSavedSearch(s.clone()));
         }
+    }
+    if let (true, Kind::Tag(tag)) = (focus, &row.kind)
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F2))
+    {
+        app.push(Action::RenameTag(*tag));
     }
     match row.expanded {
         Some(true) if left => set_expanded(app, row, false),
@@ -748,6 +775,16 @@ fn row_menu(app: &mut App, t: &Theme, row: &Row, resp: &Response) {
         }
         if let Location::Folder(p) = &loc {
             folder_entries(ui, app, t, p, &row.kind);
+        }
+        if let Kind::Tag(tag) = row.kind {
+            menu_separator(ui, t);
+            if MenuItem::new(Icon::Rename, tr("Rename"))
+                .shortcut("F2")
+                .show(ui, t)
+                .clicked()
+            {
+                app.push(Action::RenameTag(tag));
+            }
         }
         if let Kind::Search(s) = &row.kind {
             menu_separator(ui, t);

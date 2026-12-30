@@ -3,6 +3,7 @@ use eframe::egui::{
     self, Color32, CornerRadius, FontId, Id, Margin, Shadow, Stroke, TextStyle, vec2,
 };
 use fx_core::settings::{Settings, ThemeChoice};
+use fx_core::tags::Tag;
 
 /// Colours and metrics used by both sides.
 #[derive(Clone, Copy, Debug)]
@@ -151,6 +152,20 @@ impl Theme {
             row_height: 34.0,
             rounding: 9,
         }
+    }
+
+    /// Bright enough on dark and dark enough on light backgrounds to be told apart.
+    pub fn tag(&self, tag: Tag) -> Color32 {
+        let (on_dark, on_light) = match tag {
+            Tag::Red => (0xff6259, 0xe5383b),
+            Tag::Orange => (0xffa033, 0xf07d00),
+            Tag::Yellow => (0xffd84d, 0xe0ac00),
+            Tag::Green => (0x4fd169, 0x2ba84a),
+            Tag::Blue => (0x4f9dff, 0x1f7ae0),
+            Tag::Purple => (0xc77dff, 0x9b51d0),
+            Tag::Grey => (0xa3adb5, 0x808a92),
+        };
+        rgb(if self.dark { on_dark } else { on_light })
     }
 
     pub fn new(settings: &Settings, system: SystemLook) -> Self {

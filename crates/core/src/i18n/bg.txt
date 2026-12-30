@@ -812,6 +812,55 @@ en: There is room for {n} saved searches. Remove one that you no longer need.
 tr1: Има място за {n} запазено търсене. Премахнете някое, което вече не Ви трябва.
 tr: Има място за {n} запазени търсения. Премахнете някое, което вече не Ви трябва.
 
+# ---- Tags ----
+
+en: Tags
+tr: Етикети
+
+en: Red
+tr: Червен
+
+en: Orange
+tr: Оранжев
+
+en: Yellow
+tr: Жълт
+
+en: Green
+tr: Зелен
+
+en: Blue
+tr: Син
+
+en: Purple
+tr: Лилав
+
+en: Grey
+tr: Сив
+
+en: Rename tag
+tr: Преименуване на етикет
+
+msg: Set or remove tag: {name}
+tr: Поставяне или махане на етикет: {name}
+
+msg: Show everything with tag: {name}
+tr: Показване на всичко с етикет: {name}
+
+en: Everything with this tag, by its colour or name
+tr: Всичко с този етикет, по цвят или име
+
+en1: At most {n} item can have tags.
+en: At most {n} items can have tags.
+tr1: Най-много {n} елемент може да има етикети.
+tr: Най-много {n} елемента могат да имат етикети.
+
+en: The file with your tags was damaged. It has been kept as {path}.
+tr: Файлът с Вашите етикети беше повреден. Запазен е като {path}.
+
+en: The tags could not be saved. This will be tried again. {error}
+tr: Етикетите не можаха да бъдат запазени. Ще бъде направен нов опит. {error}
+
 # ---- Tabs and windows ----
 
 en: Tabs and windows

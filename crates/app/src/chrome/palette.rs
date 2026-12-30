@@ -13,6 +13,7 @@ use eframe::egui::{
 };
 use fx_core::i18n::{in_english, msg, tr, tr_msg, trf};
 use fx_core::settings::{SidePane, ThemeChoice};
+use fx_core::tags::Tag;
 use fx_core::view::{Column, GroupBy};
 use fx_core::{Location, location::same_path};
 use std::path::PathBuf;
@@ -376,6 +377,28 @@ fn commands(app: &App) -> Vec<Command> {
         "",
         Action::SaveSearch,
     );
+    let tags = app.tags.now();
+    for tag in Tag::ALL {
+        add(
+            c.disk && any,
+            Icon::Color,
+            &in_english("Set or remove tag: {name}", &[("name", &tags.name(tag))]),
+            "",
+            Action::ToggleTag(tag),
+        );
+    }
+    for tag in tags.in_use().iter() {
+        add(
+            true,
+            Icon::Color,
+            &in_english(
+                "Show everything with tag: {name}",
+                &[("name", &tags.name(tag))],
+            ),
+            "",
+            Action::Navigate(tag.location()),
+        );
+    }
     for (n, (mode, label, icon)) in VIEW_MODES.into_iter().enumerate() {
         add(
             c.list,

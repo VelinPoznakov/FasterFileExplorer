@@ -1,6 +1,6 @@
 //! Widths of the columns in the List view: each one is as wide as its longest name.
 use super::View;
-use super::layout;
+use super::{layout, paint};
 use eframe::egui::{FontId, TextStyle, Ui, Vec2};
 use fx_core::Entry;
 use fx_core::view::ViewMode;
@@ -32,6 +32,7 @@ pub fn of(v: &mut View, ui: &Ui, size: Vec2, checks: bool) -> Arc<[f64]> {
     if v.pane.folder_view.mode != ViewMode::List {
         return Arc::default();
     }
+    let dots = paint::dots_room(v.pane);
     let font = TextStyle::Body.resolve(ui.style());
     let (view, inner) = (&v.pane.view, &mut v.pane.inner);
     let rows = layout::list_rows(size, !view.groups.is_empty(), v.theme.row_height);
@@ -47,7 +48,7 @@ pub fn of(v: &mut View, ui: &Ui, size: Vec2, checks: bool) -> Arc<[f64]> {
     let glyphs = Glyphs::new(ui, &font);
     let collapsed = |g: &str| inner.collapsed.contains(g);
     let lines = layout::list_lines(view.order.len(), &view.groups, &collapsed, rows);
-    let extra = if checks { 84.0 } else { 64.0 };
+    let extra = if checks { 84.0 } else { 64.0 } + dots;
     let entries: &[Entry] = &v.pane.entries;
     let width = |line: &std::ops::Range<u32>| {
         let items = view.order.get(line.start as usize..line.end as usize);

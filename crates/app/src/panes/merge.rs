@@ -108,6 +108,20 @@ pub fn names(old: &[Entry], state: HashMap<OsString, Option<Entry>>) -> Merged {
     )
 }
 
+/// Replace all search results. They come from many folders, so the whole path tells them apart.
+pub fn results(old: &[Entry], new: Vec<Entry>) -> Merged {
+    let place = |e: &Entry| e.path(std::path::Path::new("")).into_os_string();
+    let order: Vec<OsString> = new.iter().map(place).collect();
+    let mut fresh: HashMap<OsString, Entry> = order.iter().cloned().zip(new).collect();
+    merge(
+        old,
+        &mut fresh,
+        place,
+        |fresh, k| Some(fresh.remove(k)),
+        |fresh, out| out.extend(order.iter().filter_map(|k| fresh.remove(k))),
+    )
+}
+
 /// Search results: replace or remove the entries at the given paths; nothing is added. A path may be spelled differently
 /// from the entry's if there is only one that can be meant.
 pub fn paths(old: &[Entry], changes: Vec<(PathBuf, Option<Entry>)>) -> Merged {
@@ -180,6 +194,23 @@ fn merge<S>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn results_with_the_same_name_in_different_folders() {
+        let at = |dir: &str| Entry {
+            parent: Some(std::path::Path::new(dir).into()),
+            ..e("x", 1)
+        };
+        let old = [at("a"), at("b"), at("c")];
+        let (now, map) = results(&old, vec![at("d"), at("c"), at("a")]).unwrap();
+        let dirs: Vec<_> = now.iter().map(|e| e.parent.clone().unwrap()).collect();
+        assert_eq!(
+            dirs,
+            ["a", "c", "d"].map(|d| std::path::Path::new(d).into())
+        );
+        assert_eq!(map, [0, GONE, 1]);
+        assert!(results(&now, now.clone()).is_none());
+    }
 
     fn k(name: &str) -> OsString {
         name.into()

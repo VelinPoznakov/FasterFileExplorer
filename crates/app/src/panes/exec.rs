@@ -106,6 +106,7 @@ pub fn handle(ctx: &egui::Context, app: &mut App, action: Action) -> Option<Acti
             let then: ops::Finish = Box::new(|app, outcome| {
                 if outcome.errors.is_empty() && !outcome.aborted {
                     app.undo.bin_emptied(tr("Empty Recycle Bin").into());
+                    app.tags.bin_emptied();
                 }
             });
             let inner = OpInner {
@@ -940,6 +941,7 @@ fn uses_selection(action: &Action) -> bool {
             | Action::ExtractAll
             | Action::RestoreSelection
             | Action::ToggleHiddenAttribute
+            | Action::ToggleTag(_)
             | Action::InvertSelection
     )
 }

@@ -1,7 +1,8 @@
 //! Small drawing helpers: text with elision, pictures, badges.
+use super::body::ItemState;
 use crate::chrome::Theme;
 use crate::pictures::Pic;
-use crate::state::ImageCache;
+use crate::state::{ImageCache, Pane};
 use eframe::egui::text::{LayoutJob, LayoutSection, TextFormat, TextWrapping};
 use eframe::egui::{
     Align, Color32, FontId, Galley, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, TextureHandle,
@@ -9,7 +10,8 @@ use eframe::egui::{
 };
 use eframe::epaint::RectShape;
 use eframe::epaint::text::Glyph;
-use fx_core::Entry;
+use fx_core::tags::TagSet;
+use fx_core::{Entry, Location};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -172,6 +174,64 @@ pub fn text_in(p: &Painter, rect: Rect, g: Arc<Galley>, color: Color32) -> Rect 
     let area = g.rect.translate(pos.to_vec2());
     p.galley(pos, g, color);
     area
+}
+
+const DOT: f32 = 9.0;
+const DOT_STEP: f32 = 11.0;
+/// Between the name and the first dot.
+const DOT_GAP: f32 = 7.0;
+
+/// Room for the dots of so many tags, with the gap in front of them.
+pub fn dots_width(count: usize) -> f32 {
+    match count {
+        0 => 0.0,
+        n => DOT_GAP + DOT + (n - 1) as f32 * DOT_STEP,
+    }
+}
+
+/// What the dots in this list need beside the longest name.
+pub fn dots_room(pane: &mut Pane) -> f32 {
+    let inner = &pane.inner;
+    if inner.tags.is_empty() {
+        return 0.0;
+    }
+    if let Some(room) = inner.dots {
+        return room;
+    }
+    let most = match pane.location() {
+        Location::Folder(dir) => {
+            let depth = dir.components().count() + 1;
+            let below = inner.tags.list(Some(dir));
+            let here = below.filter(|(path, _)| path.components().count() == depth);
+            here.map(|(_, set)| set.len()).max().unwrap_or(0)
+        }
+        Location::Search { .. } => 1,
+        _ => 0,
+    };
+    let room = dots_width(most);
+    pane.inner.dots = Some(room);
+    room
+}
+
+/// As many of the tags as fit beside a name that has this much room, which stays legible.
+pub fn fitting(tags: TagSet, room: f32) -> usize {
+    let fits = |n: &usize| dots_width(*n) <= room * 0.4;
+    (1..=tags.len()).take_while(fits).last().unwrap_or(0)
+}
+
+/// The first `count` tags as coloured dots behind a name that ends at `right`.
+pub fn dots(p: &Painter, tags: TagSet, count: usize, right: Pos2, st: &ItemState, theme: &Theme) {
+    let mut center = pos2(right.x + DOT_GAP + DOT / 2.0, right.y);
+    for tag in tags.iter().take(count) {
+        let color = theme.tag(tag).gamma_multiply(st.opacity());
+        p.circle_filled(center, DOT / 2.0, color);
+        if st.selected {
+            // Some of the colours come close to that of the selection.
+            let ring = Stroke::new(1.0, st.ink(theme, theme.text));
+            p.circle_stroke(center, DOT / 2.0, ring);
+        }
+        center.x += DOT_STEP;
+    }
 }
 
 /// Paint a picture into `rect`, pixel by pixel when it has the right size.

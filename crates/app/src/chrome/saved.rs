@@ -1,4 +1,4 @@
-//! Searches that are kept under a name in the sidebar, and the small dialog that asks for a name.
+//! Searches that are kept under a name in the sidebar, and the small dialog that asks for a name, also that of a tag.
 use super::dialogs::{Dialog, buttons, title};
 use super::icons::Icon;
 use super::theme::Theme;
@@ -10,11 +10,13 @@ use eframe::egui::{self, Key, Modifiers, TextEdit, Ui};
 use fx_core::Location;
 use fx_core::i18n::{tr, trn};
 use fx_core::settings::{MAX_SAVED_SEARCHES, SavedSearch};
+use fx_core::tags::Tag;
 
 /// What gets the name.
 enum Named {
     New(SavedSearch),
     Search(SavedSearch),
+    Tag(Tag),
 }
 
 struct AskName {
@@ -53,6 +55,10 @@ pub fn ask_new_name(app: &mut App, search: SavedSearch) {
     open(app, search.name.clone(), Named::Search(search));
 }
 
+pub fn ask_tag_name(app: &mut App, tag: Tag) {
+    open(app, app.tags.now().name(tag), Named::Tag(tag));
+}
+
 fn open(app: &mut App, text: String, what: Named) {
     let dialog = AskName { what, text };
     app.chrome.dialogs.open(Dialog::Tool(Box::new(dialog)));
@@ -86,6 +92,7 @@ impl Tool for AskName {
         let (icon, heading, button) = match &self.what {
             Named::New(_) => (Icon::Search, tr("Save this search"), tr("Save")),
             Named::Search(_) => (Icon::Rename, tr("Rename saved search"), tr("Rename")),
+            Named::Tag(_) => (Icon::Rename, tr("Rename tag"), tr("Rename")),
         };
         title(ui, t, icon, t.accent_text, heading);
         let label = tr("Name");
@@ -115,6 +122,7 @@ impl Tool for AskName {
                     let search = SavedSearch { name, ..s.clone() };
                     save(app, search);
                 }
+                Named::Tag(tag) => super::tags::rename(app, *tag, &name),
             }
             return true;
         }

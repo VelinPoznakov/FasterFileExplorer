@@ -8,12 +8,13 @@ use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use eframe::egui;
 use fx_core::i18n::{tr, trf};
 use fx_core::settings::{FolderView, Settings};
+use fx_core::tags::Tags;
 use fx_core::view::ViewSpec;
 use fx_core::{Entry, Location};
 use fx_fs::watch::WatchEvent;
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -57,6 +58,7 @@ impl First {
             spec: spec.clone(),
             watch: Some(tx),
             late: Some(wake.clone()),
+            tags: Arc::default(),
         };
         Some(Self {
             loc: loc.clone(),
@@ -122,6 +124,7 @@ pub fn start_or_adopt(
         restore: old.restore,
         select_after: old.select_after,
         moves: old.moves + 1,
+        tags: old.tags,
         shown: Some(nav::source_of(&loc)),
         offset: (0.0, 0.0),
         scroll_to: Some((0.0, 0.0)),
@@ -155,6 +158,7 @@ pub fn start_or_adopt(
             spec,
             watch,
             late: None,
+            tags: pane.inner.tags.clone(),
         };
         pane.inner.load = Some(loader::start(request, wake));
     }
@@ -189,9 +193,26 @@ pub fn refresh_view(settings: &Settings, pane: &mut Pane) {
 fn view_changed(pane: &mut Pane, spec: ViewSpec) {
     pane.inner.spec = Some(spec);
     pane.inner.list_chars = None;
+    pane.inner.dots = None;
     pane.inner.columns = None;
     pane.selection.retain_visible(&pane.view.order);
     recount(pane);
+}
+
+/// The lists that show what has a tag follow every change.
+pub fn set_tags(pane: &mut Pane, tags: &Arc<Tags>) {
+    if Arc::ptr_eq(&pane.inner.tags, tags) {
+        return;
+    }
+    pane.inner.tags = tags.clone();
+    // Dots need room beside the names.
+    pane.inner.columns = None;
+    pane.inner.dots = None;
+    if let Location::Search { query, .. } = pane.location()
+        && !tags.parse_query(query, 0, 0).tags.is_empty()
+    {
+        pane.inner.pending.tags = Some(tags.clone());
+    }
 }
 
 /// `hold`: new entries and views have to wait, see `acting`.
@@ -531,6 +552,7 @@ impl Pump<'_> {
                     None => restore_place(self.pane),
                 }
                 self.pane.unread = found.unread;
+                self.forget(found.gone);
                 if found.truncated {
                     let count = fx_core::format::count(loader::MAX_RESULTS as u64);
                     self.actions.push(Action::Toast {
@@ -558,8 +580,15 @@ impl Pump<'_> {
         }
     }
 
+    /// Their tags are not needed any more.
+    fn forget(&mut self, gone: Vec<PathBuf>) {
+        if !gone.is_empty() {
+            self.actions.push(Action::ForgetTags(gone));
+        }
+    }
+
     /// Somebody navigated to the path of a file: open it and stay where we were.
-    fn open_file_instead(&mut self, path: std::path::PathBuf) {
+    fn open_file_instead(&mut self, path: PathBuf) {
         let id = self.pane.id;
         let then: Then = Box::new(move |ctx, app| {
             let Some(pane) = nav::find(app, id) else {
@@ -611,7 +640,9 @@ impl Pump<'_> {
             spec,
             fail,
             watcher,
+            gone,
         } = update;
+        self.forget(gone);
         if let Some(w) = watcher.filter(|_| self.pane.inner.visible) {
             self.pane.inner.watcher = w;
             self.pane.inner.stale = false;
@@ -650,7 +681,11 @@ impl Pump<'_> {
             pane.inner.stale = true;
             return;
         }
-        let todo: Pending = std::mem::take(&mut pane.inner.pending);
+        let mut todo: Pending = std::mem::take(&mut pane.inner.pending);
+        if !todo.paths.is_empty() {
+            // First renamed items get their new names, so that they stay selected.
+            pane.inner.pending.tags = todo.tags.take();
+        }
         let spec = spec_for(self.settings, pane);
         let base = pane.entries.clone();
         let loc = pane.location().clone();

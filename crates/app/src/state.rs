@@ -293,6 +293,7 @@ pub struct App {
     pub images: ImageCache,
     pub ops: Vec<RunningOp>,
     pub undo: UndoStack,
+    pub tags: chrome::TagStore,
     /// Result of an update that took place at this start, until it has been shown.
     pub update_notice: Option<fx_update::Notice>,
     /// Private state of each side.
@@ -360,6 +361,7 @@ impl App {
             panes: panes::PanesState::new(ctx, hwnd),
             chrome: chrome::ChromeState::new(ctx, &settings, settings_file.as_deref()),
             settings,
+            tags: chrome::TagStore::new(settings_file.as_deref()),
             settings_file,
             tabs: Vec::new(),
             active_tab: 0,
@@ -424,6 +426,7 @@ impl App {
             searching: false,
             inner: panes::PaneInner::default(),
         };
+        panes::set_tags(&mut pane, self.tags.now());
         panes::start_load(&self.ctx, &self.settings, &mut self.panes, &mut pane);
         pane
     }
@@ -460,6 +463,7 @@ impl App {
         {
             eprintln!("Could not save settings: {e}");
         }
+        self.tags.finish();
         // Less important, so it comes after the settings.
         chrome::remember_at_exit(self);
     }

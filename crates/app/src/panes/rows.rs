@@ -5,6 +5,7 @@ use crate::kinds;
 use crate::pictures::{Pic, outline_width};
 use crate::state::{ImageCache, Specials, special_key};
 use eframe::egui::{Align, Color32, FontId, Galley, Painter, Rect};
+use fx_core::tags::{TagSet, Tags};
 use fx_core::view::Column;
 use fx_core::{Entry, format};
 use fx_shell::images::ImageKey;
@@ -29,10 +30,12 @@ pub struct Source<'a> {
     pub thumbs: bool,
     /// Folders with pictures of their own.
     pub specials: &'a Specials,
+    pub tags: &'a Tags,
 }
 
 pub struct Row {
     pub name: String,
+    pub tags: TagSet,
     cells: [OnceCell<String>; 8],
     thumb: Option<ImageKey>,
     own: Option<ImageKey>,
@@ -54,8 +57,8 @@ struct LaidOut {
 #[derive(Default)]
 pub struct RowCache {
     rows: HashMap<u32, Rc<Row>>,
-    /// Settings the rows depend on; the special folders by address.
-    stamp: (bool, u32, bool, usize),
+    /// Settings the rows depend on; the special folders by address, the tags by version.
+    stamp: (bool, u32, bool, usize, u64),
     /// Galley of a constant text. egui hands out the same one until its glyph atlas is rebuilt; then ours are void as well.
     probe: Option<Arc<Galley>>,
 }
@@ -76,7 +79,13 @@ impl RowCache {
             .as_ref()
             .is_some_and(|old| Arc::ptr_eq(old, &probe));
         let specials = std::ptr::from_ref(src.specials).addr();
-        let stamp = (src.show_ext, src.px, src.thumbs, specials);
+        let stamp = (
+            src.show_ext,
+            src.px,
+            src.thumbs,
+            specials,
+            src.tags.version(),
+        );
         // Rows that were scrolled past are kept for a while, but not forever.
         if !valid || self.stamp != stamp || self.rows.len() > 2 * visible + 300 {
             self.rows.clear();
@@ -134,9 +143,15 @@ impl Row {
         } else {
             kinds::picture(&ext)
         };
+        let tags = if src.tags.is_empty() || !on_disk || e.recycle.is_some() {
+            TagSet::NONE
+        } else {
+            path().map_or(TagSet::NONE, |p| src.tags.of(&p))
+        };
         let name = display_name(e, src.show_ext).to_owned();
         Self {
             name,
+            tags,
             cells: Default::default(),
             thumb,
             own,

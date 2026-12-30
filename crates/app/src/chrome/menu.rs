@@ -1,5 +1,6 @@
 //! Our instant context menu and the hand-over to the native Windows menu.
 use super::icons::Icon;
+use super::tags;
 use super::theme::Theme;
 use super::toolbar::{self, Can};
 use super::widgets::{IconButton, MenuItem, menu_body, menu_separator};
@@ -8,6 +9,7 @@ use crate::state::App;
 use crossbeam_channel::{Receiver, TryRecvError};
 use eframe::egui::{self, Id, Popup, PopupKind, Pos2, Ui};
 use fx_core::i18n::{tr, trf};
+use fx_core::tags::TagSet;
 use fx_core::{Entry, Location};
 use fx_shell::context_menu::{MenuResult, MenuTarget};
 use std::path::PathBuf;
@@ -15,6 +17,8 @@ use std::path::PathBuf;
 pub struct OpenMenu {
     pos: Pos2,
     background: bool,
+    /// Tags of the selected items.
+    tags: (TagSet, TagSet),
     /// Every opening gets its own id, so nothing is left over from the previous menu.
     id: Id,
 }
@@ -30,11 +34,13 @@ impl Menus {
     pub fn is_open(&self) -> bool {
         self.open.is_some()
     }
-    pub fn open(&mut self, pos: Pos2, background: bool) {
+    /// `tags`: see `tags::of_selection`.
+    pub fn open(&mut self, pos: Pos2, background: bool, tags: (TagSet, TagSet)) {
         self.count += 1;
         self.open = Some(OpenMenu {
             pos,
             background,
+            tags,
             id: Id::unique(("chrome-context-menu", self.count)),
         });
     }
@@ -66,7 +72,7 @@ pub fn show(ui: &Ui, app: &mut App) {
                 if menu.background || c.items == 0 {
                     background(ui, app, &t, c, menu.pos)
                 } else {
-                    items(ui, app, &t, c, menu.pos)
+                    items(ui, app, &t, c, &menu)
                 }
             });
         });
@@ -125,7 +131,7 @@ fn icon_row(ui: &mut Ui, app: &mut App, t: &Theme, c: Can) {
     menu_separator(ui, t);
 }
 
-fn items(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, pos: Pos2) {
+fn items(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, menu: &OpenMenu) {
     if c.bin {
         entry(
             ui,
@@ -305,6 +311,7 @@ fn items(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, pos: Pos2) {
         "",
         Action::ToggleHiddenAttribute,
     );
+    tags::menu_row(ui, app, t, menu.tags);
     menu_separator(ui, t);
     entry(
         ui,
@@ -315,7 +322,7 @@ fn items(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, pos: Pos2) {
         "Alt+Enter",
         Action::Properties,
     );
-    more(ui, app, t, false, pos);
+    more(ui, app, t, false, menu.pos);
 }
 
 fn single_entries(ui: &mut Ui, app: &mut App, t: &Theme, s: &Single) {

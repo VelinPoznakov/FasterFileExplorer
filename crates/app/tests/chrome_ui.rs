@@ -1849,7 +1849,6 @@ fn a_search_is_saved_opened_renamed_and_removed() {
     let dir = temp();
     let mut ui = open_with(settings(), &[dir.path()], vec2(1300.0, 700.0));
     assert!(ui.query_by_label("Save this search").is_none());
-    assert!(ui.query_by_label("Saved searches").is_none());
     push(&mut ui, Action::Search("ext:log".into()));
     loaded(&mut ui, 1);
 
@@ -1893,7 +1892,8 @@ fn a_search_is_saved_opened_renamed_and_removed() {
     ui.get_by_role_and_label(Role::MenuItem, "Remove").click();
     ui.run_steps(3);
     assert!(saved(&ui).is_empty());
-    assert!(ui.query_by_label("Saved searches").is_none());
+    let row = ui.query_by_role_and_label(Role::TreeItem, "Protocols");
+    assert!(row.is_none());
 }
 
 #[test]
@@ -1937,4 +1937,66 @@ fn a_saved_search_on_a_missing_drive_says_so_and_runs_when_it_is_back() {
     wait(&mut ui, "drive", |a| {
         a.pane().load == LoadState::Ready && a.pane().view.order.len() == 1
     });
+}
+
+/// A window with its own memory, which shares the settings and the tags with the others.
+fn window(dir: &Path, settings_file: &Path) -> Ui {
+    let file = Some(settings_file.to_path_buf());
+    let mut ui = start(settings(), &[dir], vec2(1000.0, 700.0), file);
+    loaded(&mut ui, 1);
+    ui
+}
+
+#[test]
+fn two_windows_share_the_tags() {
+    use fx_core::tags::{Stored, Tag, Tags};
+    let (dir, own) = (temp(), tempfile::tempdir().unwrap());
+    let settings = own.path().join("settings.json");
+    let (one, two) = (dir.path().join("one.txt"), dir.path().join("two.txt"));
+    let on_disk = || match Tags::load(&own.path().join("tags.json")).unwrap() {
+        Stored::Tags(tags) => tags,
+        _ => Tags::default(),
+    };
+    let mut a = window(dir.path(), &settings);
+    let mut b = window(dir.path(), &settings);
+    for (ui, path, tag) in [(&mut a, &one, Tag::Red), (&mut b, &two, Tag::Blue)] {
+        push(ui, Action::Reveal(path.clone()));
+        let file = path.clone();
+        wait(ui, "selection", move |a| {
+            a.pane().selected_paths() == [file.clone()]
+        });
+        push(ui, Action::ToggleTag(tag));
+        let before = on_disk;
+        wait_ui(ui, "saved", |_| before().of(path).contains(tag));
+    }
+    assert_eq!(on_disk().len(), 2);
+    // The other one learns about it as soon as it is used again.
+    a.event(Event::WindowFocused(false));
+    a.input_mut().focused = false;
+    a.run_steps(2);
+    a.input_mut().focused = true;
+    a.event(Event::WindowFocused(true));
+    wait(&mut a, "tags of the other window", |a| {
+        a.tags.now().of(&two).contains(Tag::Blue)
+    });
+    // What was done last before the end is saved as well.
+    push(&mut a, Action::ToggleTag(Tag::Red));
+    a.state_mut().as_mut().unwrap().shutdown();
+    b.state_mut().as_mut().unwrap().shutdown();
+    assert!(on_disk().of(&one).is_empty());
+    assert!(on_disk().of(&two).contains(Tag::Blue));
+}
+
+#[test]
+fn a_damaged_file_with_tags_is_kept_and_reported() {
+    let (dir, own) = (temp(), tempfile::tempdir().unwrap());
+    std::fs::write(own.path().join("tags.json"), "{ damaged").unwrap();
+    let ui = &mut window(dir.path(), &own.path().join("settings.json"));
+    wait_ui(ui, "message", |ui| {
+        ui.query_all_by_label_contains("The file with your tags was damaged.")
+            .next()
+            .is_some()
+    });
+    let kept = own.path().join("tags.json.bad");
+    assert_eq!(std::fs::read_to_string(kept).unwrap(), "{ damaged");
 }

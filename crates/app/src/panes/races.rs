@@ -114,7 +114,8 @@ impl T {
                 view,
                 spec,
                 fail: None,
-                watcher: None
+                watcher: None,
+                gone: Vec::new(),
             })
             .is_ok()
         );
