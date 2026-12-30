@@ -38,6 +38,9 @@ tr: Filter Trash
 en: Recycle Bin
 tr: Trash
 
+msg: Only the Finder can empty the Recycle Bin. Open it there.
+tr: Only the Finder can empty the Trash. Open it there.
+
 msg: The item is already in the Recycle Bin.
 tr: The item is already in the Trash.
 

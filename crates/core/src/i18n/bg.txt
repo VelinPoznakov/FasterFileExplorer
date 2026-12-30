@@ -2600,10 +2600,7 @@ tr: Само Finder може да изпразни кошчето. Отворе�
 msg: Names that begin with a dot are always hidden. Rename the item to show it.
 tr: Имената, които започват с точка, са винаги скрити. Преименувайте елемента, за да се вижда.
 
-# ---- macOS, where files cannot be changed yet ----
-
-msg: Changing files is not available on macOS yet.
-tr: Промяната на файлове още не е възможна в macOS.
+# ---- macOS, where some things are not possible yet ----
 
 msg: This is not available on macOS yet.
 tr: Това още не е възможно в macOS.
