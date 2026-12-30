@@ -21,9 +21,6 @@ use std::time::{Duration, Instant};
 use windows::Wdk::Storage::FileSystem::{
     FILE_EA_INFORMATION, FileEaInformation, NtQueryInformationFile,
 };
-use windows::Wdk::System::SystemInformation::{
-    NtQuerySystemInformation, SystemPerformanceInformation,
-};
 use windows::Win32::Foundation::{
     ERROR_DISK_FULL, ERROR_HANDLE_DISK_FULL, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, HANDLE,
     HLOCAL, LocalFree, WAIT_TIMEOUT,
@@ -70,8 +67,6 @@ struct Patience {
     /// Leaves the file to the system where that is faster: if it has to be read from the drive first, and if the drive
     /// turns out to be slow soon after the beginning.
     or_system: bool,
-    /// With more than this in the file cache that is not on the drives yet, it is left to the system as well.
-    unwritten: u64,
     /// Reports less than was transferred, once: whether when writing, and at which place in the file.
     #[cfg(test)]
     cut: Option<(bool, u64)>,
@@ -81,10 +76,6 @@ const PATIENCE: Patience = Patience {
     too_slow: 2.5e9,
     behind: Duration::from_millis(40),
     or_system: true,
-    // After the system has copied a very large file, 530 MB are left for one or two seconds (2 GB: ours 1400 ms, the system's
-    // 1160). Right after 256 MB from another program it is similar (1560 against 1010), but the 200 that are left of them after
-    // four seconds do no harm (920 against 1300).
-    unwritten: 240 << 20,
     #[cfg(test)]
     cut: None,
 };
@@ -153,10 +144,6 @@ fn copy_by(
     crew: &Crew,
     patience: Patience,
 ) -> Result<bool, Trouble> {
-    // Writing past the cache and writing out the cache would only hold each other up.
-    if patience.or_system && unwritten() > patience.unwritten {
-        return Ok(false);
-    }
     let counted = AtomicU64::new(0);
     let result = Source::open(from).and_then(|source| {
         if patience.or_system && !source.is_cached(crew)? {
@@ -175,27 +162,6 @@ fn copy_by(
                 Stop::Trouble(trouble) => Err(trouble),
             }
         }
-    }
-}
-
-/// Bytes in the file cache that still have to be written to some drive. 0 if this Windows does not say.
-fn unwritten() -> u64 {
-    // SYSTEM_PERFORMANCE_INFORMATION has 312 bytes in the documentation. The number of these pages follows after them.
-    const PAGES: usize = 312 / 8;
-    let (mut info, mut len) = ([0u64; 128], 0);
-    // SAFETY: the buffer is aligned and passed with its size.
-    let status = unsafe {
-        NtQuerySystemInformation(
-            SystemPerformanceInformation,
-            info.as_mut_ptr().cast(),
-            size_of_val(&info) as u32,
-            &mut len,
-        )
-    };
-    if status.is_ok() && len as usize >= (PAGES + 1) * 8 {
-        info[PAGES].saturating_mul(4096)
-    } else {
-        0
     }
 }
 
