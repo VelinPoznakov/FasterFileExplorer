@@ -516,3 +516,41 @@ fn moving_within_a_volume_copies_nothing() {
     fine(moving(&[&d.join("src/a.txt")], &d.join("dst")));
     assert_eq!(number("dst/a.txt"), before);
 }
+
+/// Before macOS 14, a file that is only in iCloud is a small hidden one that says so. Taken elsewhere, that is all there is,
+/// and iCloud deletes the file itself.
+#[test]
+fn what_is_only_in_icloud_stays_there() {
+    let (_t, d) = src_and_dst();
+    let cloud = d.join("Library/Mobile Documents/com~apple~CloudDocs");
+    let hint = "bplist00 the name and the size";
+    write(&cloud.join("dir/sub/.film.mov.icloud"), hint);
+    write(&cloud.join("dir/a.txt"), "a");
+    write(&cloud.join(".film.mov.icloud"), hint);
+    let before = list(&cloud);
+    let dir = cloud.join("dir");
+    let sources = [cloud.join(".film.mov.icloud"), dir.clone()];
+    let sources: Vec<&Path> = sources.iter().map(PathBuf::as_path).collect();
+    for knobs in all_ways() {
+        let outcome = run_with(moving(&sources, &d.join("dst")), knobs.clone());
+        assert!(messages(&outcome).contains("only in iCloud"), "{outcome:?}");
+        assert!(outcome.records.is_empty(), "{outcome:?}");
+        let exact = OpRequest::MoveExact {
+            pairs: vec![(dir.clone(), d.join("dst/dir"))],
+        };
+        let outcome = run_with(exact, knobs.clone());
+        assert!(messages(&outcome).contains("only in iCloud"), "{outcome:?}");
+        assert!(names(&d.join("dst")).is_empty());
+        assert_eq!(list(&cloud), before);
+        // A copy without it is reported.
+        let outcome = run_with(copy(&sources, &d.join("dst")), knobs);
+        assert!(messages(&outcome).contains("only in iCloud"), "{outcome:?}");
+        assert_eq!(names(&d.join("dst")), ["dir"]);
+        assert_eq!(names(&d.join("dst/dir")), ["a.txt", "sub"]);
+        fs::remove_dir_all(d.join("dst/dir")).unwrap();
+    }
+    // Within iCloud, only names change.
+    fs::create_dir(cloud.join("new")).unwrap();
+    fine(moving(&[&dir], &cloud.join("new")));
+    assert_eq!(names(&cloud.join("new/dir/sub")), [".film.mov.icloud"]);
+}

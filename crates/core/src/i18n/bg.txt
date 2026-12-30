@@ -2570,6 +2570,9 @@ tr: Дискът не можа да се прочете или запише.
 msg: Too many folders inside of each other.
 tr: Твърде много папки една в друга.
 
+msg: This file is only in iCloud. Download it in the Finder first, then try again.
+tr: Този файл е само в iCloud. Първо го изтеглете във Finder и опитайте отново.
+
 msg: This is another drive that is only shown in this folder. It was left alone.
 tr: Това е друго устройство, което само се показва в тази папка. То е оставено непроменено.
 

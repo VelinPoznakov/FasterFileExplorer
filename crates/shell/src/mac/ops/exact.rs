@@ -114,7 +114,8 @@ impl Engine {
 
     /// The final step for a parked item did not happen: it must not keep its temporary name.
     fn put_back(&self, item: &Parked) {
-        if !exists(&item.current) {
+        let there = std::fs::symlink_metadata(&item.current);
+        if there.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
             return;
         }
         let home = unique(&item.original, is_dir(&item.current));
@@ -184,6 +185,9 @@ impl Engine {
         let dest = Folder::new(parent)?;
         let same_folder = item.folder.facts.id() == dest.facts.id();
         if same_folder || self.is_near(&item, &dest) {
+            if let Some(refusal) = self.leaves_cloud(&item, &dest) {
+                return Err(refusal);
+            }
             let (from, to) = (item.folder.open()?, dest.open()?);
             let new = (&to, name);
             let placed = match self.place((&from, &item.name), new, item.facts.is_dir()) {

@@ -30,6 +30,11 @@ impl<T: Default> Node<T> {
     }
 }
 
+pub const OTHER_DRIVE: &str =
+    "This is another drive that is only shown in this folder. It was left alone.";
+pub const ONLY_IN_CLOUD: &str =
+    "This file is only in iCloud. Download it in the Finder first, then try again.";
+
 /// How a tree is looked at.
 pub struct Scan<'a> {
     pub engine: &'a Engine,
@@ -38,7 +43,7 @@ pub struct Scan<'a> {
     /// See `is_attribute_file`.
     pub skip_attribute_files: bool,
     /// Why an item cannot be worked on, if so.
-    pub refuse: fn(&Facts) -> Option<Trouble>,
+    pub refuse: fn(&Dir, &OsStr, &Facts) -> Option<Trouble>,
 }
 
 impl Scan<'_> {
@@ -82,12 +87,15 @@ impl Scan<'_> {
             }
         };
         node.complete = true;
+        let mut gone = Vec::new();
         for name in names {
             let at = path.join(&name);
             let facts = match dir.look(&name) {
                 Ok(Some(facts)) => facts,
-                // Gone since the folder was read.
-                Ok(None) => continue,
+                Ok(None) => {
+                    gone.push(name);
+                    continue;
+                }
                 Err(e) => {
                     report(&at, &e);
                     node.complete = false;
@@ -95,12 +103,9 @@ impl Scan<'_> {
                 }
             };
             let refusal = if facts.device == self.device {
-                (self.refuse)(&facts)
+                (self.refuse)(&dir, &name, &facts)
             } else {
-                Some(
-                    "This is another drive that is only shown in this folder. It was left alone."
-                        .into(),
-                )
+                Some(OTHER_DRIVE.into())
             };
             if let Some(refusal) = refusal {
                 report(&at, &refusal);
@@ -110,6 +115,14 @@ impl Scan<'_> {
             let mut child = Node::new(name, facts);
             self.level(&dir, &mut child, &at, depth + 1)?;
             node.children.push(child);
+        }
+        // Normally gone since the folder was read. But some servers list names that they do not find afterwards.
+        if !gone.is_empty() {
+            let now = children(&dir, self.skip_attribute_files).unwrap_or_else(|_| gone.clone());
+            for name in gone.iter().filter(|n| now.contains(n)) {
+                report(&path.join(name), &Trouble::Os(libc::ENOENT));
+                node.complete = false;
+            }
         }
         Ok(())
     }
@@ -131,9 +144,27 @@ pub fn children(dir: &Dir, skip_attribute_files: bool) -> Result<Vec<OsString>> 
 
 /// On volumes without extended attributes, the system keeps those of `name` in a file `._name`. It moves and deletes that file
 /// together with the other one, so it is no item of its own.
-fn is_attribute_file(dir: &Dir, name: &OsStr) -> bool {
+pub fn is_attribute_file(dir: &Dir, name: &OsStr) -> bool {
     const APPLE_DOUBLE: [u8; 4] = [0, 5, 0x16, 7];
     begins_with(dir, name, &APPLE_DOUBLE)
+}
+
+/// Such files that lie on a volume with extended attributes, for example from an archive, are items like any other. Where they
+/// become more than that, they have to come after their owner: the system deletes those without one when it makes a new file.
+pub fn attribute_files_last<T>(node: &mut Node<T>) {
+    node.children.sort_by_key(|n| is_attribute_name(&n.name));
+    node.children.iter_mut().for_each(attribute_files_last);
+}
+
+pub fn is_attribute_name(name: &OsStr) -> bool {
+    name.as_bytes().starts_with(b"._")
+}
+
+/// Before macOS 14, what is only in iCloud is represented by a small hidden file `.name.icloud` with a description. Copied, it
+/// is worth nothing, and once it is gone, iCloud deletes the real one.
+pub fn is_only_in_cloud(dir: &Dir, name: &OsStr) -> bool {
+    let bytes = name.as_bytes();
+    bytes.starts_with(b".") && bytes.ends_with(b".icloud") && begins_with(dir, name, b"bplist00")
 }
 
 /// Where the Finder keeps how it shows a folder. The user does not know of these files.

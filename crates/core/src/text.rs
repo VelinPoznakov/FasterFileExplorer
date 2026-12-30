@@ -100,6 +100,21 @@ pub fn search_key(s: &str) -> String {
     s.chars().map(fold_search).collect()
 }
 
+/// The text with every letter apart from its marks. Older volumes of a Mac store names like this, and to all of them both
+/// forms are the same name.
+#[cfg(target_os = "macos")]
+pub fn decomposed(name: &str) -> std::borrow::Cow<'_, str> {
+    if name.is_ascii() {
+        return name.into();
+    }
+    objc2::rc::autoreleasepool(|_| {
+        objc2_foundation::NSString::from_str(name)
+            .decomposedStringWithCanonicalMapping()
+            .to_string()
+            .into()
+    })
+}
+
 /// File-name equality as Windows sees it.
 pub fn same_name(a: &str, b: &str) -> bool {
     a == b || a.chars().map(fold_name).eq(b.chars().map(fold_name))
