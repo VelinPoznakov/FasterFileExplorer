@@ -4,7 +4,7 @@
 //! What it never does: overwrite anything the user has not agreed to, or that has changed since they did; follow a path
 //! that has come to lead elsewhere; leave a large half-written file under its final name; or delete an original that is
 //! not safely at its new place.
-use super::crew::Crew;
+use super::crew::{Crew, READ_AT_ONCE};
 use super::disk::{self, Trouble, Volume};
 use super::held::{self, Entry, Facts, Holds, Id, Lent, Pinned, Temporary, Unfinished};
 use super::large;
@@ -219,6 +219,7 @@ impl<'a> Copying<'a> {
     // --- Reading the trees ---
 
     fn scan(&mut self, items: Vec<Item>, dest_id: Id) -> Vec<Collision> {
+        let crew = Crew::new(self.shared, 0, true);
         let mut collisions = Vec::new();
         let mut names = NameSet::default();
         // Once for all the folders the items come from.
@@ -327,48 +328,53 @@ impl<'a> Copying<'a> {
                 shrunk: AtomicBool::new(false),
             });
             collisions.extend(collision);
-            self.walk(first, &mut collisions);
+            self.walk(&crew, first, &mut collisions);
         }
         collisions
     }
 
     /// Reads all folders from index `next` on, including those found on the way.
-    fn walk(&mut self, mut next: usize, collisions: &mut Vec<Collision>) {
+    fn walk(&mut self, crew: &Crew, mut next: usize, collisions: &mut Vec<Collision>) {
         while next < self.folders.len() {
-            let current = next;
-            next += 1;
-            if current.is_multiple_of(64) {
-                pump_pending();
-            }
-            if self.shared.control().is_cancelled() {
-                return;
-            }
-            // Never into links: they may lead out of the tree or in circles.
-            let folder = &self.folders[current];
-            if folder.is_link {
-                continue;
-            }
-            let read = held::pin(&folder.source, Some(&folder.source_id), false)
-                .and_then(|pinned| Ok((pinned.entries(&folder.source)?, pinned)));
-            let (entries, _pinned) = match read {
-                Ok(read) => read,
-                Err(trouble) => {
-                    self.give_up_folder(current, trouble);
-                    continue;
+            pump_pending();
+            let first = next;
+            next = self.folders.len().min(first + READ_AT_ONCE);
+            let results = crew.read(self.threads, next - first, |i| {
+                let folder = &self.folders[first + i];
+                // Never into links: they may lead out of the tree or in circles.
+                if folder.is_link {
+                    return Ok(None);
                 }
-            };
-            if !entries.is_empty() {
-                self.folders[current].modified = None;
-            }
-            let root = self.folders[current].root;
-            if self.folders[current].merge {
-                self.folders[current].names =
-                    held::Listing::names(&self.folders[current].target, entries.len())
-                        .map(Arc::new);
-            }
-            for entry in entries {
-                if let Some((_, Some(collision))) = self.add(current, entry, None, root) {
-                    collisions.push(collision);
+                let pinned = held::pin(&folder.source, Some(&folder.source_id), false)?;
+                let entries = pinned.entries(&folder.source)?;
+                let names = folder
+                    .merge
+                    .then(|| held::Listing::names(&folder.target, entries.len()));
+                Ok(Some((entries, names.flatten(), pinned)))
+            });
+            for (current, result) in (first..next).zip(results) {
+                let (entries, names, _pinned) = match result {
+                    // Cancelled.
+                    None => return,
+                    Some(Ok(Some(read))) => read,
+                    Some(Ok(None)) => continue,
+                    Some(Err(trouble)) => {
+                        self.give_up_folder(current, trouble);
+                        continue;
+                    }
+                };
+                let folder = &mut self.folders[current];
+                if !entries.is_empty() {
+                    folder.modified = None;
+                }
+                if folder.merge {
+                    folder.names = names.map(Arc::new);
+                }
+                let root = folder.root;
+                for entry in entries {
+                    if let Some((_, Some(collision))) = self.add(current, entry, None, root) {
+                        collisions.push(collision);
+                    }
                 }
             }
         }

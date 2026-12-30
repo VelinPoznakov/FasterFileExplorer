@@ -835,9 +835,9 @@ pub fn uses_our_clock(folder: &Path) -> bool {
     }
 }
 
-/// Working on many files at once only helps where reading and writing at several places costs nothing. More than six
-/// threads gained nothing in measurements (small files, NVMe): the virus scanner seems to set the pace then, and other
-/// programs need the processor as well.
+/// Working on many files at once only helps where reading and writing at several places costs nothing. Measured with small
+/// files on NVMe and 16 logical processors: twelve threads instead of six delete in three quarters of the time and copy 5 %
+/// faster, although the virus scanner takes most of the processor then. More than that gained nothing, or took longer.
 pub fn threads(path: &Path) -> usize {
     let Some(volume) = root_of(path) else {
         return 2;
@@ -846,7 +846,7 @@ pub fn threads(path: &Path) -> usize {
     if unsafe { GetDriveTypeW(&volume) } != DRIVE_FIXED || seek_penalty(&volume) {
         return 2;
     }
-    std::thread::available_parallelism().map_or(4, |n| (n.get() / 2).clamp(2, 6))
+    std::thread::available_parallelism().map_or(4, |n| (n.get() * 3 / 4).clamp(2, 12))
 }
 
 /// USB sticks and memory cards become much slower when they have to change between a large file and others, and mechanical
