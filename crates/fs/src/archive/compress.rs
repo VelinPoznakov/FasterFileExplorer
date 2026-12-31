@@ -167,6 +167,10 @@ pub(super) fn run(job: &Job, sources: &[PathBuf], zip: &Path) {
     if added == 0 {
         return job.error(zip, "There is nothing to compress");
     }
+    // Not before this do some servers tell that there was no room. The owner may delete the files that are in the archive.
+    if let Err(e) = system::flush(temporary.file()) {
+        return job.fail(zip, e.to_string());
+    }
     if !large.is_empty()
         && let Err(e) = large::verify(temporary.path(), &large)
     {
@@ -458,16 +462,17 @@ fn prepare(job: &Job, file: &Source, buffer: &mut [u8]) -> Result<Prepared, Fail
         }
         builder.write_all(chunk).map_err(|e| e.to_string())
     })?;
-    unchanged(&details, &reader)?;
+    unchanged(&details, &reader, read)?;
     let prepared = builder.finish().map_err(zip_error)?;
     Ok((prepared, details.companion()))
 }
 
-/// Better no file than one that is damaged without anybody knowing.
-fn unchanged(details: &Details, file: &File) -> Result<(), Failure> {
+/// Better no file than one that is damaged without anybody knowing. `read`: how much of it there was to read; a server may
+/// come to an end too early without an error.
+fn unchanged(details: &Details, file: &File, read: u64) -> Result<(), Failure> {
     match details.is_current(file) {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(Failure::Source(CHANGED.into())),
+        Ok(true) if read == details.size() => Ok(()),
+        Ok(_) => Err(Failure::Source(CHANGED.into())),
         Err(e) => Err(Failure::Source(e.to_string())),
     }
 }
