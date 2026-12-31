@@ -28,8 +28,8 @@ Later the same day, measured against the state above and in other conditions, so
 | Copy one file of 10 KB, app already open | 15.0 ms | 4.0 ms | |
 | Delete one small file for good, app already open | 4.6 ms | 1.7 ms | |
 
-The first two include starting the measuring program, which takes about 20 ms longer for ours than for Robocopy. A copy now gets its final
-name while the system still has it open, and what kind of drive a folder is on is asked only once. If the app is killed in the moment between
+The first two include starting the program: with a single tiny file that is 42 ms above, 32 ms now, and 23 ms for Robocopy. A copy now gets
+its final name while the system still has it open, and what kind of drive a folder is on is asked only once. If the app is killed in the moment between
 the new name and the end of the copy, the file is complete, but has the current date. As before, the contents are not forced onto the drive
 after a copy (only after a move), so a power failure right afterwards can still damage it.
 
