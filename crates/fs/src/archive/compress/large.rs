@@ -263,7 +263,8 @@ impl Writer<'_> {
         if files.is_empty() {
             return Ok(());
         }
-        let threads = threads(usize::MAX);
+        let blocks: u64 = files.iter().map(|f| f.size.div_ceil(BLOCK as u64)).sum();
+        let threads = threads(usize::try_from(blocks).unwrap_or(usize::MAX));
         std::thread::scope(|scope| {
             // Bounded, so that blocks do not pile up in memory when the disk is slow.
             let (steps_tx, steps) = bounded(threads);
