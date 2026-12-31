@@ -306,6 +306,78 @@ fn cancelled_while_files_are_moved() {
 }
 
 #[test]
+fn says_that_the_system_has_stopped_early() {
+    let mut t = window(&FILES);
+    t.search();
+    t.click("Select all but the newest");
+    t.delete();
+    t.wait("Comparing once more");
+    let aborted = OpOutcome {
+        aborted: true,
+        ..OpOutcome::default()
+    };
+    t.end(0, Some(aborted));
+    t.wait("stopped before the end");
+    t.wait("3 files selected");
+}
+
+#[test]
+fn deleted_for_good_is_not_moved() {
+    let mut t = window(&FILES);
+    t.search();
+    t.click(&t.mark("x.txt"));
+    t.delete();
+    t.wait("Comparing once more");
+    let path = t.dir.path().join("x.txt");
+    let message = "It was deleted for good instead of being moved to the Recycle Bin.";
+    let outcome = OpOutcome {
+        records: vec![OpRecord::DeletedForever { path: path.clone() }],
+        errors: vec![OpError {
+            path,
+            message: message.into(),
+        }],
+        ..OpOutcome::default()
+    };
+    t.end(0, Some(outcome));
+    t.wait("1 file has not been moved");
+    t.wait("It was deleted for good");
+    t.click("Continue");
+    t.wait("1 group of equal files");
+    t.wait("Select the files that you do not need");
+    assert!(t.app().chrome.recycled.values().all(|&bytes| bytes == 0));
+}
+
+/// It would delete the files without comparing them again.
+#[test]
+fn there_is_undo_but_no_redo() {
+    let mut t = window(&FILES);
+    t.search();
+    t.click("Select all but the newest");
+    t.delete();
+    t.work(&[]);
+    t.wait_until("closes", |t| !t.is_open());
+    assert_eq!(t.app().undo.undo_label(), Some("Remove duplicates"));
+    t.app().push(Action::Undo);
+    t.wait_until("undo", |t| t.requests.lock().len() == 2);
+    let OpRequest::Restore { items } = t.requests.lock()[1].what.clone() else {
+        panic!("another request");
+    };
+    assert_eq!(items.len(), 3);
+    let restored = |(physical, to): (PathBuf, PathBuf)| OpRecord::Restored { physical, to };
+    let outcome = OpOutcome {
+        records: items.into_iter().map(restored).collect(),
+        ..OpOutcome::default()
+    };
+    t.end(1, Some(outcome));
+    let app = t.app();
+    assert!(app.ops.is_empty());
+    assert_eq!((app.undo.undo_label(), app.undo.redo_label()), (None, None));
+    app.push(Action::Redo);
+    t.ui.run_steps(5);
+    assert_eq!(t.requests.lock().len(), 2);
+}
+
+#[test]
 fn waits_until_no_other_operation_is_running() {
     let mut t = window(&FILES);
     let other = |t: &mut Test| {
@@ -375,6 +447,20 @@ fn no_more_than_the_recycle_bin_takes() {
     t.wait("2 files have been moved");
     t.click(&t.mark("x.txt"));
     t.wait("Select fewer");
+    // Also in a new search.
+    t.click("New search");
+    t.search();
+    t.click(&t.mark("x.txt"));
+    t.wait("Select fewer");
+}
+
+#[cfg(windows)]
+#[test]
+fn room_in_a_recycle_bin_of_unknown_size() {
+    const GB: u64 = 1 << 30;
+    assert_eq!(unknown_room(Some(100 * GB)), 2 * GB);
+    assert_eq!(unknown_room(Some(1000 * GB)), 5 * GB);
+    assert_eq!(unknown_room(None), 5 * GB);
 }
 
 #[test]

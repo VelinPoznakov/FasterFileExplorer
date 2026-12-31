@@ -29,9 +29,6 @@ use std::time::Duration;
 
 const SMALLEST: [u64; 5] = [1 << 10, 100 << 10, 1 << 20, 10 << 20, 100 << 20];
 
-/// What goes to a Recycle Bin at most if nobody knows how much it holds.
-const UNKNOWN_BIN: u64 = 5 << 30;
-
 pub struct Duplicates {
     page: Page,
     /// Where to look.
@@ -61,7 +58,7 @@ enum Page {
 enum Outcome {
     /// The folder belongs to the system or to programs.
     Refused,
-    /// With what the Recycle Bin there holds, see `bin_limit`.
+    /// With what may go to the Recycle Bin, see `bin_room`.
     Found(Found, Option<u64>),
     Failed,
 }
@@ -71,11 +68,12 @@ struct Results {
     found: Found,
     list: List,
     step: Step,
-    /// What the Recycle Bin holds.
-    bin: Option<u64>,
-    /// Files that have been moved to the Recycle Bin, and their size.
+    /// See `bin_room`.
+    room: Option<u64>,
+    /// Of the files. A search does not leave the drive.
+    drive: u64,
+    /// Files that have been moved to the Recycle Bin.
     sent: usize,
-    sent_bytes: u64,
     problem: Option<&'static str>,
 }
 
@@ -151,7 +149,7 @@ fn search(root: &Path, cloud: &[PathBuf], mut options: Options, job: SearchJob) 
     }
     options.one_by_one = fx_shell::ops::is_slow_in_parallel(root);
     match engine::find(root, &options, job.cancel, job.progress) {
-        Some(found) => Outcome::Found(found, bin_limit(root)),
+        Some(found) => Outcome::Found(found, bin_room(root)),
         None => Outcome::Failed,
     }
 }
@@ -174,6 +172,22 @@ fn by_all_names(mut folders: Vec<PathBuf>, root: &Path, real: &Path) -> Vec<Path
     };
     folders.extend(folders.iter().filter_map(below).collect::<Vec<_>>());
     folders
+}
+
+/// How much this tool may move to the Recycle Bin until the program ends: half of what it holds, as there is something in it
+/// already, and Windows deletes the oldest items for good to make room. `None`: any amount. 0: there is no Recycle Bin.
+fn bin_room(root: &Path) -> Option<u64> {
+    #[cfg(windows)]
+    let unknown = || Some(unknown_room(fx_shell::bin_limit::drive_size(root)));
+    #[cfg(not(windows))]
+    let unknown = || None;
+    bin_limit(root).map_or_else(unknown, |holds| Some(holds.div_ceil(2)))
+}
+
+#[cfg(windows)]
+fn unknown_room(drive: Option<u64>) -> u64 {
+    const MOST: u64 = 5 << 30;
+    drive.map_or(MOST, |size| (size / 50).min(MOST))
 }
 
 /// The one of a test is described by a file.
@@ -252,18 +266,20 @@ impl Duplicates {
                 self.problem = Some(tr("The search has stopped because of an internal error."));
                 self.go(Page::Start);
             }
-            Outcome::Found(mut found, bin) => {
+            Outcome::Found(mut found, room) => {
+                let first = found.groups.first().and_then(|g| g.files.first());
+                let drive = first.map_or(0, |f| f.compared().volume);
                 let mut marks = Marks::new(std::mem::take(&mut found.groups));
-                if bin == Some(0) {
+                if room == Some(0) {
                     marks.lock();
                 }
                 self.go(Page::Results(Box::new(Results {
                     found,
                     list: List::new(marks, self.root.clone().unwrap_or_default()),
                     step: Step::Choose,
-                    bin,
+                    room,
+                    drive,
                     sent: 0,
-                    sent_bytes: 0,
                     problem: None,
                 })));
             }
@@ -402,7 +418,7 @@ impl Duplicates {
             return false;
         };
         let event = match &mut results.step {
-            Step::Choose => results.choose(ui, t, focus, root, smallest),
+            Step::Choose => results.choose(ui, app, t, focus, root, smallest),
             Step::Confirm => results.confirm(ui, app, t, focus),
             Step::Prepare(..) => results.prepare(ui, app, t, focus),
             Step::Work { .. } => results.work(ui, app, t, focus),
@@ -478,13 +494,22 @@ fn wait_page(ui: &mut Ui, t: &Theme, focus: bool) -> bool {
 }
 
 impl Results {
-    /// How much may go to the Recycle Bin now. Half of what it holds, because there is something in it already.
-    fn room(&self) -> u64 {
-        let all = self.bin.map_or(UNKNOWN_BIN, |b| b / 2);
-        all.saturating_sub(self.sent_bytes)
+    /// How much may go to the Recycle Bin now.
+    fn room(&self, app: &App) -> u64 {
+        let sent = app.chrome.recycled.get(&self.drive).copied();
+        self.room
+            .map_or(u64::MAX, |all| all.saturating_sub(sent.unwrap_or(0)))
     }
 
-    fn choose(&mut self, ui: &mut Ui, t: &Theme, focus: bool, root: &Path, smallest: u64) -> Event {
+    fn choose(
+        &mut self,
+        ui: &mut Ui,
+        app: &App,
+        t: &Theme,
+        focus: bool,
+        root: &Path,
+        smallest: u64,
+    ) -> Event {
         let marks = &self.list.marks;
         let groups = marks.groups().len() as u64;
         let heading = if groups == 0 {
@@ -551,7 +576,7 @@ impl Results {
             ui.add_space(6.0);
         }
         let (count, bytes) = self.list.marks.marked();
-        let room = self.room();
+        let room = self.room(app);
         // Always there, so that nothing moves.
         let text = match (count, self.sent) {
             _ if bytes > room => trf(
@@ -722,7 +747,7 @@ impl Results {
         Event::Step(Step::Choose)
     }
 
-    fn work(&mut self, ui: &mut Ui, app: &App, t: &Theme, focus: bool) -> Event {
+    fn work(&mut self, ui: &mut Ui, app: &mut App, t: &Theme, focus: bool) -> Event {
         let Step::Work { report, cancelled } = &mut self.step else {
             return Event::None;
         };
@@ -730,7 +755,8 @@ impl Results {
         let lost = Arc::strong_count(report) == 1;
         let outcome = report.lock().take();
         if let Some(outcome) = outcome {
-            return self.settle(outcome);
+            let cancelled = *cancelled;
+            return self.settle(app, outcome, cancelled);
         }
         if lost {
             return self.failed();
@@ -761,15 +787,20 @@ impl Results {
     }
 
     /// What has gone leaves the list, and so does what could not go: something is wrong with it.
-    fn settle(&mut self, outcome: OpOutcome) -> Event {
-        let gone = |record: &OpRecord| match record {
+    fn settle(&mut self, app: &mut App, outcome: OpOutcome, cancelled: bool) -> Event {
+        // There is an error for each one that was deleted for good.
+        let sent = |record: &OpRecord| match record {
             OpRecord::Recycled { original, .. } => Some(original.clone()),
-            OpRecord::DeletedForever { path } => Some(path.clone()),
             _ => None,
         };
-        let mut dealt_with: HashSet<PathBuf> = outcome.records.iter().filter_map(gone).collect();
+        let mut dealt_with: HashSet<PathBuf> = outcome.records.iter().filter_map(sent).collect();
         self.sent += dealt_with.len();
-        self.sent_bytes += self.list.marks.size_of(&dealt_with);
+        *app.chrome.recycled.entry(self.drive).or_default() += self.list.marks.size_of(&dealt_with);
+        if outcome.aborted && !cancelled {
+            self.problem = Some(tr(
+                "The operation stopped before the end. The files that are still in the list have not been moved.",
+            ));
+        }
         // Without a path it is about the operation itself.
         let (refused, broken): (Vec<OpError>, Vec<OpError>) =
             (outcome.errors.into_iter()).partition(|e| !e.path.as_os_str().is_empty());

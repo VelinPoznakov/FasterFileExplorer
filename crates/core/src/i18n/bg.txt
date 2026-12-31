@@ -808,6 +808,9 @@ tr: До {size} ще се освободят, когато кошчето се �
 en: Comparing once more and moving...
 tr: Повторно сравняване и преместване...
 
+en: The operation stopped before the end. The files that are still in the list have not been moved.
+tr: Операцията спря преди края. Файловете, които още са в списъка, не са преместени.
+
 en: The check has stopped because of an internal error. Search again to see which files are still there.
 tr: Проверката спря заради вътрешна грешка. Потърсете отново, за да видите кои файлове са още там.
 
@@ -830,6 +833,9 @@ tr: Не се побира в кошчето или устройството н�
 
 msg: It is gone, but it has not arrived in the Recycle Bin.
 tr: Няма го, но не е пристигнал в кошчето.
+
+msg: It was deleted for good instead of being moved to the Recycle Bin.
+tr: Беше изтрит окончателно, вместо да бъде преместен в кошчето.
 
 en: Continue
 tr: Продължаване

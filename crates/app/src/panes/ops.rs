@@ -67,6 +67,8 @@ pub struct OpInner {
     pub(super) moves: Vec<(u64, u64)>,
     /// Where somebody waits for what has happened.
     pub(super) report: Option<Report>,
+    /// See `UndoEntry::no_redo`.
+    pub(super) no_redo: bool,
     /// Until it has ended.
     pub(super) pause: Option<fx_fs::index::Pause>,
 }
@@ -106,6 +108,8 @@ pub fn recycle_copies(app: &mut App, label: String, groups: Vec<EqualFiles>) -> 
     let report = Report::default();
     let inner = OpInner {
         report: Some(report.clone()),
+        // It would be an ordinary deletion, without comparing the files again.
+        no_redo: true,
         ..OpInner::default()
     };
     start(app, label, OpRequest::RecycleCopies(groups), inner);
@@ -259,13 +263,22 @@ fn finish(app: &mut App, op: RunningOp, outcome: OpOutcome) {
     }
     match (inner.kind, entry) {
         (Kind::Normal, _) => {
-            undo = app.undo.push(label.clone(), &outcome);
+            undo = if inner.no_redo {
+                app.undo.push_without_redo(label.clone(), &outcome)
+            } else {
+                app.undo.push(label.clone(), &outcome)
+            };
             new = app.undo.unstamped();
         }
         // What was done can be reversed again; what was not can be tried again.
         (Kind::Undo, entry) => {
             // Redoing this after a newer operation would be out of turn.
-            if !undoing::overtaken(app) {
+            let overtaken = undoing::overtaken(app);
+            if entry.as_ref().is_some_and(|e| e.no_redo) {
+                if !overtaken && !outcome.records.is_empty() {
+                    app.undo.forget_redo();
+                }
+            } else if !overtaken {
                 new = app.undo.undone(label.clone(), &outcome);
             }
             if let Some(entry) = entry {

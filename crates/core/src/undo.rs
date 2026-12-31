@@ -39,6 +39,8 @@ pub struct UndoEntry {
     pub stamps: Option<Stamps>,
     /// Has been tried and achieved nothing.
     pub failed: bool,
+    /// Once undone, it cannot be done again: that would need checks that only the original operation makes.
+    pub no_redo: bool,
 }
 
 /// Bounded undo/redo stacks (100 entries).
@@ -253,6 +255,19 @@ impl UndoStack {
         }
         id
     }
+    /// Like `push`, but there is no redo after the undo.
+    pub fn push_without_redo(&mut self, label: String, outcome: &OpOutcome) -> Option<u64> {
+        let before = self.last_id;
+        let id = self.push(label, outcome);
+        for entry in self.undo.iter_mut().filter(|e| e.id > before) {
+            entry.no_redo = true;
+        }
+        id
+    }
+    /// What was undone cannot be redone. Neither can what was undone before that: it was built on it.
+    pub fn forget_redo(&mut self) {
+        self.redo.clear();
+    }
     /// Grows with every new operation, but not with undo and redo. An entry that was taken out must not come back, nor be
     /// carried out, when this has changed in the meantime: it would be out of turn.
     pub fn changes(&self) -> u64 {
@@ -296,6 +311,7 @@ impl UndoStack {
             lost: 0,
             stamps: None,
             failed: false,
+            no_redo: false,
         }
     }
     /// Take the request to run for Ctrl+Z. After it finishes call `undone` with its real outcome.
@@ -681,6 +697,37 @@ mod tests {
             Some("New folder"),
             "unrelated, so still there"
         );
+    }
+
+    #[test]
+    fn some_operations_cannot_be_redone() {
+        let mut stack = UndoStack::default();
+        let recycled = |s: &str| OpRecord::Recycled {
+            original: p(s),
+            physical: p("bin"),
+        };
+        stack.push("older".into(), &outcome(vec![renamed("n", "m")]));
+        // Nothing happened, so the older one is not concerned.
+        stack.push_without_redo("nothing".into(), &outcome(vec![]));
+        stack.push_without_redo("copies".into(), &outcome(vec![recycled("a")]));
+        stack.push("newer".into(), &outcome(vec![renamed("x", "a")]));
+        let newer = stack.pop_undo().unwrap();
+        assert!(!newer.no_redo);
+        stack.undone(newer.label, &outcome(vec![renamed("a", "x")]));
+        let copies = stack.pop_undo().unwrap();
+        assert!(copies.no_redo && copies.label == "copies");
+        assert!(matches!(copies.undo, OpRequest::Restore { .. }));
+        stack.forget_redo();
+        assert_eq!(stack.redo_label(), None);
+        assert!(!stack.pop_undo().unwrap().no_redo);
+
+        // With a part that cannot be undone, too.
+        let forever = OpRecord::DeletedForever { path: p("b") };
+        let mut partly = outcome(vec![recycled("a"), forever]);
+        partly.not_undoable = true;
+        stack.push_without_redo("partly".into(), &partly);
+        assert!(stack.pop_undo().unwrap().barrier);
+        assert!(stack.pop_undo().unwrap().no_redo);
     }
 
     #[test]
