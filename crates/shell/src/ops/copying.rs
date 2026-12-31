@@ -18,7 +18,9 @@ use fx_core::ops::{Conflict, ConflictSide, OpRecord, Resolution};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString, c_void};
+use std::mem::ManuallyDrop;
 use std::os::windows::fs::MetadataExt;
+use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -162,6 +164,8 @@ pub struct Copying<'a> {
     /// Compare each copy with its original.
     check: bool,
     volume: Volume,
+    /// Its number. A folder that is merged can be a link to another one, of which `volume` says nothing.
+    volume_id: u64,
     threads: usize,
     roots: Vec<Root>,
     folders: Vec<Folder>,
@@ -202,6 +206,7 @@ impl<'a> Copying<'a> {
             check: engine.check,
             threads: volume.threads,
             volume,
+            volume_id: dest_id.volume,
             roots: Vec::new(),
             folders: Vec::new(),
             files: Vec::new(),
@@ -1147,7 +1152,7 @@ impl<'a> Copying<'a> {
             Unfinished::Stuck => (shown.is_none(), None),
         };
         if direct {
-            self.copy_data(file, &from, &to, crew)?;
+            self.copy_data(file, &from, &to, None, crew)?;
             if self.moving || self.check {
                 let ours = held::facts(&to, false);
                 let is_safe = || {
@@ -1177,12 +1182,35 @@ impl<'a> Copying<'a> {
         }
         // Next to its place first; what is there stays intact until the new file is complete.
         let temporary = folder.target.join(held::temporary_name());
+        // Whatever is still to be done with it needs the other name. Where that is known to work.
+        let mut early = (shown.is_none()
+            && lent.is_none()
+            && !self.moving
+            && !self.check
+            && self.volume.in_order
+            && folder
+                .target_id
+                .is_some_and(|id| id.volume == self.volume_id))
+        .then(|| Early {
+            name: file.target_name(),
+            id: None,
+        });
         let copied = match lent {
             Some(lent) => self
                 .copy_lent(file, &from, &temporary, lent, crew)
                 .map(Some),
-            None => self.copy_data(file, &from, &temporary, crew).map(|()| None),
+            None => self
+                .copy_data(file, &from, &temporary, early.as_mut(), crew)
+                .map(|()| None),
         };
+        if let Some(id) = early.and_then(|e| e.id) {
+            // It has its final name already.
+            copied.inspect_err(|_| {
+                // Normally the system has done this.
+                let _ = held::delete(&to, &id);
+            })?;
+            return Ok(done(true));
+        }
         let compared = copied.and_then(|id| {
             self.compare(file, &original, &from, &temporary, crew)
                 .inspect_err(|_| crew.take_back(file.size))
@@ -1251,11 +1279,18 @@ impl<'a> Copying<'a> {
         Ok(true)
     }
 
-    fn copy_data(&self, file: &File, from: &Path, to: &Path, crew: &Crew) -> Result<(), Trouble> {
+    fn copy_data(
+        &self,
+        file: &File,
+        from: &Path,
+        to: &Path,
+        early: Option<&mut Early>,
+        crew: &Crew,
+    ) -> Result<(), Trouble> {
         if file.size >= large::WORTH && large::copy(from, to, false, crew)? {
             return Ok(());
         }
-        copy_by_system(file, from, to, false, crew)
+        copy_by_system(file.size, from, to, false, early, crew)
     }
 
     /// If wanted: reads the copy back from the drive. If that is not possible it is as good as any other, and the user is to
@@ -1347,7 +1382,7 @@ impl<'a> Copying<'a> {
             if held::is_gone(to) {
                 id = create()?;
             }
-            match copy_by_system(file, from, to, true, crew) {
+            match copy_by_system(file.size, from, to, true, None, crew) {
                 Err(e) if e.is_in_use() && start.elapsed() < held::PATIENCE && crew.go_on() => {
                     if !held::is_busy(to) {
                         if more == 0 {
@@ -1758,13 +1793,35 @@ impl Queue {
 }
 
 /// Context of one file for the progress callback.
-struct Current<'a> {
+struct Current<'a, 'b> {
     crew: &'a Crew<'a>,
     /// Bytes already reported.
     counted: u64,
+    early: Option<&'a mut Early<'b>>,
 }
 
-impl Current<'_> {
+/// Gives a copy its final name at the moment when it is complete, while the system still has it open. Opening it once more
+/// for that and finding its folder takes longer than the change itself (200 photos: 0.19 s, now 0.17).
+struct Early<'a> {
+    name: &'a OsStr,
+    /// Of the file, once it has its final name. If it does not get it, that is done afterwards, and any trouble found then.
+    id: Option<Id>,
+}
+
+impl Early<'_> {
+    fn complete(&mut self, target: &std::fs::File) {
+        // Without its identity it could not be removed if something went wrong after all.
+        if self.id.is_none()
+            && let Ok(id) = held::id_of(target)
+            && id.is_known()
+            && held::rename_here(target, self.name)
+        {
+            self.id = Some(id);
+        }
+    }
+}
+
+impl Current<'_, '_> {
     fn count(&mut self, transferred: u64) {
         self.crew.add(transferred.saturating_sub(self.counted));
         self.counted = self.counted.max(transferred);
@@ -1773,13 +1830,18 @@ impl Current<'_> {
 
 /// `over`: what is there is an empty file of ours.
 fn copy_by_system(
-    file: &File,
+    size: u64,
     from: &Path,
     to: &Path,
     over: bool,
+    early: Option<&mut Early>,
     crew: &Crew,
 ) -> Result<(), Trouble> {
-    let mut current = Current { crew, counted: 0 };
+    let mut current = Current {
+        crew,
+        counted: 0,
+        early,
+    };
     let result = disk::copy_to(
         from,
         to,
@@ -1789,7 +1851,7 @@ fn copy_by_system(
         (&raw mut current).cast(),
     );
     match &result {
-        Ok(()) => current.count(file.size),
+        Ok(()) => current.count(size),
         Err(_) => crew.take_back(current.counted),
     }
     result
@@ -1815,6 +1877,23 @@ unsafe extern "system" fn progress(
             _ => {}
         }
         if current.crew.go_on() {
+            if (*message).Type == COPYFILE2_CALLBACK_STREAM_FINISHED
+                && let Some(early) = &mut current.early
+            {
+                let info = (*message).Info.StreamFinished;
+                // Only its contents. If there is more to it, such as the mark of a downloaded file, that comes afterwards.
+                if info.dwStreamNumber == 1
+                    && info.uliTotalBytesTransferred == info.uliTotalFileSize
+                {
+                    // It stays the system's, and is not closed here.
+                    let target = std::fs::File::from_raw_handle(info.hDestinationFile.0);
+                    early.complete(&ManuallyDrop::new(target));
+                    #[cfg(test)]
+                    if early.id.is_some() && early.name.as_encoded_bytes().starts_with(b"cancel") {
+                        return COPYFILE2_PROGRESS_CANCEL;
+                    }
+                }
+            }
             COPYFILE2_PROGRESS_CONTINUE
         } else {
             COPYFILE2_PROGRESS_CANCEL
@@ -1886,5 +1965,116 @@ mod tests {
             assert_eq!(all, [0, 1, 2, 3, 4, 5]);
         }
         assert!(order(&[], true).is_empty());
+    }
+
+    /// A copy that gets its final name while the system still has it open must not differ from any other one.
+    #[test]
+    fn names_given_early() {
+        use crate::ops::fidelity::{sddl, set_attrs, set_times, streams};
+        use std::fs;
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        let (_t, d) = crate::ops::tests::temp();
+        if !Volume::of(&d).in_order {
+            return;
+        }
+        let shared = Shared::new(Arc::default(), Arc::default(), crate::ops::tests::quiet());
+        let crew = Crew::new(&shared, 0, true);
+        let data: Vec<u8> = (0..3_000_001u32).map(|i| (i ^ (i >> 9)) as u8).collect();
+        // Name, attributes, and what else belongs to it.
+        for (name, attrs, stream) in [
+            ("plain.jpg", 0x20, None),
+            ("no attributes", 0x80, None),
+            ("read-only", 0x21, None),
+            ("hidden", 0x26, None),
+            ("downloaded", 0x20, Some("[ZoneTransfer]\r\nZoneId=3\r\n")),
+            ("empty stream", 0x20, Some("")),
+            ("\u{43c}\u{43e}\u{440}\u{435} \u{1f30a}", 0x20, None),
+            ("ends with a dot.", 0x20, None),
+        ] {
+            let from = crate::util::literal(&d.join(format!("from {name}"))).unwrap();
+            fs::write(&from, &data).unwrap();
+            if let Some(text) = stream {
+                let mut path = from.clone().into_os_string();
+                path.push(":other");
+                fs::write(path, text).unwrap();
+            }
+            set_times(&from, 100_000);
+            set_attrs(&from, attrs);
+            let target = |n: &str| from.with_file_name(format!("{n} {name}"));
+            let (usual, first, last) = (target("usual"), target("~copy"), target("last"));
+            let size = data.len() as u64;
+            copy_by_system(size, &from, &usual, false, None, &crew).unwrap();
+            let mut early = Early {
+                name: last.file_name().unwrap(),
+                id: None,
+            };
+            copy_by_system(size, &from, &first, false, Some(&mut early), &crew).unwrap();
+            // With something in another stream it is not complete at that moment.
+            let is_early = early.id.is_some();
+            if stream.is_none_or(str::is_empty) {
+                assert!(is_early, "{name}");
+            } else {
+                assert!(!is_early, "{name}");
+            }
+            let (now, not) = if is_early {
+                (&last, &first)
+            } else {
+                (&first, &last)
+            };
+            assert!(fs::symlink_metadata(not).is_err());
+            if let Some(id) = early.id {
+                assert_eq!(held::facts(&last, false).unwrap().id, id);
+            }
+            let look = |path: &Path| {
+                let m = fs::metadata(path).unwrap();
+                let about = (m.file_attributes(), m.last_write_time(), m.len());
+                (about, streams(path), sddl(path))
+            };
+            assert_eq!(look(now), look(&usual), "{name}");
+            assert!(fs::read(now).unwrap() == data);
+            // The name is taken: the copy is complete under its other name, and what was there is as before.
+            let third = target("~copy 2");
+            let mut early = Early {
+                name: usual.file_name().unwrap(),
+                id: None,
+            };
+            set_attrs(&usual, 0x80);
+            fs::write(&usual, "theirs").unwrap();
+            copy_by_system(size, &from, &third, false, Some(&mut early), &crew).unwrap();
+            assert!(early.id.is_none() && fs::read(&third).unwrap() == data);
+            assert_eq!(fs::read(&usual).unwrap(), b"theirs");
+            for path in [&from, now, &usual, &third] {
+                set_attrs(path, 0x80);
+                fs::remove_file(path).unwrap();
+            }
+        }
+        // Only plain names, which none of these is.
+        let path = d.join("one");
+        fs::write(&path, "x").unwrap();
+        let file = fs::OpenOptions::new()
+            .access_mode(0x0001_0000)
+            .open(&path)
+            .unwrap();
+        for name in ["", "a:b", ":b", "a/b", r"a\b", r"..\b"] {
+            assert!(!held::rename_here(&file, name.as_ref()), "{name}");
+        }
+        assert_eq!(streams(&path).len(), 1);
+        assert!(held::rename_here(&file, "two".as_ref()));
+        drop(file);
+        fs::remove_file(d.join("two")).unwrap();
+        // Cancelled when it has its final name: the system removes it, and has everything else stopped as well.
+        let from = crate::util::literal(&d.join("from")).unwrap();
+        fs::write(&from, &data).unwrap();
+        let (first, last) = (from.with_file_name("~copy"), from.with_file_name("cancel"));
+        let mut early = Early {
+            name: last.file_name().unwrap(),
+            id: None,
+        };
+        let size = data.len() as u64;
+        let result = copy_by_system(size, &from, &first, false, Some(&mut early), &crew);
+        assert_eq!(result, Err(Trouble::Cancelled));
+        assert!(early.id.is_some());
+        assert_ne!(crew.stop.load(Ordering::Relaxed), 0);
+        assert_eq!(crate::ops::tests::names(&d), ["from"]);
     }
 }

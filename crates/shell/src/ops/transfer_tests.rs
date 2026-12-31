@@ -551,6 +551,34 @@ fn replacing_a_locked_file_leaves_it_intact() {
     }
 }
 
+/// The copy has its final name already when it is cancelled, at the very end.
+#[test]
+fn nothing_stays_of_a_copy_cancelled_at_the_end() {
+    let (_t, d) = temp();
+    if !disk::Volume::of(&d).in_order {
+        return;
+    }
+    let data = "x".repeat(2 << 20);
+    let target = d.join("b");
+    fs::create_dir(&target).unwrap();
+    for name in ["other.jpg", "cancel.jpg"] {
+        let source = write(&d.join("a").join(name), &data);
+        let (out, _) = answered(
+            request(false, std::slice::from_ref(&source), &target),
+            false,
+            |_| Resolution::Skip,
+        );
+        let expected = if name == "other.jpg" {
+            vec![copied(&source, target.join(name), false)]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(out.records, expected, "{out:?}");
+        assert_eq!(names(&target), ["other.jpg"], "{name}");
+        assert_eq!(read(&source), data);
+    }
+}
+
 /// The same file under two paths must survive being "replaced by itself".
 #[test]
 fn a_file_is_never_replaced_by_itself() {
