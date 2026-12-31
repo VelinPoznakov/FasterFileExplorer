@@ -1,8 +1,10 @@
 //! What a running operation has in common with the UI: progress, pause, questions, and what happened to each item.
+use super::copies::Expected;
 use fx_core::ops::{
     Conflict, OpControl, OpError, OpOutcome, OpProgress, OpRecord, Resolution, Wake,
 };
 use parking_lot::Mutex;
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,6 +15,7 @@ pub struct Shared {
     control: Arc<OpControl>,
     wake: Wake,
     state: Mutex<State>,
+    pub expected: Expected,
 }
 
 struct State {
@@ -31,6 +34,7 @@ impl Shared {
             control,
             wake,
             state: Mutex::new(state),
+            expected: Expected::default(),
         }
     }
 
@@ -47,8 +51,17 @@ impl Shared {
             message: message.to_owned(),
         });
     }
+    #[cfg(test)]
+    pub fn control(&self) -> &OpControl {
+        &self.control
+    }
     pub fn error_count(&self) -> usize {
         self.state.lock().out.errors.len()
+    }
+    /// Items for which an error has been reported after the first `count`.
+    pub fn failed_since(&self, count: usize) -> HashSet<PathBuf> {
+        let errors = &self.state.lock().out.errors;
+        errors.iter().skip(count).map(|e| e.path.clone()).collect()
     }
     pub fn record(&self, record: OpRecord) {
         self.state.lock().out.records.push(record);
@@ -101,7 +114,11 @@ impl Shared {
     pub fn show(&self, current: Option<&OsStr>, done: u64, total: u64, in_bytes: bool) {
         {
             let mut progress = self.progress.lock();
-            (progress.done, progress.total, progress.in_bytes) = (done.min(total), total, in_bytes);
+            // Those who compare first have a progress of their own.
+            if in_bytes || !self.expected.is_set() {
+                (progress.done, progress.total, progress.in_bytes) =
+                    (done.min(total), total, in_bytes);
+            }
             if let Some(name) = current {
                 progress.current = name.to_string_lossy().into_owned();
             }

@@ -3,12 +3,18 @@ use std::fs::File;
 use std::io;
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::AsRawHandle;
-use windows::Win32::Foundation::HANDLE;
+use std::path::Path;
+use windows::Win32::Foundation::{
+    ERROR_HANDLE_EOF, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, HANDLE,
+    WIN32_ERROR,
+};
 use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS,
-    FILE_STANDARD_INFO, FileBasicInfo, FileIdInfo, FileStandardInfo, GetFileInformationByHandle,
-    GetFileInformationByHandleEx,
+    FILE_STANDARD_INFO, FileBasicInfo, FileIdInfo, FileStandardInfo, FindClose, FindFirstStreamW,
+    FindNextStreamW, FindStreamInfoStandard, GetFileInformationByHandle,
+    GetFileInformationByHandleEx, WIN32_FIND_STREAM_DATA,
 };
+use windows::core::HSTRING;
 
 pub(super) fn facts(file: &File) -> io::Result<Facts> {
     let mut basic = FILE_BASIC_INFO::default();
@@ -61,4 +67,40 @@ fn query<T: Copy>(file: &File, class: FILE_INFO_BY_HANDLE_CLASS, out: &mut T) ->
 
 pub(super) fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
     file.seek_read(buffer, offset)
+}
+
+/// Named streams. The mark of downloaded files does not count.
+pub(super) fn has_extras(path: &Path) -> bool {
+    let mut data = WIN32_FIND_STREAM_DATA::default();
+    let name = HSTRING::from(crate::list::verbatim(path).as_os_str());
+    // SAFETY: the structure matches the information level, and the search handle is closed.
+    unsafe {
+        let first = FindFirstStreamW(&name, FindStreamInfoStandard, (&raw mut data).cast(), None);
+        let search = match first {
+            Ok(search) => search,
+            Err(e) => {
+                // None at all, or a file system that knows none. Otherwise there may be some.
+                return !matches!(
+                    WIN32_ERROR::from_error(&e),
+                    Some(
+                        ERROR_HANDLE_EOF
+                            | ERROR_INVALID_PARAMETER
+                            | ERROR_NOT_SUPPORTED
+                            | ERROR_INVALID_FUNCTION
+                    )
+                );
+            }
+        };
+        let mut found = false;
+        loop {
+            let len = data.cStreamName.iter().position(|&c| c == 0);
+            let name = String::from_utf16_lossy(&data.cStreamName[..len.unwrap_or(0)]);
+            found |= !matches!(&*name, "::$DATA" | ":Zone.Identifier:$DATA");
+            if found || FindNextStreamW(search, (&raw mut data).cast()).is_err() {
+                break;
+            }
+        }
+        let _ = FindClose(search);
+        found
+    }
 }

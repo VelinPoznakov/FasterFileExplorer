@@ -167,7 +167,7 @@ impl List {
                 &[("size", &size)],
             );
             let spare = trf(
-                "{size} can be freed",
+                "up to {size} can be freed",
                 &[("size", &format::size(group.spare()))],
             );
             heading(ui, t, rect, id, &text, &spare);
@@ -198,7 +198,9 @@ impl List {
         );
         mark.widget_info(|| egui::WidgetInfo::selected(Role::CheckBox, enabled, marked, &what));
         let why = if enabled {
-            None
+            file.extras.then(extras_note)
+        } else if self.marks.is_locked() {
+            Some(tr("Nothing can be removed here."))
         } else if file.shared {
             Some(tr(
                 "This file has several names (hard links). Deleting one of them frees nothing.",
@@ -218,7 +220,15 @@ impl List {
         let name_width = (date - left) * 0.42;
         let y = rect.center().y;
         widgets::line(ui, pos2(left, y), &name, body, t.text, name_width - 10.0);
-        let room = date - left - name_width - 10.0;
+        let mut room = date - left - name_width - 10.0;
+        if file.extras {
+            room -= 22.0;
+            let at = Rect::from_center_size(pos2(date - 16.0, y), egui::Vec2::splat(18.0));
+            icons::paint(ui.painter(), at.center(), Icon::Info, 13.0, t.accent_text);
+            let note = ui.interact(at, id.with("note"), Sense::hover());
+            widgets::describe(&note, Role::Label, extras_note());
+            note.on_hover_text(extras_note());
+        }
         let short = widgets::fitting_path(ui, &below, &small, room);
         let at = pos2(left + name_width, y);
         widgets::line(ui, at, &short, small.clone(), t.text_dim, room);
@@ -251,6 +261,12 @@ impl List {
         resp.on_hover_text(all);
         revealed
     }
+}
+
+fn extras_note() -> &'static str {
+    tr(
+        "This file carries more than its content, for example tags, comments or further data. The equal files may lack that.",
+    )
 }
 
 fn heading(ui: &Ui, t: &Theme, rect: Rect, id: egui::Id, text: &str, spare: &str) {

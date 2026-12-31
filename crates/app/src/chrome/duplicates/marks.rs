@@ -1,5 +1,6 @@
 //! What was found and what the user has marked for deletion. At least one file of each group always stays unmarked.
-use fx_fs::duplicates::{Choice, Duplicate, Group};
+use fx_core::ops::EqualFiles;
+use fx_fs::duplicates::{Duplicate, Group};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -30,6 +31,8 @@ pub struct Marks {
     in_group: Vec<usize>,
     count: usize,
     bytes: u64,
+    /// Nothing can be marked, because nothing can be deleted there.
+    locked: bool,
 }
 
 impl Marks {
@@ -53,6 +56,13 @@ impl Marks {
         out
     }
 
+    pub fn lock(&mut self) {
+        self.clear();
+        self.locked = true;
+    }
+    pub fn is_locked(&self) -> bool {
+        self.locked
+    }
     pub fn is_empty(&self) -> bool {
         self.groups.is_empty()
     }
@@ -84,7 +94,8 @@ impl Marks {
         };
         let group = self.lines[line].group;
         let (_, len) = self.span(group);
-        self.marked[line] || !file.shared && self.in_group[group] + 1 < len
+        !self.locked && self.marked[line]
+            || !self.locked && !file.shared && self.in_group[group] + 1 < len
     }
 
     /// First file line and number of files.
@@ -122,7 +133,7 @@ impl Marks {
         (self.count, self.bytes) = (0, 0);
     }
 
-    /// Mark all files but one of each group.
+    /// Mark all files but one of each group, and but those that carry something that the others may lack.
     pub fn mark_all_but(&mut self, keep: Keep) {
         self.clear();
         for group in 0..self.groups.len() {
@@ -135,7 +146,7 @@ impl Marks {
             };
             let (start, len) = self.span(group);
             for n in (0..len).filter(|n| Some(*n) != stays) {
-                if self.can_change(start + n) {
+                if !self.groups[group].files[n].extras && self.can_change(start + n) {
                     self.put(start + n, true);
                 }
             }
@@ -143,12 +154,12 @@ impl Marks {
     }
 
     /// WORKER, if there are many.
-    pub fn choices(&self) -> Vec<Choice> {
+    pub fn choices(&self) -> Vec<EqualFiles> {
         let choice = |group: usize| {
             let (start, len) = self.span(group);
-            let mut choice = Choice::default();
+            let mut choice = EqualFiles::default();
             for n in 0..len {
-                let file = self.groups[group].files[n].clone();
+                let file = self.groups[group].files[n].compared();
                 if self.marked[start + n] {
                     choice.remove.push(file);
                 } else {
@@ -161,6 +172,15 @@ impl Marks {
             .filter(|&g| self.in_group[g] > 0)
             .map(choice)
             .collect()
+    }
+
+    /// What these files take up.
+    pub fn size_of(&self, files: &HashSet<PathBuf>) -> u64 {
+        let of_group = |g: &Group| {
+            let count = g.files.iter().filter(|f| files.contains(&f.path)).count();
+            g.size * count as u64
+        };
+        self.groups.iter().map(of_group).sum()
     }
 
     /// Take these files out of the list, and the groups in which nothing is left to choose.
@@ -298,6 +318,29 @@ mod tests {
     }
 
     #[test]
+    fn files_with_tags_or_streams_are_only_marked_one_by_one() {
+        let t = tempfile::tempdir().unwrap();
+        let mut group = found(t.path(), &[("a1", 5), ("a2", 1), ("a3", 9)]).groups()[0].clone();
+        group.files[2].extras = true;
+        let mut marks = Marks::new(vec![group]);
+        marks.mark_all_but(Keep::Newest);
+        assert_eq!(marked(&marks), ["a1"]);
+        marks.toggle(line(&marks, "a3"));
+        assert_eq!(marked(&marks), ["a1", "a3"]);
+    }
+
+    #[test]
+    fn nothing_can_be_marked_when_locked() {
+        let t = tempfile::tempdir().unwrap();
+        let mut marks = found(t.path(), &[("a1", 5), ("a2", 1)]);
+        marks.toggle(1);
+        marks.lock();
+        marks.toggle(1);
+        marks.mark_all_but(Keep::Newest);
+        assert!(marks.is_locked() && marked(&marks).is_empty() && !marks.can_change(1));
+    }
+
+    #[test]
     fn forgets_what_is_gone_and_keeps_the_marks() {
         let t = tempfile::tempdir().unwrap();
         let files = [("a1", 5), ("a2", 1), ("a3", 9), ("b1", 1), ("b2", 1)];
@@ -305,7 +348,9 @@ mod tests {
         for name in ["a1", "a3", "b2"] {
             marks.toggle(line(&marks, name));
         }
-        marks.forget(&HashSet::from([t.path().join("a1")]));
+        let gone = HashSet::from([t.path().join("a1"), t.path().join("elsewhere")]);
+        assert_eq!(marks.size_of(&gone), 1);
+        marks.forget(&gone);
         assert_eq!(marked(&marks), ["a3", "b2"]);
         marks.forget(&HashSet::from([t.path().join("b1")]));
         assert_eq!(

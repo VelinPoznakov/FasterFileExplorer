@@ -1,12 +1,11 @@
 //! Finds out which files of the same size are equal. Small files are read once: each is compared with the first of its kind,
 //! which stays in memory for that. Of large ones a sample comes first; those with the same sample are read side by side.
 use super::hash::Keys;
-use super::{Candidate, Duplicate, Facts, Found, Group, Progress, Stamp, changed, is_cloud_only};
+use super::{Candidate, Duplicate, Facts, Found, Group, Progress, changed, is_cloud_only};
 use crate::list;
 use crate::read;
 use crate::walk::{self, Visitor};
 use fx_core::CancelToken;
-use fx_core::format::now_filetime;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -34,8 +33,6 @@ const SIDE_BY_SIDE: usize = 16;
 const FILES_PER_TASK: usize = 16;
 /// Opening a file takes as long as reading this much; for the progress only.
 const OPENING: u64 = 64 * 1024;
-/// Some file systems store times in steps of two seconds.
-const FRESH: u64 = 3 * 10_000_000;
 
 /// Adds the groups of equal files among `files` to `found`.
 pub(super) fn run(
@@ -269,7 +266,7 @@ impl Comparer<'_> {
             path,
             modified: stamp.modified,
             shared: links > 1,
-            fresh: is_fresh(&stamp),
+            extras: false,
             stamp,
         };
         file.check(&open)?;
@@ -552,16 +549,14 @@ impl Comparer<'_> {
             return;
         }
         files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        for file in &mut files {
+            file.extras = super::system::has_extras(&file.path);
+        }
         let group = Group { size, files };
         self.progress.groups.fetch_add(1, Relaxed);
         self.progress.spare.fetch_add(group.spare(), Relaxed);
         self.groups.lock().push(group);
     }
-}
-
-fn is_fresh(stamp: &Stamp) -> bool {
-    // Without the time that no program can set there is no certainty.
-    stamp.changed == 0 || stamp.modified.max(stamp.changed) > now_filetime().saturating_sub(FRESH)
 }
 
 /// Something can be freed.
@@ -628,26 +623,4 @@ fn fill(file: &File, mut buffer: &mut [u8], mut offset: u64) -> io::Result<()> {
         }
     }
     Ok(())
-}
-
-/// `None` when cancelled.
-pub(super) fn same_content(a: &File, b: &File, size: u64, cancel: &CancelToken) -> Option<bool> {
-    let mut buffers = [vec![0; CHUNK], vec![0; CHUNK]];
-    let mut at = 0;
-    while at < size {
-        if cancel.is_cancelled() {
-            return None;
-        }
-        let len = (size - at).min(CHUNK as u64) as usize;
-        for (file, buffer) in [a, b].into_iter().zip(&mut buffers) {
-            if fill(file, &mut buffer[..len], at).is_err() {
-                return Some(false);
-            }
-        }
-        if buffers[0][..len] != buffers[1][..len] {
-            return Some(false);
-        }
-        at += len as u64;
-    }
-    Some(true)
 }

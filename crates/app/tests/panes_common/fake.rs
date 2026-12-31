@@ -206,6 +206,14 @@ fn run(request: OpRequest, bin: &Path, out: &mut OpOutcome) {
             }
         }
         OpRequest::Batch(steps) => steps.into_iter().for_each(|s| run(s, bin, out)),
+        OpRequest::RecycleCopies(groups) => {
+            let copies = groups.into_iter().flat_map(|g| g.remove);
+            let delete = OpRequest::Delete {
+                paths: copies.map(|f| f.path).collect(),
+                permanent: false,
+            };
+            run(delete, bin, out);
+        }
         OpRequest::EmptyRecycleBin | OpRequest::Compress { .. } | OpRequest::Extract { .. } => {
             note(Path::new(""), Err(io::ErrorKind::Unsupported.into()));
         }

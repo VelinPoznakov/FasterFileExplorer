@@ -654,18 +654,18 @@ tr: Четене на папките: {n} файла досега
 en: Comparing files of the same size: {percent} %
 tr: Сравняване на файловете с еднакъв размер: {percent} %
 
-en1: {n} group of equal files found, {size} can be freed
-en: {n} groups of equal files found, {size} can be freed
-tr1: Намерена е {n} група еднакви файлове, може да се освободят {size}
-tr: Намерени са {n} групи еднакви файлове, може да се освободят {size}
+en1: {n} group of equal files found, up to {size} can be freed
+en: {n} groups of equal files found, up to {size} can be freed
+tr1: Намерена е {n} група еднакви файлове, може да се освободят до {size}
+tr: Намерени са {n} групи еднакви файлове, може да се освободят до {size}
 
 en: No duplicate files found
 tr: Няма намерени еднакви файлове
 
-en1: {n} group of equal files, {size} can be freed
-en: {n} groups of equal files, {size} can be freed
-tr1: {n} група еднакви файлове, може да се освободят {size}
-tr: {n} групи еднакви файлове, може да се освободят {size}
+en1: {n} group of equal files, up to {size} can be freed
+en: {n} groups of equal files, up to {size} can be freed
+tr1: {n} група еднакви файлове, може да се освободят до {size}
+tr: {n} групи еднакви файлове, може да се освободят до {size}
 
 en: Select all but the newest
 tr: Избиране на всички без най-новия
@@ -682,10 +682,25 @@ tr: Най-старият файл от всяка група остава
 en: Select the files that you do not need. One of each group always stays.
 tr: Изберете файловете, които не са ви нужни. По един от всяка група винаги остава.
 
-en1: {n} file goes to the Recycle Bin.
-en: {n} files go to the Recycle Bin.
-tr1: {n} файл отива в кошчето.
-tr: {n} файла отиват в кошчето.
+en1: {n} file has been moved to the Recycle Bin.
+en: {n} files have been moved to the Recycle Bin.
+tr1: {n} файл е преместен в кошчето.
+tr: {n} файла са преместени в кошчето.
+
+en: {size} selected, but only {room} may go to the Recycle Bin now, so that it does not push out older files. Select fewer.
+tr: Избрани са {size}, но сега в кошчето могат да отидат само {room}, за да не изхвърли по-стари файлове. Изберете по-малко.
+
+en: This drive has no Recycle Bin, so files removed here would be gone for good. That is why this tool only shows them. Use the button at the end of a line to show the file in the file list.
+tr: Това устройство няма кошче, затова премахнатите оттук файлове биха изчезнали завинаги. Затова този инструмент само ги показва. С бутона в края на реда файлът се показва в списъка с файлове.
+
+en: Waiting for another operation
+tr: Изчакване на друга операция
+
+en: It may move or delete some of the files. This goes on by itself as soon as it has ended.
+tr: Тя може да премести или изтрие някои от файловете. Работата ще продължи сама, щом операцията приключи.
+
+en: Remove duplicates
+tr: Премахване на еднакви файлове
 
 en1: {n} file selected, {size}
 en: {n} files selected, {size}
@@ -723,22 +738,34 @@ tr: Да се преместят ли {n} файла в кошчето?
 en: At least one file of each group stays where it is.
 tr: Поне един файл от всяка група остава на мястото си.
 
-en: {size} will be free once the Recycle Bin is emptied.
-tr: {size} ще се освободят, когато кошчето се изпразни.
+en: Up to {size} will be free once the Recycle Bin is emptied.
+tr: До {size} ще се освободят, когато кошчето се изпразни.
 
-en: Making sure that nothing has changed...
-tr: Проверка дали нещо не се е променило...
+en: Comparing once more and moving...
+tr: Повторно сравняване и преместване...
 
-en1: {n} file stays where it is
-en: {n} files stay where they are
-tr1: {n} файл остава на мястото си
-tr: {n} файла остават на местата си
+en: The check has stopped because of an internal error. Search again to see which files are still there.
+tr: Проверката спря заради вътрешна грешка. Потърсете отново, за да видите кои файлове са още там.
 
-en: It has changed since it was compared, or it is gone.
+en1: {n} file has not been moved
+en: {n} files have not been moved
+tr1: {n} файл не е преместен
+tr: {n} файла не са преместени
+
+msg: It has changed since it was compared, or it is gone.
 tr: Променен е, след като беше сравнен, или вече го няма.
 
-en: The equal file that was to stay is gone or has changed.
-tr: Еднаквият файл, който трябваше да остане, липсва или е променен.
+msg: The equal file that was to stay is gone, has changed, or is in use.
+tr: Еднаквият файл, който трябваше да остане, липсва, променен е или се използва.
+
+msg: It is in use, or it is the same file as the one that was to stay.
+tr: Използва се или е същият файл като този, който трябваше да остане.
+
+msg: It does not fit into the Recycle Bin, or its drive has none.
+tr: Не се побира в кошчето или устройството няма кошче.
+
+msg: It is gone, but it has not arrived in the Recycle Bin.
+tr: Няма го, но не е пристигнал в кошчето.
 
 en: Continue
 tr: Продължаване
@@ -751,8 +778,14 @@ en: {n} equal files of {size}
 tr1: {n} еднакъв файл от {size}
 tr: {n} еднакви файла по {size}
 
-en: {size} can be freed
-tr: Може да се освободят {size}
+en: up to {size} can be freed
+tr: може да се освободят до {size}
+
+en: Nothing can be removed here.
+tr: Тук нищо не може да се премахне.
+
+en: This file carries more than its content, for example tags, comments or further data. The equal files may lack that.
+tr: Този файл носи и нещо освен съдържанието си, например етикети, коментари или други данни. Еднаквите файлове може да ги нямат.
 
 en: Delete {name} in {folder}
 tr: Изтриване на {name} в {folder}

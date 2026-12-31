@@ -4,6 +4,8 @@
 //! The rules behind all of it: nothing is replaced that the user has not agreed to lose, and only as it was when they were
 //! asked. An original is deleted only if its copy is complete and certain to be on the disk. In doubt, both stay.
 pub(super) mod attributes;
+#[path = "../ops/copies.rs"]
+mod copies;
 mod copying;
 mod disk;
 mod exact;
@@ -15,6 +17,9 @@ mod transfer;
 mod trash;
 mod tree;
 
+#[cfg(test)]
+#[path = "../ops/copies_tests.rs"]
+mod copies_tests;
 #[cfg(test)]
 mod model_tests;
 #[cfg(test)]
@@ -79,6 +84,9 @@ struct Knobs {
     /// deleted or moved: should the refusal fail, it would happen.
     #[cfg(test)]
     vital: Option<PathBuf>,
+    /// Stands for the Trash.
+    #[cfg(test)]
+    bin: Option<PathBuf>,
 }
 
 /// Called at the moments below with the name of the item. An error number makes the step fail.
@@ -242,6 +250,7 @@ impl Engine {
             }
             OpRequest::Restore { items } => self.restore(&items),
             OpRequest::MoveExact { pairs } => self.move_exact(&pairs),
+            OpRequest::RecycleCopies(groups) => self.recycle_copies(&groups),
             // The system keeps the Trash from programs, so nobody could say what would be lost.
             OpRequest::EmptyRecycleBin => self.shared.error(
                 Path::new(""),
@@ -637,7 +646,16 @@ impl Engine {
         !self.knobs.other_volume && item.facts.device == dest.facts.device
     }
 
+    /// What cannot go to the Trash stays: the system deletes nothing for good.
+    fn recycle(&self, paths: &[PathBuf]) {
+        self.delete(paths, false);
+    }
+
     fn delete(&self, paths: &[PathBuf], permanent: bool) {
+        #[cfg(test)]
+        if let Some(bin) = self.knobs.bin.as_ref().filter(|_| !permanent) {
+            return copies_tests::recycle(&self.shared, paths, bin);
+        }
         let mut items = self.select(paths, true, WHOLE_DRIVE);
         items.retain(|item| match self.refusal(item) {
             Some(refusal) => {

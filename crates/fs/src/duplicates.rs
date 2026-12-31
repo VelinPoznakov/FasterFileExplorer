@@ -1,6 +1,6 @@
 //! Files with the same content. They are looked for in three steps, each of which leaves less to do for the next: the size
 //! (known from the folders), a sample of the content, all of the content. What is reported as equal has been compared byte
-//! by byte, and `recheck` makes sure that this still holds right before something is deleted.
+//! by byte. Whoever deletes something has to do that again right before (`OpRequest::RecycleCopies`).
 mod compare;
 mod hash;
 #[cfg_attr(windows, path = "duplicates/windows.rs")]
@@ -19,6 +19,7 @@ use fx_core::entry::{
     ATTR_SYSTEM,
 };
 use fx_core::location::same_path;
+use fx_core::ops::Compared;
 use parking_lot::Mutex;
 use std::ffi::OsStr;
 use std::fs::File;
@@ -31,7 +32,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 pub struct Options {
     /// Smaller files are left out, empty ones always.
     pub min_size: u64,
-    /// Also hidden items, and those whose names begin with a dot. Protected files of the system are always left out.
+    /// Also hidden items, and those whose names begin with a dot. Protected files of the system are always left out, and so
+    /// is what `is_always_left_out` names.
     pub hidden: bool,
     /// Folders that are not looked into, such as that of the system.
     pub skip: Vec<PathBuf>,
@@ -78,10 +80,9 @@ pub struct Duplicate {
     pub modified: u64,
     /// The file has further names (hard links), maybe elsewhere. Deleting one of them frees nothing.
     pub shared: bool,
+    /// It carries something that is not compared, such as tags, comments or further streams.
+    pub extras: bool,
     stamp: Stamp,
-    /// Changed so shortly before it was read that a later change could have the same time, or the file system does not
-    /// tell enough: `recheck` compares the content again.
-    fresh: bool,
 }
 
 /// Files with the same content, at least two, and at least one of them is not `shared`.
@@ -196,6 +197,14 @@ impl Finder<'_> {
         let hidden = raw.attrs & ATTR_HIDDEN != 0;
         // Folders with an icon of their own are often marked as "system" as well.
         let system = raw.attrs & ATTR_SYSTEM != 0 && (hidden || !raw.is_dir());
+        // Finder writes these next to files on drives that cannot hold everything about them.
+        let companion = !raw.is_dir() && raw.name.len() > 1 && starts_with_dot && {
+            let second = raw.name[1];
+            u32::from(second) == '_' as u32
+        };
+        if companion || raw.is_dir() && is_always_left_out(&raw.os_name()) {
+            return true;
+        }
         raw.is_link() || system || (hidden || starts_with_dot) && !self.options.hidden
     }
 
@@ -269,63 +278,53 @@ impl Visitor for Finder<'_> {
     }
 }
 
+/// Folders in which nothing may count as a copy, whatever the options are: what has been deleted already, on any system, and
+/// the stores of version control.
+pub fn is_always_left_out(folder: &OsStr) -> bool {
+    const NAMES: [&str; 9] = [
+        "$recycle.bin",
+        ".trash",
+        ".trashes",
+        "#recycle",
+        "@recycle",
+        "system volume information",
+        ".git",
+        ".hg",
+        ".svn",
+    ];
+    let Some(name) = folder.to_str() else {
+        return false;
+    };
+    let trash = name
+        .get(..7)
+        .is_some_and(|n| n.eq_ignore_ascii_case(".trash-"));
+    trash || NAMES.iter().any(|n| n.eq_ignore_ascii_case(name))
+}
+
 fn is_cloud_only(attrs: u32) -> bool {
     attrs & (ATTR_RECALL_ON_DATA_ACCESS | ATTR_RECALL_ON_OPEN | ATTR_OFFLINE) != 0
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
-
-/// Files of one group: some stay, the others are to be deleted.
-#[derive(Clone, Debug, Default)]
-pub struct Choice {
-    pub keep: Vec<Duplicate>,
-    pub remove: Vec<Duplicate>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Refusal {
-    /// The file is not what it was when it was compared.
-    Changed,
-    /// None of the files that were to stay is still there and unchanged.
-    NothingStays,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct Checked {
-    pub remove: Vec<PathBuf>,
-    pub refused: Vec<(PathBuf, Refusal)>,
-}
-
-/// To be called immediately before files are deleted: which of them may go, because they are still the same, and at least one
-/// of those with the same content stays and is unchanged too. `None` when cancelled.
-pub fn recheck(choices: &[Choice], cancel: &CancelToken) -> Option<Checked> {
-    read::without_downloads(|| {
-        let mut out = Checked::default();
-        for Choice { keep, remove } in choices {
-            if cancel.is_cancelled() {
-                return None;
-            }
-            let stays = keep.iter().find(|k| {
-                // Never the same file by another way.
-                k.open().is_ok() && remove.iter().all(|r| !r.is_same_file(k))
-            });
-            for file in remove {
-                let refusal = match stays {
-                    None => Some(Refusal::NothingStays),
-                    Some(stays) => (file.shared || !file.still_equals(stays, cancel))
-                        .then_some(Refusal::Changed),
-                };
-                match refusal {
-                    None => out.remove.push(file.path.clone()),
-                    Some(why) => out.refused.push((file.path.clone(), why)),
-                }
-            }
-        }
-        (!cancel.is_cancelled()).then_some(out)
-    })
-}
-
 impl Duplicate {
+    /// What the engine needs in order to recognize the file.
+    pub fn compared(&self) -> Compared {
+        let Stamp {
+            size,
+            modified,
+            changed,
+            volume,
+            id,
+        } = self.stamp;
+        Compared {
+            path: self.path.clone(),
+            size,
+            modified,
+            changed,
+            volume,
+            id,
+        }
+    }
+
     /// Fails if it is not the file that was compared, or if that has changed.
     fn open(&self) -> io::Result<File> {
         let file = read::open(&self.path)?;
@@ -343,20 +342,6 @@ impl Duplicate {
 
     fn is_same_file(&self, other: &Self) -> bool {
         (self.stamp.volume, self.stamp.id) == (other.stamp.volume, other.stamp.id)
-    }
-
-    fn still_equals(&self, other: &Self, cancel: &CancelToken) -> bool {
-        let Ok(file) = self.open() else {
-            return false;
-        };
-        if !self.fresh && !other.fresh {
-            return true;
-        }
-        other.open().is_ok_and(|with| {
-            compare::same_content(&file, &with, self.stamp.size, cancel).unwrap_or(false)
-                && self.check(&file).is_ok()
-                && other.check(&with).is_ok()
-        })
     }
 }
 

@@ -5,6 +5,9 @@
 #[cfg(test)]
 mod change_tests;
 mod clock;
+mod copies;
+#[cfg(test)]
+mod copies_tests;
 mod copying;
 mod crew;
 mod disk;
@@ -143,6 +146,9 @@ struct Engine {
     no_order: bool,
     guard: OnceCell<Guard>,
     items: RefCell<Items>,
+    /// Stands for the Recycle Bin (for tests).
+    #[cfg(test)]
+    bin: Option<PathBuf>,
     /// Only entered when Windows' engine is needed. Last, because COM objects must be gone before it is left.
     com: OnceCell<Apartment>,
 }
@@ -189,6 +195,8 @@ impl Engine {
             other_volume,
             no_streams: false,
             no_order: false,
+            #[cfg(test)]
+            bin: None,
             guard: OnceCell::new(),
             items: RefCell::default(),
             com: OnceCell::new(),
@@ -217,6 +225,7 @@ impl Engine {
             OpRequest::Restore { items } => self.restore(&items),
             OpRequest::MoveExact { pairs } => self.move_exact(&pairs),
             OpRequest::EmptyRecycleBin => self.empty_recycle_bin(),
+            OpRequest::RecycleCopies(groups) => self.recycle_copies(&groups),
             OpRequest::Compress { zip, .. } | OpRequest::Extract { zip, .. } => {
                 self.shared
                     .error(&zip, "Archives are not handled by this engine.");
@@ -538,7 +547,18 @@ impl Engine {
             }
     }
 
+    /// What cannot go to the Recycle Bin stays.
+    fn recycle(&self, paths: &[PathBuf]) {
+        self.shared.only_recycle(true);
+        self.delete(paths, false);
+        self.shared.only_recycle(false);
+    }
+
     fn delete(&self, paths: &[PathBuf], permanent: bool) {
+        #[cfg(test)]
+        if let Some(bin) = self.bin.as_ref().filter(|_| !permanent) {
+            return copies_tests::recycle(&self.shared, paths, bin);
+        }
         let mut wanted = Vec::new();
         for path in without_nested(paths) {
             if let Some(refusal) = self.guard().refusal(&path) {

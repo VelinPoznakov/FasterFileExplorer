@@ -154,6 +154,10 @@ fn check(request: &OpRequest) {
             steps.iter().for_each(check);
             true
         }
+        OpRequest::RecycleCopies(groups) => {
+            let mut copies = groups.iter().flat_map(|g| &g.remove);
+            copies.all(|f| inside(&f.path))
+        }
         // The stand-in does nothing about these.
         OpRequest::EmptyRecycleBin | OpRequest::Compress { .. } | OpRequest::Extract { .. } => true,
     };

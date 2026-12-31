@@ -5,17 +5,24 @@ use eframe::egui::{Event, Key, Modifiers, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use fx_core::Location;
-use fx_core::ops::{OpHandle, OpOutcome, OpRequest};
+use fx_core::ops::{OpControl, OpHandle, OpProgress, OpRequest};
 use parking_lot::Mutex;
 use std::time::{Instant, SystemTime};
 
 type Window = Harness<'static, Option<App>>;
-type Requests = Arc<Mutex<Vec<OpRequest>>>;
+type Requests = Arc<Mutex<Vec<Request>>>;
+
+/// Something that the engine was asked to do, and that goes on until the test ends it.
+struct Request {
+    what: OpRequest,
+    control: Arc<OpControl>,
+    progress: Arc<Mutex<OpProgress>>,
+    end: Option<crossbeam_channel::Sender<OpOutcome>>,
+}
 
 struct Test {
     ui: Window,
     dir: tempfile::TempDir,
-    /// What the engine was asked to do. It does nothing.
     requests: Requests,
 }
 
@@ -52,15 +59,20 @@ fn window(files: &[(&str, &str, u64)]) -> Test {
                     let mut app = App::new(ui.ctx(), settings, None, 0, args.clone());
                     let asked = asked.clone();
                     let run = move |request, _, wake: fx_core::ops::Wake| {
-                        asked.lock().push(request);
-                        let (tx, outcome) = crossbeam_channel::bounded(1);
-                        let _ = tx.send(OpOutcome::default());
-                        wake();
-                        OpHandle {
+                        let (end, outcome) = crossbeam_channel::bounded(1);
+                        let handle = OpHandle {
                             progress: Arc::default(),
                             control: Arc::default(),
                             outcome,
-                        }
+                        };
+                        asked.lock().push(Request {
+                            what: request,
+                            control: handle.control.clone(),
+                            progress: handle.progress.clone(),
+                            end: Some(end),
+                        });
+                        wake();
+                        handle
                     };
                     let engine = Engine {
                         run: Arc::new(run),
@@ -118,6 +130,41 @@ impl Test {
         self.wait("At least one file");
         self.click(DELETE);
     }
+    /// The engine has been asked. It moves everything but the files with these names, for which there is an error.
+    fn work(&mut self, except: &[&str]) {
+        self.wait_until("the engine is asked", |t| !t.requests.lock().is_empty());
+        self.wait("Comparing once more");
+        let OpRequest::RecycleCopies(groups) = self.requests.lock()[0].what.clone() else {
+            panic!("another request");
+        };
+        let mut outcome = OpOutcome::default();
+        for file in groups.into_iter().flat_map(|g| g.remove) {
+            if except.iter().any(|name| file.path.ends_with(name)) {
+                outcome.errors.push(OpError {
+                    path: file.path,
+                    message: "It has changed since it was compared, or it is gone.".into(),
+                });
+            } else {
+                outcome.records.push(OpRecord::Recycled {
+                    physical: file.path.with_extension("recycled"),
+                    original: file.path,
+                });
+            }
+        }
+        self.end(0, Some(outcome));
+    }
+    /// `None`: the engine dies.
+    fn end(&mut self, request: usize, outcome: Option<OpOutcome>) {
+        let end = self.requests.lock()[request].end.take().unwrap();
+        if let Some(outcome) = outcome {
+            end.send(outcome).unwrap();
+        }
+        drop(end);
+        self.ui.run_steps(4);
+    }
+    fn app(&mut self) -> &mut App {
+        self.ui.state_mut().as_mut().unwrap()
+    }
     fn is_open(&self) -> bool {
         self.ui.state().as_ref().unwrap().chrome.dialogs.is_open()
     }
@@ -129,19 +176,16 @@ impl Test {
             self.ui.run_steps(2);
         }
     }
-    /// Names of the files that the engine was asked to put into the Recycle Bin, sorted.
+    /// Names of the files that were to go, sorted. Something always stays.
     fn deleted(&self) -> Vec<String> {
         let mut out = Vec::new();
         for request in self.requests.lock().iter() {
-            let OpRequest::Delete {
-                paths,
-                permanent: false,
-            } = request
-            else {
-                panic!("{request:?}");
+            let OpRequest::RecycleCopies(groups) = &request.what else {
+                panic!("{:?}", request.what);
             };
-            for path in paths {
-                let name = path.strip_prefix(self.dir.path()).unwrap();
+            assert!(groups.iter().all(|g| !g.keep.is_empty()));
+            for file in groups.iter().flat_map(|g| &g.remove) {
+                let name = file.path.strip_prefix(self.dir.path()).unwrap();
                 out.push(name.to_str().unwrap().replace('\\', "/"));
             }
         }
@@ -170,6 +214,7 @@ fn selected_files_go_to_the_recycle_bin() {
     t.click("Select all but the newest");
     t.wait("3 files selected");
     t.delete();
+    t.work(&[]);
     t.wait_until("closes, as nothing is left", |t| !t.is_open());
     t.ui.run_steps(3);
     assert_eq!(t.deleted(), ["a.txt", "b/Копие.txt", "x.txt"]);
@@ -190,7 +235,8 @@ fn one_file_of_each_group_cannot_be_selected() {
     let last = t.mark("y.txt");
     assert!(t.node(&last).accesskit_node().is_disabled());
     t.delete();
-    t.wait("1 file goes to");
+    t.work(&[]);
+    t.wait("1 file has been moved");
     assert_eq!(t.deleted(), ["x.txt"]);
     // The other group is still there to choose from.
     assert!(t.is_open());
@@ -200,27 +246,135 @@ fn one_file_of_each_group_cannot_be_selected() {
 }
 
 #[test]
-fn what_has_changed_since_stays() {
+fn what_could_not_go_is_shown() {
     let mut t = window(&FILES);
     t.search();
     t.click("Select all but the newest");
-    // One that was to go is different now, and one that was to stay is gone.
-    std::fs::write(t.dir.path().join("a.txt"), "new text".repeat(1000)).unwrap();
-    std::fs::remove_file(t.dir.path().join("y.txt")).unwrap();
     t.delete();
-    t.wait("2 files stay where they are");
-    assert!(
-        t.ui.query_by_label_contains("It has changed since")
-            .is_some()
-    );
-    assert!(
-        t.ui.query_by_label_contains("that was to stay is gone")
-            .is_some()
-    );
+    // Nothing leaves the list before it is known what has happened.
+    t.wait("Comparing once more");
+    t.requests.lock()[0].progress.lock().total = 100;
     t.ui.run_steps(3);
-    assert_eq!(t.deleted(), ["b/Копие.txt"]);
+    t.work(&["a.txt", "x.txt"]);
+    t.wait("2 files have not been moved");
+    t.wait("It has changed since");
+    t.wait("1 file has been moved");
+    assert_eq!(t.deleted(), ["a.txt", "b/Копие.txt", "x.txt"]);
+    // Nothing is left that has an equal one.
     t.click("Continue");
     assert!(!t.is_open());
+}
+
+#[test]
+fn a_failed_check_is_no_success() {
+    let mut t = window(&FILES);
+    t.search();
+    t.click("Select all but the newest");
+    t.delete();
+    t.wait("Comparing once more");
+    t.end(0, None);
+    t.wait("because of an internal error");
+    // Nobody knows what has gone, so everything is still there.
+    t.wait("3 files selected");
+}
+
+#[test]
+fn cancelled_while_files_are_moved() {
+    let mut t = window(&FILES);
+    t.search();
+    t.click("Select all but the newest");
+    t.delete();
+    t.wait("Comparing once more");
+    t.press(Key::Escape);
+    assert!(t.requests.lock()[0].control.is_cancelled());
+    // It has not come to a stop yet.
+    t.wait("Comparing once more");
+    let original = t.dir.path().join("a.txt");
+    t.end(
+        0,
+        Some(OpOutcome {
+            records: vec![OpRecord::Recycled {
+                physical: original.with_extension("recycled"),
+                original,
+            }],
+            aborted: true,
+            ..OpOutcome::default()
+        }),
+    );
+    t.wait("2 files selected");
+    t.wait("2 equal files");
+}
+
+#[test]
+fn waits_until_no_other_operation_is_running() {
+    let mut t = window(&FILES);
+    let other = |t: &mut Test| {
+        let paths = vec![t.dir.path().join("b")];
+        t.app().push(Action::DeleteConfirmed {
+            paths,
+            permanent: true,
+        });
+        t.ui.run_steps(3);
+    };
+    other(&mut t);
+    t.click(SEARCH);
+    t.wait("Waiting for another operation");
+    t.press(Key::Escape);
+    t.wait("Where to look");
+    t.click(SEARCH);
+    t.wait("Waiting for another operation");
+    t.end(0, Some(OpOutcome::default()));
+    t.wait("looked at");
+    t.click("Select all but the newest");
+    other(&mut t);
+    t.delete();
+    t.wait("Waiting for another operation");
+    std::thread::sleep(Duration::from_millis(100));
+    t.ui.run_steps(5);
+    assert_eq!(t.requests.lock().len(), 2);
+    t.end(1, Some(OpOutcome::default()));
+    t.wait("Comparing once more");
+    assert!(matches!(
+        t.requests.lock()[2].what,
+        OpRequest::RecycleCopies(_)
+    ));
+}
+
+#[test]
+fn nothing_can_be_removed_without_a_recycle_bin() {
+    let mut files = FILES.to_vec();
+    files.push(("bin-limit", "", 1));
+    let mut t = window(&files);
+    std::fs::write(t.dir.path().join("bin-limit"), "0").unwrap();
+    t.search();
+    t.wait("only shows them");
+    assert!(t.ui.query_by_label("Select all but the newest").is_none());
+    assert!(t.ui.query_all_by_label(DELETE).next().is_none());
+    assert!(t.node(&t.mark("a.txt")).accesskit_node().is_disabled());
+    t.press(Key::Space);
+    t.wait("only shows them");
+    // The files can still be looked at.
+    t.press(Key::Enter);
+    assert!(!t.is_open() && t.requests.lock().is_empty());
+}
+
+#[test]
+fn no_more_than_the_recycle_bin_takes() {
+    let mut t = window(&FILES);
+    // Half of it is room for the two files with 8000 bytes, but not for the third one.
+    std::fs::write(t.dir.path().join("bin-limit"), "33000").unwrap();
+    t.search();
+    t.click("Select all but the newest");
+    t.wait("Select fewer");
+    assert!(t.node(DELETE).accesskit_node().is_disabled());
+    t.click(&t.mark("x.txt"));
+    t.wait("2 files selected");
+    t.delete();
+    t.work(&[]);
+    // What went there before counts as well.
+    t.wait("2 files have been moved");
+    t.click(&t.mark("x.txt"));
+    t.wait("Select fewer");
 }
 
 #[test]
@@ -293,9 +447,10 @@ fn sizes_to_choose_from() {
 #[test]
 fn folders_of_the_system_are_refused() {
     let places = fx_shell::places::system_folders(Path::new(""));
+    let trash = std::env::temp_dir().join(".Trash");
     let progress = Progress::default();
     let cancel = fx_core::CancelToken::new();
-    for root in [places[0].clone(), places[0].join("deeper")] {
+    for root in [places[0].clone(), places[0].join("deeper"), trash] {
         let job = SearchJob {
             cancel: &cancel,
             progress: &progress,
@@ -315,6 +470,6 @@ fn folders_of_the_system_are_refused() {
         Options::default(),
         job,
     );
-    assert!(matches!(outcome, Outcome::Found(Some(_))));
+    assert!(matches!(outcome, Outcome::Found(..)));
     assert_eq!(progress.files.load(Relaxed), 0);
 }

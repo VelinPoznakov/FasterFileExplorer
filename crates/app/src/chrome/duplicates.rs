@@ -8,22 +8,29 @@ use super::theme::Theme;
 use super::tools::Tool;
 use super::widgets::{self, plain_button, primary_button};
 use super::worker::{Job, Poll};
-use crate::Action;
 use crate::state::App;
+use crate::{Action, panes};
 use eframe::egui::{self, Key, Modifiers, Ui};
 use fx_core::format;
-use fx_core::i18n::{tr, trf, trn};
+use fx_core::i18n::{tr, tr_msg, trf, trn};
 use fx_core::location::{is_same_or_inside, same_path};
-use fx_fs::duplicates::{self as engine, Checked, Found, Options, Progress, Refusal};
+use fx_core::ops::{EqualFiles, OpError, OpOutcome, OpRecord};
+use fx_fs::duplicates::{self as engine, Found, Options, Progress};
+#[cfg(not(test))]
+use fx_shell::bin_limit::bin_limit;
 use fx_shell::places::DriveKind;
 use list::List;
 use marks::{Keep, Marks};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
 const SMALLEST: [u64; 5] = [1 << 10, 100 << 10, 1 << 20, 10 << 20, 100 << 20];
+
+/// What goes to a Recycle Bin at most if nobody knows how much it holds.
+const UNKNOWN_BIN: u64 = 5 << 30;
 
 pub struct Duplicates {
     page: Page,
@@ -42,6 +49,8 @@ pub struct Duplicates {
 
 enum Page {
     Start,
+    /// The search begins when no operation is running any more.
+    Waiting,
     Searching {
         job: Job<Outcome>,
         progress: Arc<Progress>,
@@ -52,7 +61,9 @@ enum Page {
 enum Outcome {
     /// The folder belongs to the system or to programs.
     Refused,
-    Found(Option<Found>),
+    /// With what the Recycle Bin there holds, see `bin_limit`.
+    Found(Found, Option<u64>),
+    Failed,
 }
 
 struct Results {
@@ -60,16 +71,26 @@ struct Results {
     found: Found,
     list: List,
     step: Step,
-    /// Files that have just been handed over to the Recycle Bin.
+    /// What the Recycle Bin holds.
+    bin: Option<u64>,
+    /// Files that have been moved to the Recycle Bin, and their size.
     sent: usize,
+    sent_bytes: u64,
+    problem: Option<&'static str>,
 }
 
 enum Step {
     Choose,
     Confirm,
-    Check(Job<Option<Checked>>),
-    /// These have not been deleted.
-    Refused(Vec<(PathBuf, Refusal)>),
+    /// The request is being put together, and no other operation may be running.
+    Prepare(Job<Vec<EqualFiles>>, Option<Vec<EqualFiles>>),
+    /// The engine compares once more, and moves.
+    Work {
+        report: panes::Report,
+        cancelled: bool,
+    },
+    /// These have not been moved.
+    Refused(Vec<OpError>),
 }
 
 pub fn open(app: &App) -> Option<Box<dyn Tool>> {
@@ -105,6 +126,7 @@ impl Tool for Duplicates {
         let focus = std::mem::take(&mut self.fresh);
         let close = match &mut self.page {
             Page::Start => self.start(ui, app, t, focus),
+            Page::Waiting => self.waiting(ui, app, t, focus),
             Page::Searching { .. } => self.searching(ui, t, focus),
             Page::Results(_) => self.results(ui, app, t, focus),
         };
@@ -117,13 +139,34 @@ impl Tool for Duplicates {
 
 /// WORKER.
 fn search(root: &Path, cloud: &[PathBuf], mut options: Options, job: SearchJob) -> Outcome {
-    options.skip = fx_shell::places::system_folders(root);
+    options.skip = closed_folders(root);
     let inside = |folders: &[PathBuf]| folders.iter().any(|f| is_same_or_inside(root, f));
-    if inside(&options.skip) && !inside(cloud) {
+    let left_out = root.iter().any(engine::is_always_left_out);
+    if left_out || inside(&options.skip) && !inside(cloud) {
         return Outcome::Refused;
     }
     options.one_by_one = fx_shell::ops::is_slow_in_parallel(root);
-    Outcome::Found(engine::find(root, &options, job.cancel, job.progress))
+    match engine::find(root, &options, job.cancel, job.progress) {
+        Some(found) => Outcome::Found(found, bin_limit(root)),
+        None => Outcome::Failed,
+    }
+}
+
+fn closed_folders(root: &Path) -> Vec<PathBuf> {
+    let all = fx_shell::places::system_folders(root);
+    // The folders of the tests are in one of these.
+    #[cfg(test)]
+    let all = (all.into_iter())
+        .filter(|f| !std::env::temp_dir().starts_with(f))
+        .collect();
+    all
+}
+
+/// The one of a test is described by a file.
+#[cfg(test)]
+fn bin_limit(root: &Path) -> Option<u64> {
+    let text = std::fs::read_to_string(root.join("bin-limit")).ok()?;
+    text.parse().ok()
 }
 
 struct SearchJob<'a> {
@@ -152,6 +195,9 @@ impl Duplicates {
         let Some(root) = self.root.clone() else {
             return;
         };
+        if panes::is_pending(app) {
+            return self.go(Page::Waiting);
+        }
         self.problem = None;
         let options = Options {
             min_size: SMALLEST[self.smallest],
@@ -179,7 +225,7 @@ impl Duplicates {
         let outcome = match job.poll() {
             Poll::Pending => return,
             Poll::Ready(outcome) => outcome,
-            Poll::Lost => Outcome::Found(None),
+            Poll::Lost => Outcome::Failed,
         };
         match outcome {
             Outcome::Refused => {
@@ -188,17 +234,23 @@ impl Duplicates {
                 ));
                 self.go(Page::Start);
             }
-            Outcome::Found(None) => {
+            Outcome::Failed => {
                 self.problem = Some(tr("The search has stopped because of an internal error."));
                 self.go(Page::Start);
             }
-            Outcome::Found(Some(mut found)) => {
-                let marks = Marks::new(std::mem::take(&mut found.groups));
+            Outcome::Found(mut found, bin) => {
+                let mut marks = Marks::new(std::mem::take(&mut found.groups));
+                if bin == Some(0) {
+                    marks.lock();
+                }
                 self.go(Page::Results(Box::new(Results {
                     found,
                     list: List::new(marks, self.root.clone().unwrap_or_default()),
                     step: Step::Choose,
+                    bin,
                     sent: 0,
+                    sent_bytes: 0,
+                    problem: None,
                 })));
             }
         }
@@ -261,6 +313,16 @@ impl Duplicates {
         cancel.clicked()
     }
 
+    fn waiting(&mut self, ui: &mut Ui, app: &App, t: &Theme, focus: bool) -> bool {
+        if !panes::is_pending(app) {
+            self.begin(app);
+        }
+        if wait_page(ui, t, focus) {
+            self.go(Page::Start);
+        }
+        false
+    }
+
     fn searching(&mut self, ui: &mut Ui, t: &Theme, focus: bool) -> bool {
         let Page::Searching { progress, .. } = &self.page else {
             return false;
@@ -279,7 +341,7 @@ impl Duplicates {
         widgets::dim(ui, t, path);
         ui.add_space(8.0);
         let (done, total) = (number(&progress.done), number(&progress.total));
-        let share = (total > 0).then(|| (done as f64 / total as f64) as f32);
+        let share = (total > 0).then_some((done as f64 / total as f64) as f32);
         widgets::progress(ui, t, share, true);
         ui.add_space(8.0);
         let files = number(&progress.files);
@@ -303,8 +365,8 @@ impl Duplicates {
             t,
             trn(
                 number(&progress.groups),
-                "{n} group of equal files found, {size} can be freed",
-                "{n} groups of equal files found, {size} can be freed",
+                "{n} group of equal files found, up to {size} can be freed",
+                "{n} groups of equal files found, up to {size} can be freed",
                 &[("size", &size)],
             ),
         );
@@ -328,7 +390,8 @@ impl Duplicates {
         let event = match &mut results.step {
             Step::Choose => results.choose(ui, t, focus, root, smallest),
             Step::Confirm => results.confirm(ui, app, t, focus),
-            Step::Check(_) => results.check(ui, app, t, focus),
+            Step::Prepare(..) => results.prepare(ui, app, t, focus),
+            Step::Work { .. } => results.work(ui, app, t, focus),
             Step::Refused(_) => results.refused(ui, t, focus),
         };
         match event {
@@ -378,7 +441,35 @@ fn escape(ui: &Ui) -> bool {
     ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
 }
 
+/// Another operation could take away the copy that is to stay. Returns whether the user gives up.
+fn wait_page(ui: &mut Ui, t: &Theme, focus: bool) -> bool {
+    title(
+        ui,
+        t,
+        Icon::Copy,
+        t.accent_text,
+        tr("Waiting for another operation"),
+    );
+    ui.label(tr(
+        "It may move or delete some of the files. This goes on by itself as soon as it has ended.",
+    ));
+    ui.add_space(8.0);
+    widgets::progress(ui, t, None, true);
+    widgets::repaint_while_visible(ui.ctx(), Duration::from_millis(200));
+    let cancel = buttons(ui, |ui| plain_button(ui, tr("Cancel"), true));
+    if focus {
+        cancel.request_focus();
+    }
+    cancel.clicked() || escape(ui)
+}
+
 impl Results {
+    /// How much may go to the Recycle Bin now. Half of what it holds, because there is something in it already.
+    fn room(&self) -> u64 {
+        let all = self.bin.map_or(UNKNOWN_BIN, |b| b / 2);
+        all.saturating_sub(self.sent_bytes)
+    }
+
     fn choose(&mut self, ui: &mut Ui, t: &Theme, focus: bool, root: &Path, smallest: u64) -> Event {
         let marks = &self.list.marks;
         let groups = marks.groups().len() as u64;
@@ -387,8 +478,8 @@ impl Results {
         } else {
             trn(
                 groups,
-                "{n} group of equal files, {size} can be freed",
-                "{n} groups of equal files, {size} can be freed",
+                "{n} group of equal files, up to {size} can be freed",
+                "{n} groups of equal files, up to {size} can be freed",
                 &[("size", &format::size(marks.spare()))],
             )
         };
@@ -397,35 +488,48 @@ impl Results {
         let root = widgets::fitting_path(ui, &root, &widgets::body(ui), ui.available_width());
         widgets::dim(ui, t, root);
         self.notes(ui, t, smallest);
-        let mut event = Event::None;
-        if groups > 0 {
-            ui.horizontal_wrapped(|ui| {
-                let marks = &mut self.list.marks;
-                if widgets::chip(
-                    ui,
-                    t,
-                    tr("Select all but the newest"),
-                    tr("The newest file of each group stays"),
-                )
-                .clicked()
-                {
-                    marks.mark_all_but(Keep::Newest);
-                }
-                if widgets::chip(
-                    ui,
-                    t,
-                    tr("Select all but the oldest"),
-                    tr("The oldest file of each group stays"),
-                )
-                .clicked()
-                {
-                    marks.mark_all_but(Keep::Oldest);
-                }
-                if widgets::chip(ui, t, tr("Select none"), tr("Select none")).clicked() {
-                    marks.clear();
-                }
-            });
+        if let Some(problem) = self.problem {
+            ui.label(egui::RichText::new(problem).color(t.danger));
             ui.add_space(6.0);
+        }
+        let mut event = Event::None;
+        let locked = self.list.marks.is_locked();
+        if groups > 0 && locked {
+            ui.label(tr(
+                "This drive has no Recycle Bin, so files removed here would be gone for good. That is why this tool only shows them. Use the button at the end of a line to show the file in the file list.",
+            ));
+            ui.add_space(6.0);
+        }
+        if groups > 0 {
+            if !locked {
+                ui.horizontal_wrapped(|ui| {
+                    let marks = &mut self.list.marks;
+                    if widgets::chip(
+                        ui,
+                        t,
+                        tr("Select all but the newest"),
+                        tr("The newest file of each group stays"),
+                    )
+                    .clicked()
+                    {
+                        marks.mark_all_but(Keep::Newest);
+                    }
+                    if widgets::chip(
+                        ui,
+                        t,
+                        tr("Select all but the oldest"),
+                        tr("The oldest file of each group stays"),
+                    )
+                    .clicked()
+                    {
+                        marks.mark_all_but(Keep::Oldest);
+                    }
+                    if widgets::chip(ui, t, tr("Select none"), tr("Select none")).clicked() {
+                        marks.clear();
+                    }
+                });
+                ui.add_space(6.0);
+            }
             let height = (ui.ctx().content_rect().height() - 330.0).clamp(90.0, 520.0);
             if let Some(path) = self.list.show(ui, t, height, focus) {
                 event = Event::Reveal(path);
@@ -433,14 +537,22 @@ impl Results {
             ui.add_space(6.0);
         }
         let (count, bytes) = self.list.marks.marked();
+        let room = self.room();
         // Always there, so that nothing moves.
         let text = match (count, self.sent) {
+            _ if bytes > room => trf(
+                "{size} selected, but only {room} may go to the Recycle Bin now, so that it does not push out older files. Select fewer.",
+                &[
+                    ("size", &format::size(bytes)),
+                    ("room", &format::size(room)),
+                ],
+            ),
             (0, 0) => tr("Select the files that you do not need. One of each group always stays.")
                 .to_owned(),
             (0, sent) => trn(
                 sent as u64,
-                "{n} file goes to the Recycle Bin.",
-                "{n} files go to the Recycle Bin.",
+                "{n} file has been moved to the Recycle Bin.",
+                "{n} files have been moved to the Recycle Bin.",
                 &[],
             ),
             _ => trn(
@@ -450,13 +562,14 @@ impl Results {
                 &[("size", &format::size(bytes))],
             ),
         };
-        if groups > 0 || self.sent > 0 {
+        if groups > 0 && !locked || self.sent > 0 {
             widgets::dim(ui, t, text);
         }
         let (delete, close, again) = buttons(ui, |ui| {
             let close = plain_button(ui, tr("Close"), true);
-            let delete =
-                (groups > 0).then(|| primary_button(ui, t, tr("Move to Recycle Bin"), count > 0));
+            let ready = count > 0 && bytes <= room;
+            let delete = (groups > 0 && !locked)
+                .then(|| primary_button(ui, t, tr("Move to Recycle Bin"), ready));
             (delete, close, plain_button(ui, tr("New search"), true))
         });
         if focus && groups == 0 {
@@ -540,7 +653,7 @@ impl Results {
         );
         ui.label(tr("At least one file of each group stays where it is."));
         ui.label(trf(
-            "{size} will be free once the Recycle Bin is emptied.",
+            "Up to {size} will be free once the Recycle Bin is emptied.",
             &[("size", &format::size(bytes))],
         ));
         let (delete, back) = buttons(ui, |ui| {
@@ -551,11 +664,10 @@ impl Results {
             delete.request_focus();
         }
         if delete.clicked() {
+            self.problem = None;
             let marks = self.list.marks.clone();
-            let job = Job::spawn(&app.ctx, "duplicates-check", move |cancel| {
-                engine::recheck(&marks.choices(), cancel)
-            });
-            return Event::Step(Step::Check(job));
+            let job = Job::spawn(&app.ctx, "duplicates-request", move |_| marks.choices());
+            return Event::Step(Step::Prepare(job, None));
         }
         if back.clicked() || escape(ui) {
             return Event::Step(Step::Choose);
@@ -563,49 +675,102 @@ impl Results {
         Event::None
     }
 
-    fn check(&mut self, ui: &mut Ui, app: &mut App, t: &Theme, focus: bool) -> Event {
-        let Step::Check(job) = &self.step else {
+    fn prepare(&mut self, ui: &mut Ui, app: &mut App, t: &Theme, focus: bool) -> Event {
+        let Step::Prepare(job, ready) = &mut self.step else {
             return Event::None;
         };
-        let checked = match job.poll() {
-            Poll::Pending => None,
-            Poll::Ready(checked) => Some(checked.unwrap_or_default()),
-            Poll::Lost => Some(Checked::default()),
-        };
-        if let Some(Checked { remove, refused }) = checked {
-            self.sent = remove.len();
-            let gone = remove.iter().chain(refused.iter().map(|(path, _)| path));
-            self.list.forget(&gone.cloned().collect());
-            if !remove.is_empty() {
-                app.push(Action::DeleteConfirmed {
-                    paths: remove,
-                    permanent: false,
-                });
+        if ready.is_none() {
+            match job.poll() {
+                Poll::Pending => {}
+                Poll::Ready(groups) => *ready = Some(groups),
+                Poll::Lost => return self.failed(),
             }
-            return if !refused.is_empty() {
-                Event::Step(Step::Refused(refused))
-            } else if self.list.marks.is_empty() {
-                Event::Close
-            } else {
-                Event::Step(Step::Choose)
-            };
+        }
+        if !panes::is_pending(app)
+            && let Some(groups) = ready.take()
+        {
+            let label = tr("Remove duplicates").to_owned();
+            return Event::Step(Step::Work {
+                report: panes::recycle_copies(app, label, groups),
+                cancelled: false,
+            });
+        }
+        if wait_page(ui, t, focus) {
+            return Event::Step(Step::Choose);
+        }
+        Event::None
+    }
+
+    fn failed(&mut self) -> Event {
+        self.problem = Some(tr(
+            "The check has stopped because of an internal error. Search again to see which files are still there.",
+        ));
+        Event::Step(Step::Choose)
+    }
+
+    fn work(&mut self, ui: &mut Ui, app: &App, t: &Theme, focus: bool) -> Event {
+        let Step::Work { report, cancelled } = &mut self.step else {
+            return Event::None;
+        };
+        // Nobody else would fill it any more.
+        let lost = Arc::strong_count(report) == 1;
+        let outcome = report.lock().take();
+        if let Some(outcome) = outcome {
+            return self.settle(outcome);
+        }
+        if lost {
+            return self.failed();
         }
         title(
             ui,
             t,
             Icon::Delete,
             t.accent_text,
-            tr("Making sure that nothing has changed..."),
+            tr("Comparing once more and moving..."),
         );
-        widgets::progress(ui, t, None, true);
-        let cancel = buttons(ui, |ui| plain_button(ui, tr("Cancel"), true));
+        let progress = panes::progress(app, report).filter(|p| p.in_bytes && p.total > 0);
+        let share = progress.map(|p| (p.done as f64 / p.total as f64) as f32);
+        widgets::progress(ui, t, share, true);
+        widgets::repaint_while_visible(ui.ctx(), Duration::from_millis(100));
+        let stop = buttons(ui, |ui| plain_button(ui, tr("Cancel"), !*cancelled));
         if focus {
-            cancel.request_focus();
+            stop.request_focus();
         }
-        if cancel.clicked() || escape(ui) {
-            return Event::Step(Step::Choose);
+        // What has happened until then is shown when the engine has come to a stop.
+        if stop.clicked() || escape(ui) {
+            *cancelled = true;
+        }
+        if *cancelled {
+            panes::cancel(app, report);
         }
         Event::None
+    }
+
+    /// What has gone leaves the list, and so does what could not go: something is wrong with it.
+    fn settle(&mut self, outcome: OpOutcome) -> Event {
+        let gone = |record: &OpRecord| match record {
+            OpRecord::Recycled { original, .. } => Some(original.clone()),
+            OpRecord::DeletedForever { path } => Some(path.clone()),
+            _ => None,
+        };
+        let mut dealt_with: HashSet<PathBuf> = outcome.records.iter().filter_map(gone).collect();
+        self.sent += dealt_with.len();
+        self.sent_bytes += self.list.marks.size_of(&dealt_with);
+        // Without a path it is about the operation itself.
+        let (refused, broken): (Vec<OpError>, Vec<OpError>) =
+            (outcome.errors.into_iter()).partition(|e| !e.path.as_os_str().is_empty());
+        dealt_with.extend(refused.iter().map(|e| e.path.clone()));
+        self.list.forget(&dealt_with);
+        if !broken.is_empty() {
+            return self.failed();
+        }
+        if !refused.is_empty() {
+            Event::Step(Step::Refused(refused))
+        } else if self.list.marks.is_empty() {
+            Event::Close
+        } else {
+            Event::Step(Step::Choose)
+        }
     }
 
     fn refused(&mut self, ui: &mut Ui, t: &Theme, focus: bool) -> Event {
@@ -619,8 +784,8 @@ impl Results {
             t.accent_text,
             &trn(
                 files.len() as u64,
-                "{n} file stays where it is",
-                "{n} files stay where they are",
+                "{n} file has not been moved",
+                "{n} files have not been moved",
                 &[],
             ),
         );
@@ -631,16 +796,8 @@ impl Results {
             .min_scrolled_height(height)
             .auto_shrink([false, true])
             .show_rows(ui, row, files.len(), |ui, range| {
-                for (path, why) in &files[range] {
-                    let why = match why {
-                        Refusal::Changed => {
-                            tr("It has changed since it was compared, or it is gone.")
-                        }
-                        Refusal::NothingStays => {
-                            tr("The equal file that was to stay is gone or has changed.")
-                        }
-                    };
-                    list::two_lines(ui, t, row, &path.display().to_string(), why);
+                for OpError { path, message } in &files[range] {
+                    list::two_lines(ui, t, row, &path.display().to_string(), &tr_msg(message));
                 }
             });
         if self.sent > 0 {
@@ -649,8 +806,8 @@ impl Results {
                 t,
                 trn(
                     self.sent as u64,
-                    "{n} file goes to the Recycle Bin.",
-                    "{n} files go to the Recycle Bin.",
+                    "{n} file has been moved to the Recycle Bin.",
+                    "{n} files have been moved to the Recycle Bin.",
                     &[],
                 ),
             );

@@ -33,9 +33,10 @@ use windows::Win32::System::WindowsProgramming::{
     DRIVE_CDROM, DRIVE_FIXED, DRIVE_NO_ROOT_DIR, DRIVE_RAMDISK, DRIVE_REMOTE, DRIVE_REMOVABLE,
 };
 use windows::Win32::UI::Shell::{
-    BHID_EnumItems, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music,
-    FOLDERID_NetworkFolder, FOLDERID_Pictures, FOLDERID_ProgramData, FOLDERID_ProgramFiles,
-    FOLDERID_ProgramFilesX86, FOLDERID_Recent, FOLDERID_Videos, FOLDERID_Windows, IEnumShellItems,
+    BHID_EnumItems, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads,
+    FOLDERID_LocalAppData, FOLDERID_LocalAppDataLow, FOLDERID_Music, FOLDERID_NetworkFolder,
+    FOLDERID_Pictures, FOLDERID_ProgramData, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86,
+    FOLDERID_Recent, FOLDERID_RoamingAppData, FOLDERID_Videos, FOLDERID_Windows, IEnumShellItems,
     IShellItem, IShellItem2, KF_FLAG_DEFAULT, SHFILEINFOW, SHGFI_DISPLAYNAME, SHGetFileInfoW,
     SHGetKnownFolderItem, SHGetKnownFolderPath, SHQUERYRBINFO, SHQueryRecycleBinW,
 };
@@ -81,8 +82,9 @@ pub fn known_folders() -> Vec<Place> {
     .collect()
 }
 
-/// Folders of Windows and of programs, which need every file in them. Also those with the same names on the drive of
-/// `folder`: a second Windows, or programs installed there. Some may not exist.
+/// Folders of Windows and of programs, which need every file in them, and those in which programs keep their data. Also
+/// folders with the names of the former on the drive of `folder`: a second Windows, or programs installed there. Some may
+/// not exist.
 pub fn system_folders(folder: &Path) -> Vec<PathBuf> {
     let _com = Apartment::enter();
     let mut all: Vec<PathBuf> = [
@@ -98,8 +100,14 @@ pub fn system_folders(folder: &Path) -> Vec<PathBuf> {
         let names = all.iter().filter_map(|p| p.file_name());
         let there: Vec<PathBuf> = names.map(|name| drive.join(name)).collect();
         all.extend(there);
-        all.push(drive.join("WindowsApps"));
+        all.extend(["WindowsApps", "Windows.old"].map(|name| drive.join(name)));
     }
+    let data = [
+        FOLDERID_LocalAppData,
+        FOLDERID_RoamingAppData,
+        FOLDERID_LocalAppDataLow,
+    ];
+    all.extend(data.iter().filter_map(known_path));
     all
 }
 
@@ -718,6 +726,9 @@ mod tests {
         let all = system_folders(Path::new(r"X:\some\folder"));
         assert!(all.contains(&crate::util::windows_dir()), "{all:?}");
         assert!(all.contains(&PathBuf::from(r"X:\Program Files")), "{all:?}");
+        assert!(all.contains(&PathBuf::from(r"X:\Windows.old")), "{all:?}");
+        let data = std::env::var_os("APPDATA").unwrap();
+        assert!(all.contains(&PathBuf::from(data)), "{all:?}");
     }
 
     #[test]

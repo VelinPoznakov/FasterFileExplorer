@@ -1,4 +1,5 @@
 //! Feedback from the copy engine: progress, cancel, pause and what happened to each item.
+use super::copies::Expected;
 use super::names::{exact, key, leaf};
 use crate::places::attributes;
 use crate::util::{hresult_message, item_path, pump_pending};
@@ -11,6 +12,7 @@ use std::ffi::OsStr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{E_ABORT, ERROR_CANCELLED};
 use windows::Win32::UI::Shell::*;
@@ -81,6 +83,9 @@ pub struct Shared {
     control: Arc<OpControl>,
     wake: Wake,
     state: Mutex<State>,
+    /// Nothing may be deleted that the Recycle Bin does not take, whoever agrees to it.
+    only_recycle: AtomicBool,
+    pub expected: Expected,
 }
 
 struct State {
@@ -156,6 +161,8 @@ impl Shared {
             control,
             wake,
             state: Mutex::new(state),
+            only_recycle: AtomicBool::new(false),
+            expected: Expected::default(),
         }
     }
 
@@ -238,6 +245,29 @@ impl Shared {
 
     pub fn error_count(&self) -> usize {
         self.state.lock().out.errors.len()
+    }
+
+    /// Items for which an error has been reported after the first `count`.
+    pub fn failed_since(&self, count: usize) -> HashSet<PathBuf> {
+        let errors = &self.state.lock().out.errors;
+        errors.iter().skip(count).map(|e| e.path.clone()).collect()
+    }
+
+    /// See the field.
+    pub fn only_recycle(&self, on: bool) {
+        self.only_recycle.store(on, Ordering::Relaxed);
+    }
+
+    /// Whether this item is one of those that are to go, and still what it was.
+    fn is_expected(&self, item: Option<&IShellItem>) -> bool {
+        if !self.expected.is_set() {
+            return true;
+        }
+        let requested = item.and_then(item_path).and_then(|path| {
+            let state = self.state.lock();
+            state.job.items.get(&state.job.id(&path)).cloned()
+        });
+        self.expected.allows(requested.as_deref())
     }
 
     /// Has the user decide about collisions. `None` = cancelled.
@@ -529,7 +559,16 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
             });
         Ok(())
     }
-    fn PreDeleteItem(&self, _: u32, item: Ref<IShellItem>) -> Result<()> {
+    fn PreDeleteItem(&self, flags: u32, item: Ref<IShellItem>) -> Result<()> {
+        // Without this flag the item would be deleted for good.
+        if self.shared.only_recycle.load(Ordering::Relaxed)
+            && flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 == 0
+        {
+            return Err(COPYENGINE_E_RECYCLE_BIN_NOT_FOUND.into());
+        }
+        if !self.shared.is_expected(item.as_ref()) {
+            return Err(COPYENGINE_E_PATH_NOT_FOUND_SRC.into());
+        }
         self.shared.before(item, None, &PCWSTR::null())
     }
     fn PostDeleteItem(
@@ -591,7 +630,7 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         Ok(())
     }
     fn UpdateProgress(&self, total: u32, done: u32) -> Result<()> {
-        {
+        if !self.shared.expected.is_set() {
             let mut progress = self.shared.progress.lock();
             progress.in_bytes = false;
             (progress.total, progress.done) = (u64::from(total), u64::from(done.min(total)));

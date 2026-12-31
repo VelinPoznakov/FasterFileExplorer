@@ -124,6 +124,12 @@ pub fn held(app: &App) -> usize {
     app.panes.undoing.held.len()
 }
 
+/// Operations are held, or undos wait for their turn or are at work.
+pub fn is_pending(app: &App) -> bool {
+    let undoing = &app.panes.undoing;
+    undoing.busy || !undoing.waiting.is_empty() || !undoing.held.is_empty()
+}
+
 /// The window is about to close.
 pub fn drop_held(app: &mut App) {
     app.panes.undoing.held.clear();
@@ -152,6 +158,10 @@ fn changed_by(request: &OpRequest) -> Vec<&Path> {
             }
             OpRequest::Compress { zip, .. } => out.push(zip),
             OpRequest::Batch(steps) => steps.iter().for_each(|s| collect(s, out)),
+            OpRequest::RecycleCopies(groups) => {
+                let copies = groups.iter().flat_map(|g| &g.remove);
+                out.extend(copies.map(|f| f.path.as_path()));
+            }
             OpRequest::EmptyRecycleBin => {}
         }
     }

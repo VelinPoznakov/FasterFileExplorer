@@ -1,6 +1,6 @@
 use super::*;
 use std::fs;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 const ALL: Options = Options {
     min_size: 0,
@@ -56,26 +56,6 @@ fn noise(seed: u64, len: usize) -> Vec<u8> {
     }
     out.truncate(len);
     out
-}
-
-/// As if it had been there for a long time.
-fn age(path: &Path) {
-    let file = fs::OpenOptions::new().write(true).open(path).unwrap();
-    file.set_modified(SystemTime::now() - Duration::from_secs(86_400))
-        .unwrap();
-}
-
-/// The first file of the first group stays, all others go.
-fn choice(found: &Found) -> Vec<Choice> {
-    let choose = |g: &Group| Choice {
-        keep: g.files[..1].to_vec(),
-        remove: g.files[1..].to_vec(),
-    };
-    found.groups.iter().map(choose).collect()
-}
-
-fn check(choices: &[Choice]) -> Checked {
-    recheck(choices, &CancelToken::new()).unwrap()
 }
 
 #[test]
@@ -205,12 +185,6 @@ fn names_of_the_same_file_are_no_duplicates() {
     let elsewhere = tempfile::tempdir_in(root.parent().unwrap()).unwrap();
     fs::hard_link(root.join("large/x"), elsewhere.path().join("y")).unwrap();
     assert_eq!(find_with(&root.join("large"), &ALL).groups.len(), 0);
-
-    // Even if somebody asks for it, a file with several names is not deleted.
-    let mut wrong = choice(&found);
-    let Choice { keep, remove } = &mut wrong[0];
-    std::mem::swap(keep, remove);
-    assert!(check(&wrong[..1]).remove.is_empty());
 }
 
 #[test]
@@ -221,7 +195,7 @@ fn what_is_left_out() {
     put(root, "a", &content);
     put(root, "empty 1", b"");
     put(root, "empty 2", b"");
-    put(root, ".git/b", &content);
+    put(root, ".kept/b", &content);
     put(root, "System/b", &content);
     put(root, "System/deeper/c", &content);
     let outside = tempfile::tempdir().unwrap();
@@ -237,11 +211,80 @@ fn what_is_left_out() {
         hidden: true,
         ..skip
     };
-    assert_eq!(names(root, &find_with(root, &hidden)), [[".git/b", "a"]]);
+    assert_eq!(names(root, &find_with(root, &hidden)), [[".kept/b", "a"]]);
     assert_eq!(
         names(root, &find_with(root, &ALL)),
         [["System/b", "System/deeper/c", "a"]]
     );
+}
+
+#[test]
+fn what_is_never_a_copy() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let content = noise(1, 2000);
+    let hidden = Options {
+        hidden: true,
+        ..ALL
+    };
+    for folder in [
+        ".Trash",
+        ".Trashes/501",
+        ".Trash-1000/files",
+        "$Recycle.Bin/x",
+        "$RECYCLE.BIN",
+        "#recycle",
+        "@Recycle",
+        "System Volume Information",
+        ".git/objects",
+        ".hg",
+        ".svn",
+    ] {
+        put(root, &format!("deep/{folder}/a"), &content);
+        assert!(find_with(root, &hidden).groups.is_empty(), "{folder}");
+    }
+    put(root, "a", &content);
+    put(root, "._a", &content);
+    assert!(find_with(root, &hidden).groups.is_empty());
+    // Files and folders with similar names count.
+    put(root, ".trashy/b", &content);
+    put(root, "recycle", &content);
+    put(root, "_a", &content);
+    assert_eq!(
+        names(root, &find_with(root, &hidden)),
+        [[".trashy/b", "_a", "a", "recycle"]]
+    );
+    assert!(!is_always_left_out(OsStr::new("")) && !is_always_left_out(OsStr::new("Кошче")));
+}
+
+#[test]
+fn files_that_carry_more_are_flagged() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let content = noise(1, 2000);
+    for name in ["a", "b", "c"] {
+        put(root, name, &content);
+    }
+    #[cfg(windows)]
+    let mark = |file: &str, stream: &str| {
+        let path = format!("{}:{stream}", root.join(file).display());
+        fs::write(path, "x").unwrap();
+    };
+    #[cfg(target_os = "macos")]
+    let mark = |file: &str, stream: &str| {
+        let name = match stream {
+            "Zone.Identifier" => "com.apple.quarantine",
+            _ => "com.apple.metadata:_kMDItemUserTags",
+        };
+        let mut xattr = std::process::Command::new("xattr");
+        let xattr = xattr.args(["-w", name, "x"]).arg(root.join(file));
+        assert!(xattr.status().unwrap().success());
+    };
+    mark("b", "Zone.Identifier");
+    mark("c", "notes");
+    let found = find_with(root, &ALL);
+    let extras: Vec<bool> = found.groups[0].files.iter().map(|f| f.extras).collect();
+    assert_eq!(extras, [false, false, true]);
 }
 
 #[cfg(windows)]
@@ -299,8 +342,6 @@ fn any_name() {
     let count = if cfg!(windows) { 7 } else { 5 };
     assert_eq!(found.groups[0].files.len(), count, "{found:?}");
     assert_eq!(found.unreadable, 0);
-    // The names lead to the files.
-    assert_eq!(check(&choice(&found)).remove.len(), count - 1);
 }
 
 #[cfg(windows)]
@@ -313,7 +354,7 @@ fn files_in_use_are_counted() {
     for name in ["a", "b", "c"] {
         put(root, name, &content);
     }
-    let lock = fs::OpenOptions::new()
+    let _lock = fs::OpenOptions::new()
         .read(true)
         .share_mode(0)
         .open(root.join("b"))
@@ -321,100 +362,11 @@ fn files_in_use_are_counted() {
     let found = find_with_errors(root);
     assert_eq!(names(root, &found), [["a", "c"]]);
     assert_eq!((found.unreadable, found.changed), (1, 0));
-    drop(lock);
-    let found = find_with(root, &ALL);
-    let _lock = fs::OpenOptions::new()
-        .read(true)
-        .share_mode(0)
-        .open(root.join("a"))
-        .unwrap();
-    // The one that stays cannot be looked at.
-    let checked = check(&choice(&found));
-    assert!(checked.remove.is_empty());
-    assert_eq!(checked.refused.len(), 2);
 }
 
 #[cfg(windows)]
 fn find_with_errors(root: &Path) -> Found {
     find(root, &ALL, &CancelToken::new(), &Progress::default()).unwrap()
-}
-
-#[test]
-fn changes_after_the_search_are_noticed() {
-    let t = tempfile::tempdir().unwrap();
-    let root = t.path();
-    let content = noise(1, 200_000);
-    let prepare = |old: bool| {
-        for name in ["a", "b", "c"] {
-            let path = put(root, name, &content);
-            if old {
-                age(&path);
-            }
-        }
-        let found = find_with(root, &ALL);
-        assert_eq!(names(root, &found), [["a", "b", "c"]]);
-        choice(&found)
-    };
-    let refused = |checked: &Checked| -> Vec<(String, Refusal)> {
-        let name = |p: &PathBuf| p.file_name().unwrap().to_str().unwrap().to_owned();
-        (checked.refused.iter())
-            .map(|(p, why)| (name(p), *why))
-            .collect()
-    };
-    for old in [false, true] {
-        // Nothing has happened.
-        let choices = prepare(old);
-        let checked = check(&choices);
-        assert_eq!(checked.remove, [root.join("b"), root.join("c")]);
-        assert!(checked.refused.is_empty());
-
-        // One of them has got another content of the same size, and even its old date.
-        let choices = prepare(old);
-        let date = fs::metadata(root.join("b")).unwrap().modified().unwrap();
-        let mut other = content.clone();
-        other[77_777] ^= 1;
-        put(root, "b", &other);
-        let file = fs::OpenOptions::new().write(true).open(root.join("b"));
-        file.unwrap().set_modified(date).unwrap();
-        let checked = check(&choices);
-        assert_eq!(checked.remove, [root.join("c")], "{old}");
-        assert_eq!(refused(&checked), [("b".into(), Refusal::Changed)]);
-
-        // One is gone, or something else has its name.
-        let choices = prepare(old);
-        fs::remove_file(root.join("b")).unwrap();
-        assert_eq!(check(&choices).remove, [root.join("c")]);
-        fs::create_dir(root.join("b")).unwrap();
-        assert_eq!(check(&choices).remove, [root.join("c")]);
-        fs::remove_dir(root.join("b")).unwrap();
-        // Even with the same content it is another file.
-        put(root, "new", &content);
-        fs::rename(root.join("new"), root.join("b")).unwrap();
-        assert_eq!(check(&choices).remove, [root.join("c")]);
-
-        // The one that was to stay is gone, or has changed: nothing may be deleted.
-        let choices = prepare(old);
-        fs::remove_file(root.join("a")).unwrap();
-        let nothing = [
-            ("b".into(), Refusal::NothingStays),
-            ("c".into(), Refusal::NothingStays),
-        ];
-        let checked = check(&choices);
-        assert!(checked.remove.is_empty());
-        assert_eq!(refused(&checked), nothing);
-        let choices = prepare(old);
-        put(root, "a", &content[1..]);
-        let checked = check(&choices);
-        assert!(checked.remove.is_empty());
-        assert_eq!(refused(&checked), nothing);
-    }
-    // Without anything that stays, nothing is deleted either.
-    let mut choices = prepare(true);
-    let kept = std::mem::take(&mut choices[0].keep);
-    assert!(check(&choices).remove.is_empty());
-    choices[0].keep = kept.clone();
-    choices[0].remove.extend(kept);
-    assert!(check(&choices).remove.is_empty());
 }
 
 /// Somebody writes to files all the time while they are compared.
@@ -447,11 +399,6 @@ fn changes_during_the_search_do_no_harm() {
         }
         stop.cancel();
     });
-    // Whatever was found last, only equal files may go.
-    let found = find_with(root, &ALL);
-    for path in check(&choice(&found)).remove {
-        assert!(fs::read(path).unwrap() == content);
-    }
 }
 
 #[test]
@@ -466,8 +413,6 @@ fn can_be_cancelled_at_any_time() {
     let cancelled = CancelToken::new();
     cancelled.cancel();
     assert!(find(root, &ALL, &cancelled, &Progress::default()).is_none());
-    let found = find_with(root, &ALL);
-    assert!(recheck(&choice(&found), &cancelled).is_none());
     for step in 0..40 {
         let cancel = CancelToken::new();
         std::thread::scope(|scope| {

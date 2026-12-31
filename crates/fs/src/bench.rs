@@ -188,7 +188,7 @@ fn bench_archive() {
 #[test]
 #[ignore = "benchmark"]
 fn bench_duplicates() {
-    use crate::duplicates::{Choice, Options, Progress, find, recheck};
+    use crate::duplicates::{Options, Progress, find};
     const COUNT: u64 = 20_000;
     let t = tempfile::tempdir().unwrap();
     // Similar files, as copies with changes are: only the middle tells most of them apart.
@@ -246,14 +246,4 @@ fn bench_duplicates() {
     speed(best("find duplicates, slow drive", || {
         assert_eq!(look(true).groups.len() as u64, copies);
     }));
-    let choices: Vec<Choice> = (look(false).groups.into_iter())
-        .map(|g| Choice {
-            keep: g.files[..1].to_vec(),
-            remove: g.files[1..].to_vec(),
-        })
-        .collect();
-    best("check once more before deleting", || {
-        let checked = recheck(&choices, &cancel).unwrap();
-        assert_eq!(checked.remove.len() as u64, copies);
-    });
 }
