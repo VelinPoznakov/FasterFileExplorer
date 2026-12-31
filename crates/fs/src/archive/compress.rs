@@ -7,7 +7,7 @@ use crate::list::{self, DirBuffer, verbatim};
 use fx_core::Entry;
 use fx_core::entry::ATTR_DIRECTORY;
 use fx_core::text::name_key;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, Write};
@@ -21,6 +21,8 @@ use zip::{CompressionMethod, PreparedZipFile, ZipWriter};
 #[cfg_attr(target_os = "macos", path = "compress/macos.rs")]
 mod system;
 
+mod large;
+
 use system::Details;
 
 const CHUNK: usize = 256 * 1024;
@@ -30,6 +32,9 @@ const MAX_GROWTH: u64 = 128 * 1024 * 1024;
 const MAX_THREADS: usize = 8;
 /// From this size on the 64-bit format is used; well below 4 GB as the file may still grow.
 const LARGE: u64 = 2 * 1024 * 1024 * 1024;
+
+const CHANGED: &str = "The file was changed while it was being compressed. Close the program that uses it and try again.";
+const INTERNAL: &str = "Internal error: the operation was stopped";
 
 /// Formats that are compressed already: trying again costs time and gains nothing.
 const COMPRESSED: &[&str] = &[
@@ -73,22 +78,30 @@ impl Source {
         self.attrs & ATTR_DIRECTORY != 0
     }
 
-    fn options(&self, details: &Details) -> ZipResult<FullFileOptions<'static, 'static>> {
+    fn method(&self) -> CompressionMethod {
         let extension = self
             .name
             .rsplit(['/', '.'])
             .next()
             .unwrap_or("")
             .to_ascii_lowercase();
-        let method = if self.size == 0 || COMPRESSED.contains(&extension.as_str()) {
+        if self.size == 0 || COMPRESSED.contains(&extension.as_str()) {
             CompressionMethod::Stored
         } else {
             CompressionMethod::Deflated
-        };
+        }
+    }
+
+    /// Whether it needs the 64-bit format.
+    fn is_large(&self) -> bool {
+        self.size >= LARGE
+    }
+
+    fn options(&self, details: &Details) -> ZipResult<FullFileOptions<'static, 'static>> {
         let mut options = details
             .describe(self, SimpleFileOptions::DEFAULT)
-            .compression_method(method)
-            .large_file(self.size >= LARGE);
+            .compression_method(self.method())
+            .large_file(self.is_large());
         if let Some(modified) = time::to_dos(self.modified) {
             options = options.last_modified_time(modified);
         }
@@ -135,9 +148,10 @@ pub(super) fn run(job: &Job, sources: &[PathBuf], zip: &Path) {
         job,
         zip: ZipWriter::new(BufWriter::with_capacity(CHUNK, file)),
         added: 0,
+        large: HashMap::new(),
     };
     let result = writer.add_all(found);
-    let added = writer.added;
+    let (added, large) = (writer.added, writer.large);
     // Also when cancelled, instead of leaving it to the writer, which prints errors when it is dropped.
     let finished = writer
         .zip
@@ -152,6 +166,11 @@ pub(super) fn run(job: &Job, sources: &[PathBuf], zip: &Path) {
     }
     if added == 0 {
         return job.error(zip, "There is nothing to compress");
+    }
+    if !large.is_empty()
+        && let Err(e) = large::verify(temporary.path(), &large)
+    {
+        return job.error(zip, e);
     }
     let placed = create_unique(&target, &wanted, false, |name| {
         temporary.place(&target, name)
@@ -257,6 +276,15 @@ struct Writer<'a> {
     job: &'a Job,
     zip: ZipWriter<BufWriter<File>>,
     added: usize,
+    /// The larger files in it, by name.
+    large: HashMap<String, large::Written>,
+}
+
+fn threads(tasks: usize) -> usize {
+    std::thread::available_parallelism()
+        .map_or(4, usize::from)
+        .min(MAX_THREADS)
+        .min(tasks)
 }
 
 /// Why the content of a file did not make it into the archive.
@@ -286,14 +314,7 @@ impl Writer<'_> {
         }
         let (small, large): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| f.size <= IN_MEMORY);
         self.add_small(&small)?;
-        let mut buffer = vec![0; CHUNK];
-        for file in &large {
-            if !self.job.go_on() {
-                return Ok(());
-            }
-            self.add_large(file, &mut buffer)?;
-        }
-        Ok(())
+        self.add_large(&large)
     }
 
     fn settle(&mut self, source: &Source, result: ZipResult<()>) -> Result<(), String> {
@@ -324,10 +345,7 @@ impl Writer<'_> {
     fn add_small(&mut self, files: &[Source]) -> Result<(), String> {
         let job = self.job;
         let next = AtomicUsize::new(0);
-        let threads = std::thread::available_parallelism()
-            .map_or(4, usize::from)
-            .min(MAX_THREADS)
-            .min(files.len());
+        let threads = threads(files.len());
         std::thread::scope(|scope| {
             // Bounded, so that finished files do not pile up in memory when the disk is slow.
             let (tx, rx) = crossbeam_channel::bounded(threads);
@@ -365,45 +383,6 @@ impl Writer<'_> {
             }
             Ok(())
         })
-    }
-
-    fn add_large(&mut self, file: &Source, buffer: &mut [u8]) -> Result<(), String> {
-        // Opened first: most failures happen here, before anything is written.
-        let opened = system::open(&file.path).and_then(|f| Ok((Details::of(&f)?, f)));
-        let (mut details, mut reader) = match opened {
-            Ok(opened) => opened,
-            Err(e) => {
-                self.job.advance(file.size, &file.name);
-                self.job.error(&file.path, e.to_string());
-                return Ok(());
-            }
-        };
-        let started = file
-            .options(&details)
-            .and_then(|options| self.zip.start_file(file.name.as_str(), options));
-        if let Err(e) = started {
-            return self.settle(file, Err(e));
-        }
-        let mut write_error = None;
-        let copied = copy(self.job, file, &mut reader, buffer, |chunk| {
-            self.zip.write_all(chunk).map_err(|e| {
-                write_error = Some(e.to_string());
-                e.to_string()
-            })
-        })
-        .and_then(|()| unchanged(&details, &reader));
-        if let Some(e) = write_error {
-            return Err(e);
-        }
-        if let Err(failure) = copied {
-            self.zip.abort_file().map_err(|e| message(&e))?;
-            if let Failure::Source(e) = failure {
-                self.job.error(&file.path, e);
-            }
-            return Ok(());
-        }
-        self.added += 1;
-        self.add_companion(file, details.companion())
     }
 }
 
@@ -451,7 +430,6 @@ fn prepare(job: &Job, file: &Source, buffer: &mut [u8]) -> Result<Prepared, Fail
 
 /// Better no file than one that is damaged without anybody knowing.
 fn unchanged(details: &Details, file: &File) -> Result<(), Failure> {
-    const CHANGED: &str = "The file was changed while it was being compressed. Close the program that uses it and try again.";
     match details.is_current(file) {
         Ok(true) => Ok(()),
         Ok(false) => Err(Failure::Source(CHANGED.into())),

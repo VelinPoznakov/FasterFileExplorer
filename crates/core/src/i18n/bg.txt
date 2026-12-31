@@ -2085,6 +2085,9 @@ tr: Това не е валидно име за архив
 msg: There is nothing to compress
 tr: Няма нищо за компресиране
 
+msg: The archive was not written correctly and has been removed. Try again.
+tr: Архивът не беше записан правилно и беше премахнат. Опитайте отново.
+
 msg: Skipped: links are not followed
 tr: Пропуснато: връзките не се следват
 
