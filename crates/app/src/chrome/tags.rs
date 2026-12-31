@@ -249,6 +249,9 @@ pub fn of_selection(app: &App) -> (TagSet, TagSet) {
     for path in app.pane().selected_paths() {
         let set = tags.of(&path);
         (all, any) = (all.and(set), any.or(set));
+        if all.is_empty() && any == TagSet::ALL {
+            break;
+        }
     }
     (all.and(any), any)
 }
