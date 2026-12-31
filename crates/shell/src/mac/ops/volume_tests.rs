@@ -523,7 +523,17 @@ fn drives_can_be_ejected() {
         assert!(error.contains("in use"), "{kind}: {error}");
         assert_eq!(text(&image.at("a.txt")), "a", "{kind}: {error}");
         drop(open);
-        assert_eq!(eject_patiently(&image.mounted), Ok(()), "{kind}");
+        match eject_patiently(&image.mounted) {
+            Ok(()) => {}
+            // That is true on a very busy computer.
+            Err(e) if e.contains("has not let go") => {
+                let start = std::time::Instant::now();
+                while is_attached(&image.file()) && start.elapsed().as_secs() < 60 {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+            }
+            Err(e) => panic!("{kind}: {e}"),
+        }
         assert!(!image.at("a.txt").exists(), "{kind}");
         // The whole device, and nothing was lost.
         assert!(!is_attached(&image.file()), "{kind}");

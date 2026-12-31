@@ -793,6 +793,11 @@ fn nothing_is_begun_without_enough_space() {
     let two = example();
     let mut plan = two.plan(MIRROR);
     plan.bytes = 1 << 60;
+    // On another volume: copies within an APFS volume take no space.
+    #[cfg(not(windows))]
+    {
+        plan.source = "/dev".into();
+    }
     let before = all(&two.right);
     let outcome = two.run(plan);
     assert_eq!(outcome.errors.len(), 1, "{outcome:?}");

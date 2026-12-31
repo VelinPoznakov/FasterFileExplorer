@@ -34,7 +34,8 @@ pub fn eject(root: &Path) -> Result<(), String> {
     eject_all(root)?;
     // With APFS, the system closes the volume and leaves the device alone, even if there is nothing else on it.
     let device = device.as_deref().unwrap_or(&disk);
-    for _ in 0..3 {
+    // A busy computer may need several seconds.
+    for _ in 0..7 {
         if is_gone(&disk) {
             return Ok(());
         }
