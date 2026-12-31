@@ -17,6 +17,8 @@ const BOX: f32 = 18.0;
 
 pub struct List {
     pub marks: Marks,
+    /// Folders are shown from here on.
+    root: PathBuf,
     /// Line that the keyboard works on.
     cursor: usize,
     /// The cursor has been moved with the keyboard.
@@ -26,9 +28,10 @@ pub struct List {
 }
 
 impl List {
-    pub fn new(marks: Marks) -> Self {
+    pub fn new(marks: Marks, root: PathBuf) -> Self {
         Self {
             marks,
+            root,
             cursor: 1,
             follow: false,
             offset: 0.0,
@@ -184,6 +187,10 @@ impl List {
         paint_box(ui, t, square, marked, enabled, mark.hovered());
         let name = file.path.file_name().unwrap_or_default().to_string_lossy();
         let folder = file.path.parent().unwrap_or(Path::new(""));
+        let below = match folder.strip_prefix(&self.root) {
+            Ok(below) if !below.as_os_str().is_empty() => below.display().to_string(),
+            _ => folder.display().to_string(),
+        };
         let folder = folder.display().to_string();
         let what = trf(
             "Delete {name} in {folder}",
@@ -212,7 +219,7 @@ impl List {
         let y = rect.center().y;
         widgets::line(ui, pos2(left, y), &name, body, t.text, name_width - 10.0);
         let room = date - left - name_width - 10.0;
-        let short = widgets::fitting_path(ui, &folder, &small, room);
+        let short = widgets::fitting_path(ui, &below, &small, room);
         let at = pos2(left + name_width, y);
         widgets::line(ui, at, &short, small.clone(), t.text_dim, room);
         let time = fx_shell::system::format_time(file.modified);
@@ -274,7 +281,7 @@ fn paint_box(ui: &Ui, t: &Theme, square: Rect, on: bool, enabled: bool, hovered:
         (true, _) => Stroke::NONE,
         (_, true) => Stroke::new(1.0, t.text),
         _ if enabled => Stroke::new(1.0, t.text_faint),
-        _ => Stroke::new(1.0, t.line),
+        _ => Stroke::new(1.0, t.text_faint.gamma_multiply(0.45)),
     };
     let fill = if on { t.accent } else { t.field };
     ui.painter().rect(

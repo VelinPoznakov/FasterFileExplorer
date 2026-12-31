@@ -18,8 +18,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, Ordering::
 
 /// Of larger files, this much of the beginning and of the end is read first.
 const SAMPLE: usize = 32 * 1024;
-/// Files up to this size are read as a whole at once.
-const WHOLE: usize = 2 * SAMPLE;
+/// Files up to this size are read as a whole at once: opening them again would take longer.
+const WHOLE: usize = 128 * 1024;
 /// Contents of small files that are kept in memory to compare others with them. What does not fit is read again.
 const KEPT: usize = 128 << 20;
 /// Fits into the cache of the processor together with its counterpart.
@@ -260,10 +260,10 @@ impl Comparer<'_> {
             fill(&open, &mut buffer[..len], 0)?;
             len
         } else {
-            let (head, tail) = buffer.split_at_mut(SAMPLE);
+            let (head, tail) = buffer[..2 * SAMPLE].split_at_mut(SAMPLE);
             fill(&open, head, 0)?;
             fill(&open, tail, stamp.size - SAMPLE as u64)?;
-            WHOLE
+            2 * SAMPLE
         };
         let file = Duplicate {
             path,

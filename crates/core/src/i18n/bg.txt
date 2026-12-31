@@ -734,8 +734,8 @@ en: {n} files stay where they are
 tr1: {n} файл остава на мястото си
 tr: {n} файла остават на местата си
 
-en: It has changed since it was compared.
-tr: Променен е, след като беше сравнен.
+en: It has changed since it was compared, or it is gone.
+tr: Променен е, след като беше сравнен, или вече го няма.
 
 en: The equal file that was to stay is gone or has changed.
 tr: Еднаквият файл, който трябваше да остане, липсва или е променен.

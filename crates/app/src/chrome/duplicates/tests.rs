@@ -286,6 +286,12 @@ fn a_place_has_to_be_chosen_on_the_start_page() {
 }
 
 #[test]
+fn sizes_to_choose_from() {
+    let all = SMALLEST.map(round_size);
+    assert_eq!(all, ["1 KB", "100 KB", "1 MB", "10 MB", "100 MB"]);
+}
+
+#[test]
 fn folders_of_the_system_are_refused() {
     let places = fx_shell::places::system_folders(Path::new(""));
     let progress = Progress::default();

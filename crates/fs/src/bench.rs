@@ -184,7 +184,7 @@ fn bench_archive() {
     }
 }
 
-/// 20,000 files with 1.6 GB, every fifth a copy of another one.
+/// 20,000 files with 2.3 GB, every fifth a copy of another one.
 #[test]
 #[ignore = "benchmark"]
 fn bench_duplicates() {

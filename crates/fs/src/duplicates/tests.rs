@@ -83,7 +83,7 @@ fn finds_equal_files_of_all_sizes() {
     let t = tempfile::tempdir().unwrap();
     let root = t.path();
     let sizes = [
-        1, 2, 100, 4096, 65_535, 65_536, 65_537, 131_072, 300_000, 1_000_000,
+        1, 2, 100, 4096, 65_536, 131_071, 131_072, 131_073, 300_000, 1_000_000,
     ];
     for (n, size) in sizes.into_iter().enumerate() {
         let content = noise(n as u64, size);
@@ -101,7 +101,7 @@ fn finds_equal_files_of_all_sizes() {
         assert_eq!((found.files, found.unreadable, found.changed), (30, 0, 0));
     }
     let large = Options {
-        min_size: 65_536,
+        min_size: 131_071,
         ..ALL
     };
     assert_eq!(find_with(root, &large).groups.len(), 5);
@@ -114,7 +114,7 @@ fn finds_equal_files_of_all_sizes() {
 fn one_byte_makes_a_difference_wherever_it_is() {
     let t = tempfile::tempdir().unwrap();
     let root = t.path();
-    for size in [10usize, 65_536, 70_000, 3 * CHUNK_AND_MORE] {
+    for size in [10usize, 131_072, 140_000, 3 * CHUNK_AND_MORE] {
         let content = noise(size as u64, size);
         let same = [
             put(root, &format!("{size}/0"), &content),
@@ -157,7 +157,7 @@ fn large_files_with_differences_in_the_middle() {
 fn many_copies() {
     let t = tempfile::tempdir().unwrap();
     let root = t.path();
-    let large = noise(1, 100_000);
+    let large = noise(1, 200_000);
     let mut other = large.clone();
     other[50_000] ^= 1;
     for n in 0..60 {
@@ -175,21 +175,21 @@ fn many_copies() {
         let expected: Vec<String> = (0..60).map(|n| format!("{start}{n:02}")).collect();
         assert_eq!(*kind, expected);
     }
-    assert_eq!(found.groups[0].spare(), 59 * 100_000);
+    assert_eq!(found.groups[0].spare(), 59 * 200_000);
 }
 
 #[test]
 fn names_of_the_same_file_are_no_duplicates() {
     let t = tempfile::tempdir().unwrap();
     let root = t.path();
-    for (dir, size) in [("small", 500), ("large", 100_000)] {
+    for (dir, size) in [("small", 500), ("large", 200_000)] {
         let content = noise(1, size);
         let one = put(root, &format!("{dir}/one"), &content);
         fs::hard_link(&one, root.join(dir).join("two")).unwrap();
     }
     assert!(find_with(root, &ALL).groups.is_empty());
 
-    for (dir, size) in [("small", 500), ("large", 100_000)] {
+    for (dir, size) in [("small", 500), ("large", 200_000)] {
         put(root, &format!("{dir}/x"), &noise(1, size));
     }
     let found = find_with(root, &ALL);
@@ -199,7 +199,7 @@ fn names_of_the_same_file_are_no_duplicates() {
     );
     let shared: Vec<bool> = found.groups[0].files.iter().map(|f| f.shared).collect();
     assert_eq!(shared, [true, false]);
-    assert_eq!(found.groups[0].spare(), 100_000);
+    assert_eq!(found.groups[0].spare(), 200_000);
 
     // Nothing can be freed if all of them have further names, wherever these are.
     let elsewhere = tempfile::tempdir_in(root.parent().unwrap()).unwrap();
@@ -309,7 +309,7 @@ fn files_in_use_are_counted() {
     use std::os::windows::fs::OpenOptionsExt;
     let t = tempfile::tempdir().unwrap();
     let root = t.path();
-    let content = noise(1, 100_000);
+    let content = noise(1, 200_000);
     for name in ["a", "b", "c"] {
         put(root, name, &content);
     }
@@ -343,7 +343,7 @@ fn find_with_errors(root: &Path) -> Found {
 fn changes_after_the_search_are_noticed() {
     let t = tempfile::tempdir().unwrap();
     let root = t.path();
-    let content = noise(1, 100_000);
+    let content = noise(1, 200_000);
     let prepare = |old: bool| {
         for name in ["a", "b", "c"] {
             let path = put(root, name, &content);

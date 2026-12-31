@@ -87,8 +87,8 @@ pub fn open(app: &App) -> Option<Box<dyn Tool>> {
 
 impl Tool for Duplicates {
     fn width(&self) -> f32 {
-        match self.page {
-            Page::Results(_) => 900.0,
+        match &self.page {
+            Page::Results(r) if matches!(r.step, Step::Choose | Step::Refused(_)) => 900.0,
             _ => 560.0,
         }
     }
@@ -129,6 +129,17 @@ fn search(root: &Path, cloud: &[PathBuf], mut options: Options, job: SearchJob) 
 struct SearchJob<'a> {
     cancel: &'a fx_core::CancelToken,
     progress: &'a Progress,
+}
+
+/// "1 KB" instead of "1.00 KB".
+fn round_size(bytes: u64) -> String {
+    let text = format::size(bytes);
+    let digits = text.find(|c: char| !c.is_ascii_digit());
+    let unit = text.rfind(' ');
+    match digits.zip(unit) {
+        Some((digits, unit)) => format!("{}{}", &text[..digits], &text[unit..]),
+        None => text,
+    }
 }
 
 impl Duplicates {
@@ -185,7 +196,7 @@ impl Duplicates {
                 let marks = Marks::new(std::mem::take(&mut found.groups));
                 self.go(Page::Results(Box::new(Results {
                     found,
-                    list: List::new(marks),
+                    list: List::new(marks, self.root.clone().unwrap_or_default()),
                     step: Step::Choose,
                     sent: 0,
                 })));
@@ -223,7 +234,7 @@ impl Duplicates {
         widgets::section(ui, t, tr("Smallest size"));
         ui.horizontal_wrapped(|ui| {
             for (n, size) in SMALLEST.into_iter().enumerate() {
-                widgets::radio(ui, t, &mut self.smallest, n, &format::size(size));
+                widgets::radio(ui, t, &mut self.smallest, n, &round_size(size));
             }
         });
         ui.add_space(4.0);
@@ -479,7 +490,7 @@ impl Results {
                 files,
                 "{n} file was looked at. Files smaller than {size} were left out.",
                 "{n} files were looked at. Files smaller than {size} were left out.",
-                &[("size", &format::size(smallest))],
+                &[("size", &round_size(smallest))],
             ),
         );
         let mut missed = Vec::new();
@@ -622,7 +633,9 @@ impl Results {
             .show_rows(ui, row, files.len(), |ui, range| {
                 for (path, why) in &files[range] {
                     let why = match why {
-                        Refusal::Changed => tr("It has changed since it was compared."),
+                        Refusal::Changed => {
+                            tr("It has changed since it was compared, or it is gone.")
+                        }
                         Refusal::NothingStays => {
                             tr("The equal file that was to stay is gone or has changed.")
                         }
