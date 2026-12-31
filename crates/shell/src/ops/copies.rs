@@ -23,30 +23,53 @@ const DENIED: &str = "Access was denied.";
 const NO_BIN: &str = "It does not fit into the Recycle Bin, or its drive has none.";
 const REFUSED: &str = "The item cannot be moved to the Recycle Bin.";
 const GONE: &str = "It is gone, but it has not arrived in the Recycle Bin.";
+const FOREVER: &str = "It was deleted for good instead of being moved to the Recycle Bin.";
 
-/// The only files that may go at the moment, asked again at the last possible moment. While nothing has been set, anything
-/// may go.
+#[cfg(test)]
+type Hook = Box<dyn Fn(&Path) + Send>;
+
+/// The only files that may go at the moment, each with the equal one that stays, asked again at the last possible moment.
+/// While nothing has been set, anything may go.
 #[derive(Default)]
-pub struct Expected(Mutex<Option<HashMap<PathBuf, Compared>>>);
+pub struct Expected {
+    files: Mutex<Option<HashMap<PathBuf, (Compared, Compared)>>>,
+    /// Called before each answer.
+    #[cfg(test)]
+    pub(super) hook: Mutex<Option<Hook>>,
+}
 
 impl Expected {
-    pub(super) fn set(&self, files: &[&Compared]) {
-        let files = files.iter().map(|f| (f.path.clone(), (*f).clone()));
-        *self.0.lock() = Some(files.collect());
+    /// Pairs of what goes and what stays.
+    pub(super) fn set(&self, files: &[(&Compared, &Compared)]) {
+        let copy = |(file, stays): &(&Compared, &Compared)| {
+            (file.path.clone(), ((*file).clone(), (*stays).clone()))
+        };
+        *self.files.lock() = Some(files.iter().map(copy).collect());
     }
     fn clear(&self) {
-        *self.0.lock() = None;
+        *self.files.lock() = None;
     }
     pub fn is_set(&self) -> bool {
-        self.0.lock().is_some()
+        self.files.lock().is_some()
     }
-    /// `None`: nobody knows which file it is.
-    pub fn allows(&self, path: Option<&Path>) -> bool {
-        match &*self.0.lock() {
-            None => true,
-            Some(files) => path
-                .and_then(|p| files.get(p))
-                .is_some_and(|f| look(&f.path).is_ok_and(|file| is_as_before(&file, f))),
+    /// Or why it has to stay. `None`: nobody knows which file it is.
+    pub fn allows(&self, path: Option<&Path>) -> Result<(), &'static str> {
+        #[cfg(test)]
+        if let (Some(hook), Some(path)) = (&*self.hook.lock(), path) {
+            hook(path);
+        }
+        let files = self.files.lock();
+        let Some(files) = &*files else {
+            return Ok(());
+        };
+        let (file, stays) = path.and_then(|p| files.get(p)).ok_or(CHANGED)?;
+        let is_there = |f: &Compared| look(&f.path).is_ok_and(|now| is_as_before(&now, f));
+        if !is_there(file) {
+            Err(CHANGED)
+        } else if !is_there(stays) {
+            Err(NOTHING_STAYS)
+        } else {
+            Ok(())
         }
     }
 }
@@ -67,7 +90,7 @@ impl Engine {
         while rest.peek().is_some() {
             let mut kept: Vec<Option<Kept>> = Vec::new();
             let mut group: Option<&EqualFiles> = None;
-            let mut round: Vec<&Compared> = Vec::new();
+            let mut round: Vec<(&Compared, &Compared)> = Vec::new();
             let (mut tried, mut bytes) = (0, 0);
             while let Some((of, file)) = rest.next_if(|(_, f)| {
                 tried == 0 || tried < ROUND_FILES && bytes + f.size <= ROUND_BYTES
@@ -84,12 +107,14 @@ impl Engine {
                 let limit = *limits.entry(folder).or_insert_with(|| limit_of(folder));
                 let checked = match kept.last_mut() {
                     _ if limit.is_some_and(|l| file.size >= l) => Err(NO_BIN),
-                    Some(Some(kept)) => self.compare_again(file, kept, &mut buffers),
+                    Some(Some(kept)) => self
+                        .compare_again(file, kept, &mut buffers)
+                        .map(|()| kept.1),
                     _ => Err(NOTHING_STAYS),
                 };
                 match checked {
-                    Ok(()) if self.shared.cancelled() => return,
-                    Ok(()) => round.push(file),
+                    Ok(_) if self.shared.cancelled() => return,
+                    Ok(stays) => round.push((file, stays)),
                     Err(why) => self.shared.error(&file.path, why),
                 }
                 tried += 1;
@@ -98,7 +123,7 @@ impl Engine {
             }
             if !round.is_empty() {
                 self.shared.expected.set(&round);
-                self.recycle_round(round.iter().map(|f| f.path.clone()).collect());
+                self.recycle_round(round.iter().map(|(f, _)| f.path.clone()).collect());
                 self.shared.expected.clear();
             }
             drop(kept);
@@ -147,7 +172,12 @@ impl Engine {
                 | OpRecord::DeletedForever { path: original } => Some(original.clone()),
                 _ => None,
             }));
-            records.into_iter().for_each(|r| self.shared.record(r));
+            for record in records {
+                if let OpRecord::DeletedForever { path } = &record {
+                    self.shared.error(path, FOREVER);
+                }
+                self.shared.record(record);
+            }
             let before = left.len();
             left.retain(|path| !dealt_with.contains(path));
             let stuck = left.len() == before;
@@ -158,9 +188,8 @@ impl Engine {
                 if gone {
                     self.shared.error(path, GONE);
                 } else if stuck && !self.shared.cancelled() {
-                    let fine = self.shared.expected.allows(Some(path));
-                    self.shared
-                        .error(path, if fine { REFUSED } else { CHANGED });
+                    let why = self.shared.expected.allows(Some(path)).err();
+                    self.shared.error(path, why.unwrap_or(REFUSED));
                 }
                 !gone && !stuck
             });

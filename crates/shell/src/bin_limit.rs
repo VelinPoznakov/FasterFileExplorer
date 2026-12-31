@@ -45,6 +45,17 @@ pub fn bin_limit(_: &Path) -> Option<u64> {
     None
 }
 
+/// Size of the drive with this folder, in bytes. WORKER.
+#[cfg(windows)]
+pub fn drive_size(path: &Path) -> Option<u64> {
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let mut total = 0;
+    // SAFETY: valid string, and a live local.
+    unsafe { GetDiskFreeSpaceExW(&crate::util::verbatim(path), None, Some(&mut total), None) }
+        .ok()?;
+    Some(total)
+}
+
 /// `volume`: `\\?\Volume{guid}\`.
 #[cfg(windows)]
 fn key_of(volume: &str) -> Option<String> {
@@ -84,5 +95,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let inside = t.path().join("a folder that does not exist");
         assert_eq!(bin_limit(t.path()), bin_limit(&inside));
+        assert!(drive_size(t.path()).unwrap() > 0);
+        assert_eq!(drive_size(&inside), None);
     }
 }

@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 const REFUSED: &str = "The item cannot be moved to the Recycle Bin.";
 const GONE: &str = "It is gone, but it has not arrived in the Recycle Bin.";
+const FOREVER: &str = "It was deleted for good instead of being moved to the Recycle Bin.";
 
 /// What the engine calls instead of recycling. Items get into trouble that is named at the beginning of their names.
 pub(super) fn recycle(shared: &Shared, paths: &[PathBuf], bin: &Path) {
@@ -32,7 +33,14 @@ pub(super) fn recycle(shared: &Shared, paths: &[PathBuf], bin: &Path) {
             assert!(fs::remove_file(&kept).is_err());
             assert!(fs::rename(&kept, path.with_file_name("other")).is_err());
         }
-        if !shared.expected.allows(Some(path)) || name.starts_with("refused") {
+        // Windows prevents this, see "guarded".
+        #[cfg(not(windows))]
+        if name.starts_with("rewrite") {
+            fs::write(path.with_file_name("kept"), "another").unwrap();
+        } else if name.starts_with("remove") {
+            fs::remove_file(path.with_file_name("kept")).unwrap();
+        }
+        if shared.expected.allows(Some(path)).is_err() || name.starts_with("refused") {
             if name.starts_with("refused") {
                 shared.error(path, REFUSED);
             }
@@ -41,6 +49,11 @@ pub(super) fn recycle(shared: &Shared, paths: &[PathBuf], bin: &Path) {
         }
         if name.starts_with("vanish") {
             fs::remove_file(path).unwrap();
+            continue;
+        }
+        if name.starts_with("forever") {
+            fs::remove_file(path).unwrap();
+            shared.record(OpRecord::DeletedForever { path: path.clone() });
             continue;
         }
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -314,7 +327,8 @@ fn windows_is_stopped_at_the_last_moment() {
     assert_eq!(ask(0, &item_a), Err(COPYENGINE_E_RECYCLE_BIN_NOT_FOUND));
     assert_eq!(ask(to_bin, &item_a), Ok(()));
 
-    shared.expected.set(&[&a]);
+    let kept = t.file("kept", b"content");
+    shared.expected.set(&[(&a, &kept)]);
     assert_eq!(ask(to_bin, &item_a), Ok(()));
     assert_eq!(shared.error_count(), 0);
     // Not one of those that are to go.
@@ -330,6 +344,130 @@ fn windows_is_stopped_at_the_last_moment() {
         .map(|e| (&e.path, e.message.as_str()))
         .collect();
     assert_eq!(errors, [(&b.path, CHANGED), (&a.path, CHANGED)]);
+}
+
+/// During a pause, which may last for hours, the file is changed.
+#[cfg(windows)]
+#[test]
+fn a_change_during_a_pause_is_noticed() {
+    use windows::Win32::UI::Shell::{
+        COPYENGINE_E_PATH_NOT_FOUND_SRC, TSF_DELETE_RECYCLE_IF_POSSIBLE,
+    };
+    let t = Test::new();
+    let [a, kept] = ["a", "kept"].map(|n| t.file(n, b"content"));
+    let _com = Apartment::ole();
+    let item = Items::default().get(&a.path).unwrap();
+    let control = Arc::new(fx_core::ops::OpControl::default());
+    let shared = Arc::new(Shared::new(Arc::default(), control.clone(), quiet()));
+    shared.begin(Job::new([(a.path.as_path(), &item)], None));
+    shared.expected.set(&[(&a, &kept)]);
+    control.set_paused(true);
+    let path = a.path.clone();
+    let other = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        fs::write(path, b"CONTENT").unwrap();
+        control.set_paused(false);
+    });
+    let sink: IFileOperationProgressSink = sink::Sink::new(shared.clone()).into();
+    // SAFETY: a live item; the sink only looks at it.
+    let answer = unsafe { sink.PreDeleteItem(TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32, &item) };
+    other.join().unwrap();
+    let code = answer.map_err(|e| e.code());
+    assert_eq!(code, Err(COPYENGINE_E_PATH_NOT_FOUND_SRC));
+}
+
+#[test]
+fn the_one_that_stays_is_looked_at_again_as_well() {
+    let t = Test::new();
+    let [a, b, kept] = ["a", "b", "kept"].map(|n| t.file(n, b"content"));
+    let expected = copies::Expected::default();
+    assert_eq!(expected.allows(Some(&b.path)), Ok(()));
+    expected.set(&[(&a, &kept)]);
+    assert_eq!(expected.allows(Some(&a.path)), Ok(()));
+    assert_eq!(expected.allows(Some(&b.path)), Err(CHANGED));
+    assert_eq!(expected.allows(None), Err(CHANGED));
+    t.file("kept", b"CONTENT");
+    assert_eq!(expected.allows(Some(&a.path)), Err(NOTHING_STAYS));
+    fs::remove_file(&kept.path).unwrap();
+    assert_eq!(expected.allows(Some(&a.path)), Err(NOTHING_STAYS));
+    // The same content under the same name, but it is another file.
+    t.file("other", b"content");
+    fs::rename(t.dir.join("other"), &kept.path).unwrap();
+    assert_eq!(expected.allows(Some(&a.path)), Err(NOTHING_STAYS));
+    t.file("a", b"CONTENT");
+    assert_eq!(expected.allows(Some(&a.path)), Err(CHANGED));
+}
+
+#[cfg(not(windows))]
+#[test]
+fn copies_stay_if_the_last_one_is_lost_at_the_last_moment() {
+    for trouble in ["rewrite", "remove"] {
+        let t = Test::new();
+        let (went, stayed) = t.run(vec![t.group(&["a", trouble, "b"])]);
+        assert_eq!(went, ["a"]);
+        assert_eq!(stayed, because(&[trouble, "b"], NOTHING_STAYS));
+        assert!(t.has(trouble) && t.has("b"));
+    }
+}
+
+#[test]
+fn what_was_deleted_for_good_is_reported() {
+    let t = Test::new();
+    let outcome = t.outcome(vec![t.group(&["a", "forever", "b"])]);
+    let forever = t.dir.join("forever");
+    let errors: Vec<_> = (outcome.errors.iter())
+        .map(|e| (&e.path, e.message.as_str()))
+        .collect();
+    assert_eq!(errors, [(&forever, FOREVER)]);
+    // Undo has to know that it cannot bring this one back.
+    let gone = OpRecord::DeletedForever { path: forever };
+    assert!(outcome.records.len() == 3 && outcome.records.contains(&gone));
+}
+
+/// With Windows' engine: one of three is changed at the last moment.
+#[cfg(windows)]
+#[test]
+#[ignore = "uses the user's Recycle Bin"]
+fn the_real_recycle_bin() {
+    super::tests::allow_windows();
+    let t = Test::new();
+    let group = t.group(&["a", "b", "c"]);
+    let shared = Arc::new(Shared::new(Arc::default(), Arc::default(), quiet()));
+    *shared.expected.hook.lock() = Some(Box::new(|path| {
+        if path.ends_with("b") {
+            fs::write(path, "CONTENT").unwrap();
+        }
+    }));
+    let request = OpRequest::RecycleCopies(vec![group]);
+    let outcome = outcome_of(&shared, || {
+        Engine::new(shared.clone(), 0, false).run(request);
+    });
+    let left = ["a", "b", "c", "kept"].map(|n| t.has(n));
+    let went = outcome.records.iter().filter_map(|r| match r {
+        OpRecord::Recycled { original, physical } => Some((physical.clone(), original.clone())),
+        _ => None,
+    });
+    let back = super::tests::run(OpRequest::Restore {
+        items: went.collect(),
+    });
+    // Whatever has gone wrong, nothing of this may stay in there.
+    let rest = super::tests::bin_items_of(&t.dir);
+    let rescue = (rest.iter().enumerate()).map(|(i, p)| (p.clone(), t.dir.join(format!("r{i}"))));
+    super::tests::run(OpRequest::Restore {
+        items: rescue.collect(),
+    });
+    assert!(rest.is_empty(), "{outcome:?} {back:?}");
+    assert_eq!(left, [false, true, false, true], "{outcome:?}");
+    let errors: Vec<_> = (outcome.errors.iter())
+        .map(|e| (&e.path, e.message.as_str()))
+        .collect();
+    assert_eq!(errors, [(&t.dir.join("b"), CHANGED)]);
+    assert!(!outcome.aborted && back.errors.is_empty(), "{back:?}");
+    let text = |n: &str| fs::read_to_string(t.dir.join(n)).unwrap();
+    assert_eq!(
+        ["a", "b", "c", "kept"].map(text),
+        ["content", "CONTENT", "content", "content"]
+    );
 }
 
 #[test]

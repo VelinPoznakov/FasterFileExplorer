@@ -1,5 +1,5 @@
 //! Feedback from the copy engine: progress, cancel, pause and what happened to each item.
-use super::copies::{self, Expected};
+use super::copies::Expected;
 use super::names::{exact, key, leaf};
 use super::sync::CHANGED;
 use crate::places::attributes;
@@ -287,11 +287,13 @@ impl Shared {
         }
         let path = item.and_then(item_path);
         let requested = path.as_ref().and_then(|p| self.state.lock().requested(p));
-        let fine = self.expected.allows(requested.as_deref());
-        if !fine {
-            self.error(&requested.or(path).unwrap_or_default(), copies::CHANGED);
+        match self.expected.allows(requested.as_deref()) {
+            Ok(()) => true,
+            Err(why) => {
+                self.error(&requested.or(path).unwrap_or_default(), why);
+                false
+            }
         }
-        fine
     }
 
     /// Has the user decide about collisions. `None` = cancelled.
@@ -652,10 +654,13 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         {
             return Err(COPYENGINE_E_RECYCLE_BIN_NOT_FOUND.into());
         }
-        if !self.shared.is_expected(item.as_ref()) {
+        let file = item.cloned();
+        // Waits as long as the operation is paused.
+        self.shared.before(item, None, &PCWSTR::null())?;
+        if !self.shared.is_expected(file.as_ref()) {
             return Err(COPYENGINE_E_PATH_NOT_FOUND_SRC.into());
         }
-        self.shared.before(item, None, &PCWSTR::null())
+        Ok(())
     }
     fn PostDeleteItem(
         &self,
