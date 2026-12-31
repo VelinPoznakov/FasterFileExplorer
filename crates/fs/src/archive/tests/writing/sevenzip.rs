@@ -783,13 +783,21 @@ fn an_archive_that_cannot_be_read_any_more() {
     ] {
         let t = tempfile::tempdir().unwrap();
         let archive = saved(&t, &by_library(&[method.into()], &[&files, &files[1..]]));
-        // From here on the directory is known.
-        list(&archive, "").unwrap();
-        let file = File::open(&archive).unwrap();
-        file.lock().unwrap();
-        let locked = File::open(&archive).unwrap().read(&mut [0]).unwrap_err();
-        let out = extract(&archive, &t.path().join("dest"), None);
-        file.unlock().unwrap();
+        let mut attempts = 0;
+        let (out, locked) = loop {
+            // From here on the directory is known.
+            list(&archive, "").unwrap();
+            let file = File::open(&archive).unwrap();
+            file.lock().unwrap();
+            let locked = File::open(&archive).unwrap().read(&mut [0]).unwrap_err();
+            let out = extract(&archive, &t.path().join("dest"), None);
+            file.unlock().unwrap();
+            // Unless the archives of tests that run at the same time have taken its place.
+            attempts += 1;
+            if messages(&out).len() > 1 || attempts == 50 {
+                break (out, locked);
+            }
+        };
         let locked = locked.to_string();
         let expected = ["a", "b", "b", "c", "c"].map(|n| (n.to_owned(), locked.as_str()));
         assert_eq!(messages(&out), expected, "{method:?}");
