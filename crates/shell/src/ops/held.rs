@@ -16,6 +16,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
+use windows::Wdk::Storage::FileSystem::{
+    FILE_RENAME_INFORMATION, FileRenameInformation, NtSetInformationFile,
+};
 use windows::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_INVALID_FUNCTION, ERROR_INVALID_LEVEL, ERROR_INVALID_PARAMETER,
     ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION,
@@ -33,6 +36,7 @@ use windows::Win32::Storage::FileSystem::{
     GetFileInformationByHandleEx, GetFinalPathNameByHandleW, READ_CONTROL,
     SetFileInformationByHandle, WRITE_DAC,
 };
+use windows::Win32::System::IO::IO_STATUS_BLOCK;
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_SYNCHRONIZE, WaitForSingleObject,
@@ -687,6 +691,29 @@ fn rename(file: &File, to: &Path, replace: bool) -> windows::core::Result<()> {
             FileRenameInfo
         };
         SetFileInformationByHandle(handle(file), class, info.cast(), size as u32)
+    }
+}
+
+/// Another name in the same folder for an open item, if that name is free. With the name alone, the system does not have to
+/// look for the folder and open it, and nothing but the name can change. Any trouble is only reported as false.
+pub fn rename_here(item: &File, name: &OsStr) -> bool {
+    let name: Vec<u16> = name.encode_wide().collect();
+    let size = std::mem::offset_of!(FILE_RENAME_INFORMATION, FileName) + name.len() * 2;
+    let size = size.max(size_of::<FILE_RENAME_INFORMATION>());
+    let mut buf = vec![0u64; size.div_ceil(8)];
+    let mut status = IO_STATUS_BLOCK::default();
+    // SAFETY: the zeroed, aligned buffer is large enough for the structure with the whole name, and it says so. Zero means
+    // that nothing is replaced and that there is no other folder.
+    unsafe {
+        let info = buf.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
+        (*info).FileNameLength = (name.len() * 2) as u32;
+        std::ptr::copy_nonoverlapping(
+            name.as_ptr(),
+            (&raw mut (*info).FileName).cast(),
+            name.len(),
+        );
+        let class = FileRenameInformation;
+        NtSetInformationFile(handle(item), &mut status, info.cast(), size as u32, class).is_ok()
     }
 }
 
