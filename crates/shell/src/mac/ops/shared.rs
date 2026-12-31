@@ -1,8 +1,9 @@
 //! What a running operation has in common with the UI: progress, pause, questions, and what happened to each item.
 use fx_core::ops::{
-    Conflict, OpControl, OpError, OpOutcome, OpProgress, OpRecord, Resolution, Wake,
+    Conflict, OpControl, OpError, OpOutcome, OpProgress, OpRecord, Replace, Resolution, Wake,
 };
 use parking_lot::Mutex;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,6 +14,18 @@ pub struct Shared {
     control: Arc<OpControl>,
     wake: Wake,
     state: Mutex<State>,
+    /// By the place where they are.
+    agreed: Mutex<HashMap<PathBuf, Replace>>,
+    whole: Mutex<Option<Whole>>,
+}
+
+/// Progress of several copies together.
+#[derive(Default)]
+struct Whole {
+    total: u64,
+    /// When the current one began.
+    before: u64,
+    reached: u64,
 }
 
 struct State {
@@ -31,6 +44,8 @@ impl Shared {
             control,
             wake,
             state: Mutex::new(state),
+            agreed: Mutex::default(),
+            whole: Mutex::default(),
         }
     }
 
@@ -46,6 +61,11 @@ impl Shared {
             path: path.to_owned(),
             message: message.to_owned(),
         });
+    }
+    /// Items for which an error has been reported.
+    pub fn failed(&self) -> HashSet<PathBuf> {
+        let errors = &self.state.lock().out.errors;
+        errors.iter().map(|e| e.path.clone()).collect()
     }
     pub fn error_count(&self) -> usize {
         self.state.lock().out.errors.len()
@@ -91,17 +111,65 @@ impl Shared {
 
     /// Has the user decide about collisions. `None` = cancelled.
     pub fn ask(&self, conflicts: Vec<Conflict>) -> Option<Vec<Resolution>> {
-        let answers = self.control.ask(conflicts, &self.wake);
+        let agreed = std::mem::take(&mut *self.agreed.lock());
+        let is_agreed: Vec<bool> = conflicts.iter().map(|c| c.is_agreed(&agreed)).collect();
+        *self.agreed.lock() = agreed;
+        let mut open = is_agreed.iter();
+        let conflicts = conflicts
+            .into_iter()
+            .filter(|_| open.next() == Some(&false));
+        let answers = self.control.ask(conflicts.collect(), &self.wake);
+        let answers = answers.map(|given| {
+            let mut given = given.into_iter();
+            let answer = |agreed: bool| match agreed {
+                true => Resolution::Replace,
+                false => given.next().unwrap_or(Resolution::Skip),
+            };
+            is_agreed.into_iter().map(answer).collect()
+        });
         if answers.is_none() {
             self.state.lock().out.aborted = true;
         }
         answers
     }
 
+    /// These files may be replaced without another question, as long as nothing has changed.
+    pub fn agree(&self, files: &[Replace]) {
+        let place = |r: &Replace| Some((r.dest_dir.join(r.source.path.file_name()?), r.clone()));
+        self.agreed.lock().extend(files.iter().filter_map(place));
+    }
+
+    /// Several copies follow that are to look like a single one.
+    pub fn begin_whole(&self, bytes: u64) {
+        *self.whole.lock() = Some(Whole {
+            total: bytes,
+            ..Whole::default()
+        });
+    }
+    pub fn next_part(&self) {
+        if let Some(whole) = &mut *self.whole.lock() {
+            whole.before = whole.reached;
+        }
+    }
+    pub fn end_whole(&self) {
+        *self.whole.lock() = None;
+    }
+
     pub fn show(&self, current: Option<&OsStr>, done: u64, total: u64, in_bytes: bool) {
         {
             let mut progress = self.progress.lock();
-            (progress.done, progress.total, progress.in_bytes) = (done.min(total), total, in_bytes);
+            match &mut *self.whole.lock() {
+                Some(whole) if in_bytes => {
+                    whole.reached = whole.before + done.min(total);
+                    let all = whole.total.max(whole.before + total);
+                    (progress.done, progress.total, progress.in_bytes) = (whole.reached, all, true);
+                }
+                Some(_) => {}
+                None => {
+                    (progress.done, progress.total, progress.in_bytes) =
+                        (done.min(total), total, in_bytes);
+                }
+            }
             if let Some(name) = current {
                 progress.current = name.to_string_lossy().into_owned();
             }
@@ -116,7 +184,12 @@ impl Shared {
     pub fn advance(&self, done: u64) {
         {
             let mut progress = self.progress.lock();
-            progress.done = done.min(progress.total);
+            let mut whole = self.whole.lock();
+            let before = whole.as_ref().map_or(0, |w| w.before);
+            progress.done = (before + done).min(progress.total);
+            if let Some(whole) = &mut *whole {
+                whole.reached = progress.done;
+            }
         }
         self.notify();
     }

@@ -11,6 +11,8 @@ mod guard;
 mod names;
 mod removing;
 mod shared;
+#[path = "../ops/sync.rs"]
+mod sync;
 mod transfer;
 mod trash;
 mod tree;
@@ -19,6 +21,9 @@ mod tree;
 mod model_tests;
 #[cfg(test)]
 mod safety_tests;
+#[cfg(test)]
+#[path = "../ops/sync_tests.rs"]
+mod sync_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -73,6 +78,9 @@ struct Knobs {
     /// deleted or moved: should the refusal fail, it would happen.
     #[cfg(test)]
     vital: Option<PathBuf>,
+    /// Stands for the Trash.
+    #[cfg(test)]
+    bin: Option<PathBuf>,
 }
 
 /// Called at the moments below with the name of the item. An error number makes the step fail.
@@ -236,6 +244,7 @@ impl Engine {
             }
             OpRequest::Restore { items } => self.restore(&items),
             OpRequest::MoveExact { pairs } => self.move_exact(&pairs),
+            OpRequest::Sync(plan) => self.sync(*plan),
             // The system keeps the Trash from programs, so nobody could say what would be lost.
             OpRequest::EmptyRecycleBin => self.shared.error(
                 Path::new(""),
@@ -631,7 +640,16 @@ impl Engine {
         !self.knobs.other_volume && item.facts.device == dest.facts.device
     }
 
+    /// What cannot go to the Trash stays: the system deletes nothing for good.
+    fn recycle(&self, paths: &[PathBuf]) {
+        self.delete(paths, false);
+    }
+
     fn delete(&self, paths: &[PathBuf], permanent: bool) {
+        #[cfg(test)]
+        if let Some(bin) = self.knobs.bin.as_ref().filter(|_| !permanent) {
+            return sync_tests::recycle(&self.shared, paths, bin);
+        }
         let mut items = self.select(paths, true, WHOLE_DRIVE);
         items.retain(|item| match self.refusal(item) {
             Some(refusal) => {

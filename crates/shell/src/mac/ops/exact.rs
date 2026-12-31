@@ -145,6 +145,17 @@ impl Engine {
         }
     }
 
+    /// Undoes recycling at once, also when the operation has been cancelled. Failures are reported.
+    pub(super) fn undo_recycling(&self, physical: &Path, original: &Path) -> bool {
+        match self.relocate(physical, original) {
+            Ok(to) => to.is_some(),
+            Err(e) => {
+                self.shared.error(original, &e.text());
+                false
+            }
+        }
+    }
+
     /// Moves an item to an unoccupied path, recreating the folder if necessary. Never overwrites; changing only the case
     /// of a name works. Returns the final path, or `None` when what happened has been reported already.
     fn relocate(&self, from: &Path, to: &Path) -> Result<Option<PathBuf>> {

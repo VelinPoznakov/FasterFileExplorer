@@ -1,6 +1,7 @@
 //! File-operation requests and results shared by the engines (`fx_shell::ops`, `fx_fs::archive`) and the UI.
 use crossbeam_channel::Receiver;
 use parking_lot::{Condvar, Mutex};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -61,6 +62,63 @@ pub enum OpRequest {
     },
     /// Run in order; stops at the first aborted step.
     Batch(Vec<OpRequest>),
+    /// Makes a folder more like another one it has been compared with.
+    Sync(Box<SyncPlan>),
+}
+
+/// Everything was agreed to by the user as it was when the folders were compared. What has changed since is not touched, or
+/// only after another question.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SyncPlan {
+    /// To be created before anything else, outermost first. They may exist by now.
+    pub folders: Vec<PathBuf>,
+    /// Folders, and what is to be copied into each because it is missing there.
+    pub copies: Vec<(PathBuf, Vec<PathBuf>)>,
+    pub replace: Vec<Replace>,
+    /// Moved to the Recycle Bin, and only if everything else has worked.
+    pub recycle: Vec<Surplus>,
+    /// Files that are replaced go to the Recycle Bin. Otherwise they are lost, as after any other copying: for drives that
+    /// have none.
+    pub keep_old: bool,
+    /// Of all files that are copied.
+    pub bytes: u64,
+}
+
+/// A file as it was when it was looked at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Seen {
+    pub path: PathBuf,
+    pub size: u64,
+    /// FILETIME ticks.
+    pub modified: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Replace {
+    pub source: Seen,
+    /// In `dest_dir`, maybe with other upper and lower case letters.
+    pub target: Seen,
+    pub dest_dir: PathBuf,
+}
+
+/// Something that is only in the folder that is changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Surplus {
+    pub path: PathBuf,
+    pub is_folder: bool,
+    pub contents: Contents,
+    /// Where nothing was found in the other folder.
+    pub missing: PathBuf,
+}
+
+/// What a folder contains, itself included, or a single file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Contents {
+    pub files: u64,
+    pub folders: u64,
+    pub bytes: u64,
+    /// Latest change of a file, FILETIME ticks.
+    pub newest: u64,
 }
 
 /// What actually happened, item by item; the input for undo.
@@ -145,6 +203,17 @@ pub struct Conflict {
 impl Conflict {
     pub fn can_replace(&self) -> bool {
         !self.source.is_dir && !self.target.is_dir
+    }
+
+    /// Whether this is what the user has agreed to, and nothing has changed since.
+    pub fn is_agreed(&self, agreed: &HashMap<PathBuf, Replace>) -> bool {
+        let is = |side: &ConflictSide, seen: &Seen| {
+            (side.size, side.modified) == (seen.size, seen.modified)
+        };
+        self.can_replace()
+            && agreed
+                .get(&self.target.path)
+                .is_some_and(|r| is(&self.source, &r.source) && is(&self.target, &r.target))
     }
 }
 
