@@ -221,6 +221,27 @@ fn a_click_on_the_map_goes_in_and_up_leads_out() {
 }
 
 #[test]
+fn a_file_deep_on_the_map_is_named_when_selected() {
+    let dir = temp();
+    let film = dir.path().join("videos/film.mp4");
+    let mut ui = scanned(dir.path(), USUAL);
+    let map = map(&ui);
+    // In the block of "videos", below its name.
+    click_at(&mut ui, map.min + vec2(30.0, 40.0), PointerButton::Primary);
+    ui.event(Event::PointerMoved(Pos2::new(1.0, 1.0)));
+    ui.run_steps(3);
+    assert_eq!(rows(&ui).len(), 3, "still the same folder");
+    assert!(has(&ui, "film.mp4: 400 KB, 40% of"));
+    click(&mut ui, RECYCLE);
+    assert!(has(&ui, "\"film.mp4\""), "the question names it");
+    click(&mut ui, RECYCLE);
+    wait(&mut ui, "the smaller sum", |ui| {
+        has(ui, "videos: 200 KB, 33%")
+    });
+    assert!(!film.exists());
+}
+
+#[test]
 fn everything_works_with_the_keyboard() {
     let dir = temp();
     let mut ui = scanned(dir.path(), USUAL);

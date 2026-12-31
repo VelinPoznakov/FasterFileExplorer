@@ -286,7 +286,10 @@ impl DriveMap {
         let (text, color) = match (hovered, &self.problem) {
             (Some(text), _) => (text, t.text),
             (None, Some(problem)) => (problem.clone(), t.danger),
-            (None, None) => (self.summary(), t.text_dim),
+            (None, None) => match self.deeper_selection() {
+                Some(text) => (text, t.text),
+                None => (self.summary(), t.text_dim),
+            },
         };
         let font = widgets::body(ui);
         widgets::line(ui, rect.left_center(), &text, font, color, rect.width());
@@ -313,6 +316,21 @@ impl DriveMap {
         );
         let at = area.center() - galley.size() / 2.0;
         ui.painter().with_clip_rect(area).galley(at, galley, color);
+    }
+
+    /// Something selected on the map that is not in the list, because it is in a folder further down.
+    fn deeper_selection(&self) -> Option<String> {
+        let usage = self.usage.as_ref()?;
+        let item = self.view.selected?;
+        let hidden = usage.parent(item) != Some(self.view.folder);
+        hidden.then(|| {
+            describe(
+                usage,
+                &name(usage, item),
+                usage.bytes(item),
+                self.view.folder,
+            )
+        })
     }
 
     fn summary(&self) -> String {
@@ -608,7 +626,11 @@ impl DriveMap {
         }
         let mut about = describe(usage, &name, bytes, self.view.folder);
         widgets::describe_selected(&resp, Role::ListBoxOption, on, &about);
-        self.menu(&resp, t, item, wishes);
+        // By the selection, not by the place: with new sizes something else may be in this row.
+        let clicked = resp.secondary_clicked().then_some(item);
+        if let Some(item) = clicked.or(self.view.selected) {
+            self.menu(&resp, t, item, wishes);
+        }
         if let Item::Folder(id) = item {
             let total = usage.total(id);
             about = format!(
