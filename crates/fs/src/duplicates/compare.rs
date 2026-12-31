@@ -594,8 +594,8 @@ fn has_equal(classes: &[Class]) -> bool {
 /// Puts everything into the class of the first one that is the `same`. `None` stays `None`.
 fn classes_of<T>(items: &[Option<T>], same: impl Fn(usize, usize) -> bool) -> Vec<Class> {
     let mut classes: Vec<Class> = Vec::with_capacity(items.len());
-    for n in 0..items.len() {
-        let class = items[n].as_ref().map(|_| {
+    for (n, item) in items.iter().enumerate() {
+        let class = item.as_ref().map(|_| {
             let earlier = (0..n).find(|&first| classes[first] == Some(first) && same(first, n));
             earlier.unwrap_or(n)
         });
