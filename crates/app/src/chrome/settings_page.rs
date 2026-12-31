@@ -116,6 +116,7 @@ pub(super) fn show(ui: &mut Ui, app: &mut App, t: &Theme, fresh: bool) -> After 
                 app.settings.folder_view_order.clear();
             }
             // Each of these belongs to its own module.
+            super::content_folders::settings_section(ui, app, t);
             super::updates::settings_section(ui, app, t);
             if cfg!(windows) {
                 super::explorer_entry::settings_section(ui, app, t);

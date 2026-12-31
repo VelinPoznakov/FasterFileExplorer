@@ -10,6 +10,7 @@ mod bulk;
 mod combos;
 mod compare;
 mod conflicts;
+mod content_folders;
 mod dialogs;
 mod drive_map;
 mod duplicates;
