@@ -187,7 +187,8 @@ impl Run<'_> {
                     }
                 },
             };
-            let mut done = 0;
+            // `taking` is still set afterwards if the library or our own code panicked while it had the item.
+            let (mut done, mut taking) = (0, None);
             let result = blocks.unpack(*block, source, &mut |item, content| {
                 let Some(w) = wanted.get(done) else {
                     return false;
@@ -197,14 +198,23 @@ impl Run<'_> {
                     return worker.skip(content, next);
                 }
                 done += 1;
+                taking = Some(*w);
                 created.extend(worker.take(dirs, w.file, content, to_writers));
+                taking = None;
                 self.job.go_on() && done < wanted.len()
             });
-            if self.job.go_on() && done < wanted.len() {
-                let reason = match result {
+            let disk_error = source.error.take();
+            if !self.job.go_on() {
+                break;
+            }
+            if let Some(w) = taking {
+                self.not_read(&[w], disk_error.as_deref().unwrap_or("The item is damaged"));
+            }
+            if done < wanted.len() {
+                let reason = disk_error.unwrap_or_else(|| match result {
                     Err(e) if e != DAMAGED => e,
                     _ => "The archive is damaged, and the item cannot be reached".into(),
-                };
+                });
                 self.not_read(&wanted[done..], &reason);
             }
         }

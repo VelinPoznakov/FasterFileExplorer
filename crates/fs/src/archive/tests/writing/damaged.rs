@@ -88,6 +88,46 @@ fn damaged_archives_do_no_harm() {
     do_no_harm(&good, |_, _| {});
 }
 
+/// Every file that was planned is there or has an error.
+fn nothing_is_missing(zip: &Path, dest: &Path, outcome: &OpOutcome, seed: usize) {
+    let failed = |path: &Path| outcome.errors.iter().any(|e| e.path == path);
+    let only_a_notice = |message: &str| message.contains("several items of the same name");
+    let gave_up =
+        |e: &fx_core::ops::OpError| e.path == dest || e.path == zip && !only_a_notice(&e.message);
+    if outcome.errors.iter().any(gave_up) {
+        return;
+    }
+    let index = index::open(zip).unwrap();
+    let in_any_order = matches!(index.content, index::Content::Zip(_));
+    let plan = plan::plan(
+        &index.items,
+        None,
+        Default::default(),
+        in_any_order,
+        &|| false,
+    );
+    let there = |path: &Path| crate::list::stat(path).is_ok();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for dir in &plan.dirs {
+        let parent = dir.parent.map_or(dest, |p| &dirs[p]);
+        let path = parent.join(&dir.name);
+        assert!(
+            there(&path) || !there(parent) || failed(&zip.join(extract::shown(&dir.name))),
+            "seed {seed}: {path:?} is missing"
+        );
+        dirs.push(path);
+    }
+    for file in &plan.files {
+        let parent = file.parent.map_or(dest, |p| &dirs[p]);
+        let path = parent.join(&file.name);
+        let name = &index.items[file.item].name;
+        assert!(
+            there(&path) || !there(parent) || failed(&zip.join(extract::shown(name))),
+            "seed {seed}: {path:?} is missing"
+        );
+    }
+}
+
 /// `FX_ROUNDS` = how many files, `FX_SEED` = where to begin. `finish` gets the damaged archives and something random.
 pub(super) fn do_no_harm(good: &[Vec<u8>], finish: impl Fn(&mut Vec<u8>, usize)) {
     let number = |name: &str, usual: usize| {
@@ -136,6 +176,7 @@ pub(super) fn do_no_harm(good: &[Vec<u8>], finish: impl Fn(&mut Vec<u8>, usize))
             assert!(there.is_ok(), "seed {seed}: {path:?} is not there");
         }
         assert_eq!(fs::read(&zip).unwrap(), data, "seed {seed}");
+        nothing_is_missing(&zip, &dest, &outcome, seed);
     }
     println!("slowest: {slowest:?}; something came out of {opened}");
 }

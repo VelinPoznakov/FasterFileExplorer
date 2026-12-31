@@ -20,11 +20,12 @@ const MAX_MEMORY: u64 = (2 << 30) + (64 << 20);
 const SHARED_MEMORY: u64 = 1 << 30;
 
 pub(super) const DAMAGED: &str = "The archive is damaged";
-const TOO_MUCH_MEMORY: &str = "Unpacking the archive would need too much memory";
+pub(super) const TOO_MUCH_MEMORY: &str = "Unpacking the archive would need too much memory";
 
 pub(super) struct Blocks {
     archive: Archive,
-    /// By item. They are checked here and not by the library, for which one wrong item is the end of its block.
+    /// By item. They are checked here and not by the library, for which one wrong item is the end of its block. An archive
+    /// need not have them for all items. Such items are extracted as well; then only their size is checked.
     checksums: Vec<Option<u32>>,
 }
 
@@ -197,7 +198,12 @@ pub(super) struct Content<'a> {
 
 impl Read for Content<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let len = match self.inner.read(buf) {
+        let result = self.inner.read(buf);
+        #[cfg(test)]
+        if !matches!(result, Ok(1..)) && matches!(self.checksum, Some((_, tests::PANIC))) {
+            panic!("asked for by a test");
+        }
+        let len = match result {
             Ok(len) => len,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(e),
             Err(e) => {
@@ -278,6 +284,8 @@ pub(super) struct Source<'a> {
     buffers: Vec<Buffer>,
     /// Asked before the disk is read.
     go_on: &'a dyn Fn() -> bool,
+    /// Why the disk could not be read. What the library makes of it can look like damage.
+    pub error: Option<String>,
 }
 
 #[derive(Default)]
@@ -296,7 +304,17 @@ impl<'a> Source<'a> {
             at: 0,
             buffers: Vec::new(),
             go_on,
+            error: None,
         }
+    }
+
+    fn load(&mut self, buffer: &mut Buffer) -> io::Result<()> {
+        buffer.data.clear();
+        buffer.start = self.at;
+        self.file.seek(SeekFrom::Start(self.at))?;
+        let mut part = self.file.by_ref().take(Self::LEN);
+        part.read_to_end(&mut buffer.data)?;
+        Ok(())
     }
 }
 
@@ -317,13 +335,10 @@ impl Read for Source<'_> {
                     Self::BUFFERS => self.buffers.pop().unwrap_or_default(),
                     _ => Buffer::default(),
                 };
-                buffer.data.clear();
-                buffer.start = at;
-                self.file.seek(SeekFrom::Start(at))?;
-                self.file
-                    .by_ref()
-                    .take(Self::LEN)
-                    .read_to_end(&mut buffer.data)?;
+                if let Err(e) = self.load(&mut buffer) {
+                    self.error = Some(e.to_string());
+                    return Err(e);
+                }
                 self.buffers.insert(0, buffer);
             }
         }
@@ -351,9 +366,12 @@ impl Seek for Source<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::io::Write;
+
+    /// With this checksum, reading an item to its end panics.
+    pub const PANIC: u32 = 0x5041_4E49;
 
     #[test]
     fn source_reads_like_a_file() {

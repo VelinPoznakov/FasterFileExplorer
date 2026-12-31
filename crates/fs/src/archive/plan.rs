@@ -1,5 +1,5 @@
 //! Decides, before anything is written, which item of an archive goes where. Nothing in here touches the disk.
-use super::index::{Item, MAX_DEPTH, SEPARATORS, normalize};
+use super::index::{Budget, Item, MAX_DEPTH, SEPARATORS, normalize};
 #[cfg(target_os = "macos")]
 use fx_core::rename::NameError;
 use fx_core::rename::unique_name;
@@ -12,6 +12,8 @@ pub(super) struct Dir {
     /// Index into `Plan::dirs`; `None` = the destination folder. Parents come before their children.
     pub parent: Option<usize>,
     pub name: String,
+    /// Of the whole path within the destination.
+    path_len: usize,
     /// The archive item it was made from, unless it is only implied by its content.
     pub item: Option<usize>,
 }
@@ -29,6 +31,8 @@ pub(super) struct Plan {
     /// (name in the archive, message)
     pub errors: Vec<(String, String)>,
     pub bytes: u64,
+    /// The plan is not complete, as it would need too much memory.
+    pub too_large: bool,
     /// Items of the archive that hold the attributes of another one: that one -> this one.
     #[cfg(target_os = "macos")]
     pub companions: HashMap<usize, usize>,
@@ -118,6 +122,7 @@ pub(super) fn plan(
         attached: HashSet::new(),
         used: existing.into_iter().map(|n| (None, n)).collect(),
         dirs: HashMap::new(),
+        budget: Budget::default(),
         cancelled,
     };
     #[cfg(target_os = "macos")]
@@ -127,7 +132,7 @@ pub(super) fn plan(
     match wanted {
         None => {
             for (i, item) in items.iter().enumerate() {
-                if cancelled() {
+                if planner.stopped() {
                     break;
                 }
                 if !planner.is_attached(i, item) {
@@ -195,10 +200,15 @@ struct Planner<'a> {
     used: HashSet<(Option<usize>, String)>,
     /// Folded archive name -> output folder. The first part keeps the wanted entries apart from each other.
     dirs: HashMap<(usize, Option<usize>, String), usize>,
+    budget: Budget,
     cancelled: &'a dyn Fn() -> bool,
 }
 
 impl Planner<'_> {
+    fn stopped(&self) -> bool {
+        self.plan.too_large || (self.cancelled)()
+    }
+
     /// Whether the item is not a file of its own but becomes part of another one.
     #[cfg(target_os = "macos")]
     fn is_attached(&self, index: usize, item: &Item) -> bool {
@@ -237,7 +247,7 @@ impl Planner<'_> {
             let as_files = path.starts_with("__MACOSX") || path[skip..].starts_with("._");
             let mut found = false;
             for &i in itself.chain(content) {
-                if (self.cancelled)() {
+                if self.stopped() {
                     return;
                 }
                 found = true;
@@ -300,9 +310,12 @@ impl Planner<'_> {
             return dir;
         }
         let name = self.free_name(parent, name, true);
+        let path_len = parent.map_or(0, |p| self.plan.dirs[p].path_len + 1) + name.len();
+        self.plan.too_large |= !self.budget.take(path_len);
         self.plan.dirs.push(Dir {
             parent,
             name,
+            path_len,
             item: None,
         });
         let dir = self.plan.dirs.len() - 1;
