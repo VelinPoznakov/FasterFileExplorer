@@ -178,12 +178,13 @@ pub fn flush_open(path: &Path) -> std::result::Result<File, Trouble> {
     Ok(result?)
 }
 
-/// Makes the system drop what it has of the file in memory, if possible: whoever reads it next gets what is on the drive.
-pub fn forget(path: &Path) {
-    // Only what has been written can be dropped.
-    let _ = flush(path);
-    // Opening it past the cache does the rest, unless another program has it open as well.
+/// Has the data written, and makes the system drop what it has of the file in memory, if possible: whoever reads it next
+/// gets what is on the drive.
+pub fn forget(path: &Path) -> Step {
+    flush(path)?;
+    // Opening it past the cache does that, unless another program has it open as well.
     let _ = open(path, GENERIC_READ.0, FILE_FLAG_NO_BUFFERING.0);
+    Ok(())
 }
 
 /// Same for a folder and the names in it. Some drives cannot do that, and FAT only claims to have done it.
@@ -780,6 +781,8 @@ pub struct Volume {
     pub max_file: u64,
     /// Number of files to work on at the same time.
     pub threads: usize,
+    /// See `is_fast`.
+    pub fast: bool,
     /// Nothing else should be written at the same time as a larger file.
     pub one_by_one: bool,
     /// Has new names and all other changes of that kind on the disk in the order in which they were made.
@@ -794,6 +797,7 @@ impl Volume {
             streams: true,
             max_file: u64::MAX,
             threads: threads(folder),
+            fast: is_fast(folder),
             one_by_one: one_by_one(folder),
             in_order: false,
         };
@@ -846,6 +850,7 @@ pub fn uses_our_clock(folder: &Path) -> bool {
 /// Working on many files at once only helps where reading and writing at several places costs nothing. Measured with small
 /// files on NVMe and 16 logical processors: twelve threads instead of six delete in three quarters of the time and copy 5 %
 /// faster, although the virus scanner takes most of the processor then. More than that gained nothing, or took longer.
+/// Other drives, external ones among them, may be slower than they say.
 pub fn threads(path: &Path) -> usize {
     let Some(volume) = root_of(path) else {
         return 2;
@@ -854,7 +859,12 @@ pub fn threads(path: &Path) -> usize {
     if unsafe { GetDriveTypeW(&volume) } != DRIVE_FIXED || seek_penalty(&volume) {
         return 2;
     }
-    std::thread::available_parallelism().map_or(4, |n| (n.get() * 3 / 4).clamp(2, 12))
+    let processors = std::thread::available_parallelism().map_or(8, usize::from);
+    if is_fast(path) {
+        (processors * 3 / 4).clamp(2, 12)
+    } else {
+        (processors / 2).clamp(2, 6)
+    }
 }
 
 /// USB sticks and memory cards become much slower when they have to change between a large file and others, and mechanical

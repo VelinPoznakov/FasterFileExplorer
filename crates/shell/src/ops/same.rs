@@ -16,29 +16,30 @@ const PIECE: u64 = 1 << 20;
 #[cfg(test)]
 pub static COMPARED: parking_lot::Mutex<Vec<PathBuf>> = parking_lot::Mutex::new(Vec::new());
 
-/// Copies in this folder come back from the drive with a wrong bit.
+/// What is to happen to copies in this folder, or to their originals, before they are compared.
 #[cfg(test)]
-pub static BAD_DRIVE: parking_lot::Mutex<Option<PathBuf>> = parking_lot::Mutex::new(None);
+pub type Spoiling = fn(copy: &Path, original: &Path);
+#[cfg(test)]
+pub static SPOILING: parking_lot::Mutex<Vec<(PathBuf, Spoiling)>> =
+    parking_lot::Mutex::new(Vec::new());
 
 #[cfg(test)]
-pub fn spoil(copy: &Path) {
-    let is_bad = |dir: &PathBuf| crate::util::plain(copy).starts_with(dir);
-    if BAD_DRIVE.lock().as_ref().is_some_and(is_bad) {
-        let mut data = std::fs::read(copy).unwrap();
-        if let Some(last) = data.last_mut() {
-            *last ^= 1;
-        }
-        std::fs::write(copy, data).unwrap();
+pub fn spoil(copy: &Path, original: &Path) {
+    let plain = crate::util::plain(copy);
+    let all = SPOILING.lock().clone();
+    for (_, how) in all.iter().filter(|(dir, _)| plain.starts_with(dir)) {
+        how(copy, original);
     }
 }
 
-/// Whether `copy` has all the contents of `original`. What has been compared is added to the progress. The caller sees to it that nobody writes to the original.
-/// `streams`: also those besides the main one.
+/// Whether `copy` has all the contents of `original`. The caller sees to it that nobody writes to the original.
+/// `streams`: also those besides the main one. What has been compared is added to the progress and to `counted`.
 pub fn has_contents_of(
     copy: &Path,
     original: &Path,
     streams: bool,
     crew: &Crew,
+    counted: &mut u64,
 ) -> Result<bool, Trouble> {
     #[cfg(test)]
     COMPARED.lock().push(crate::util::plain(original));
@@ -51,7 +52,7 @@ pub fn has_contents_of(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             other => other?,
         };
-        if !are_equal(open(original, &stream)?, there, crew)? {
+        if !are_equal(open(original, &stream)?, there, crew, counted)? {
             return Ok(false);
         }
     }
@@ -67,7 +68,7 @@ fn open(path: &Path, stream: &OsStr) -> std::io::Result<File> {
         .open(PathBuf::from(name))
 }
 
-fn are_equal(a: File, b: File, crew: &Crew) -> Result<bool, Trouble> {
+fn are_equal(a: File, b: File, crew: &Crew, counted: &mut u64) -> Result<bool, Trouble> {
     let len = a.metadata()?.len();
     if b.metadata()?.len() != len {
         return Ok(false);
@@ -84,6 +85,7 @@ fn are_equal(a: File, b: File, crew: &Crew) -> Result<bool, Trouble> {
             return Ok(false);
         }
         crew.add(n as u64);
+        *counted += n as u64;
         if n < size {
             return Ok(true);
         }
@@ -117,7 +119,7 @@ mod tests {
         let shared = Shared::new(Arc::default(), Arc::default(), quiet());
         let crew = Crew::new(&shared, 0, false);
         let (a, b) = (d.join("a"), d.join("b"));
-        let is_copy = || has_contents_of(&b, &a, true, &crew);
+        let is_copy = || has_contents_of(&b, &a, true, &crew, &mut 0);
         let piece = PIECE as usize;
         for len in [0, 1, piece - 1, piece, piece + 1, 2 * piece + 5] {
             let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();

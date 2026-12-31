@@ -1,7 +1,7 @@
 //! Comparing every copy with its original.
-use super::fidelity::{set_attrs, set_times};
-use super::same::BAD_DRIVE;
-use super::tests::{PATIENCE, STREAMS, copy, missing, mv, names, quiet, read, temp, write};
+use super::fidelity::{set_attrs, set_times, tool};
+use super::same::{SPOILING, Spoiling};
+use super::tests::{PATIENCE, RIGHTS, STREAMS, copy, missing, mv, names, quiet, read, temp, write};
 use super::*;
 use fx_core::entry::ATTR_READONLY;
 use fx_core::ops::Resolution;
@@ -67,19 +67,55 @@ fn good_copies_pass() {
     }
 }
 
+/// Does something to every copy in `dir`, or to its original, before the two are compared.
+struct Spoiled(PathBuf);
+
+impl Spoiled {
+    fn new(dir: &Path, how: Spoiling) -> Self {
+        SPOILING.lock().push((dir.into(), how));
+        Self(dir.into())
+    }
+}
+impl Drop for Spoiled {
+    fn drop(&mut self) {
+        SPOILING.lock().retain(|(dir, _)| *dir != self.0);
+    }
+}
+
+/// As if the drive had stored something else.
+fn wrong_bit(copy: &Path, _: &Path) {
+    let attrs = crate::places::attributes(copy).unwrap();
+    set_attrs(copy, 0);
+    let mut data = fs::read(copy).unwrap();
+    *data.last_mut().unwrap() ^= 1;
+    fs::write(copy, data).unwrap();
+    set_attrs(copy, attrs);
+}
+
+fn somebody_writes(copy: &Path, original: &Path) {
+    // Nobody should come across a copy that is not known to be good.
+    assert_ne!(copy.file_name(), original.file_name());
+    let mut data = fs::read(original).unwrap();
+    data.extend(b"more");
+    fs::write(original, data).unwrap();
+}
+
 #[test]
 fn bad_copies_are_removed_and_originals_stay() {
     let (_t, d) = temp();
     let into = d.join("into");
-    *BAD_DRIVE.lock() = Some(into.clone());
+    let _spoiled = Spoiled::new(&into, wrong_bit);
     let small = write(&d.join("small"), "small");
     let medium = d.join("medium");
     fs::write(&medium, vec![7; 2 << 20]).unwrap();
+    let fixed = write(&d.join("read-only"), "fixed");
+    set_attrs(&fixed, ATTR_READONLY);
     let replacing = write(&d.join("replacing"), "new");
     for request in [copy, mv] {
         write(&into.join("replacing"), "old");
-        let (out, _) = checked(request(&[&small, &medium, &replacing], &into, false));
-        assert_eq!(out.errors.len(), 3, "{out:?}");
+        let sources: [&Path; 4] = [&small, &medium, &fixed, &replacing];
+        let (out, _) = checked(request(&sources, &into, false));
+        assert_eq!(out.errors.len(), 4, "{out:?}");
         assert!(
             out.errors
                 .iter()
@@ -92,7 +128,63 @@ fn bad_copies_are_removed_and_originals_stay() {
             (read(&small), read(&replacing)),
             ("small".into(), "new".into())
         );
-        assert!(medium.exists());
+        assert!(medium.exists() && fixed.exists());
     }
-    *BAD_DRIVE.lock() = None;
+    set_attrs(&fixed, 0);
+}
+
+#[test]
+fn a_file_that_somebody_writes_to_is_no_bad_copy() {
+    let (_t, d) = temp();
+    let into = d.join("into");
+    fs::create_dir(&into).unwrap();
+    let _spoiled = Spoiled::new(&into, somebody_writes);
+    let log = write(&d.join("log"), "text");
+    let (out, progress) = checked(copy(&[&log], &into, false));
+    assert_eq!(out.errors.len(), 1, "{out:?}");
+    assert!(out.errors[0].message.contains("was changed"), "{out:?}");
+    assert_eq!(out.records.len(), 1, "{out:?}");
+    assert_eq!((progress.done, progress.total), (8, 8));
+    assert_eq!(
+        (read(into.join("log")), read(&log)),
+        ("text".into(), "textmore".into())
+    );
+    // An original only goes when there is a copy known to be good.
+    fs::remove_file(into.join("log")).unwrap();
+    let (out, _) = checked(mv(&[&log], &into, false));
+    assert_eq!((out.errors.len(), out.records.len()), (1, 0), "{out:?}");
+    assert!(names(&into).is_empty());
+    assert_eq!(read(&log), "textmoremore");
+}
+
+/// Folders in which we may create files, but neither delete them nor change that.
+#[test]
+fn a_bad_copy_that_has_to_stay_is_not_said_to_be_gone() {
+    if missing(RIGHTS) {
+        return;
+    }
+    let (_t, d) = temp();
+    let into = d.join("into");
+    fs::create_dir(&into).unwrap();
+    let rules = ["/deny", "*S-1-1-0:(OI)(CI)(DE,DC,WDAC)"];
+    let path = into.to_str().unwrap();
+    assert!(tool("icacls", &[path, rules[0], rules[1]]));
+    let file = write(&d.join("file"), "text");
+    let (good, _) = checked(copy(&[&file], &into, false));
+    let spoiled = Spoiled::new(&into, wrong_bit);
+    let other = write(&d.join("other"), "text");
+    let (bad, _) = checked(copy(&[&other], &into, false));
+    drop(spoiled);
+    let found = names(&into);
+    assert!(tool("icacls", &[path, "/reset", "/T"]));
+    assert!(good.errors.is_empty(), "{good:?}");
+    assert_eq!(read(into.join("file")), "text");
+    assert_eq!(bad.errors.len(), 1, "{bad:?}");
+    let is_gone = !found.contains(&"other".to_owned());
+    assert_eq!(
+        bad.errors[0].message.contains("was removed"),
+        is_gone,
+        "{bad:?}"
+    );
+    assert_eq!(found.len(), if is_gone { 1 } else { 2 }, "{found:?}");
 }
