@@ -21,3 +21,12 @@ tr: macOS не можа да стартира нова нишка.
 
 msg: Windows needs this folder. It cannot be deleted or moved.
 tr: Тази папка е нужна на macOS. Тя не може да се изтрие или премести.
+
+en: Map network drive
+tr: Свързване със сървър
+
+en: Map network drive...
+tr: Свързване със сървър...
+
+en: Nothing found. Network discovery may be switched off. You can type \\server\share in the address bar.
+tr: На Mac приложението не търси компютри само. Свържете се със сървър чрез адреса му.

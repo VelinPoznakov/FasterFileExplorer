@@ -152,6 +152,9 @@ fn changed_by(request: &OpRequest) -> Vec<&Path> {
             }
             OpRequest::Compress { zip, .. } => out.push(zip),
             OpRequest::Batch(steps) => steps.iter().for_each(|s| collect(s, out)),
+            OpRequest::EmptyTrash { items, .. } => {
+                out.extend(items.iter().map(|i| i.path.as_path()));
+            }
             OpRequest::EmptyRecycleBin => {}
         }
     }

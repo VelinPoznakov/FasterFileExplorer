@@ -206,7 +206,10 @@ fn run(request: OpRequest, bin: &Path, out: &mut OpOutcome) {
             }
         }
         OpRequest::Batch(steps) => steps.into_iter().for_each(|s| run(s, bin, out)),
-        OpRequest::EmptyRecycleBin | OpRequest::Compress { .. } | OpRequest::Extract { .. } => {
+        OpRequest::EmptyRecycleBin
+        | OpRequest::EmptyTrash { .. }
+        | OpRequest::Compress { .. }
+        | OpRequest::Extract { .. } => {
             note(Path::new(""), Err(io::ErrorKind::Unsupported.into()));
         }
     }

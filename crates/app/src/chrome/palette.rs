@@ -164,7 +164,7 @@ fn commands(app: &App) -> Vec<Command> {
         Action::OpenSelectionNewTab,
     );
     add(
-        cfg!(windows) && c.disk && c.items == 1,
+        c.disk && c.items == 1,
         Icon::OpenWith,
         msg("Open with..."),
         "",
@@ -295,7 +295,7 @@ fn commands(app: &App) -> Vec<Command> {
         Action::RestoreAll,
     );
     add(
-        app.chrome.places.bin.0 > 0,
+        app.chrome.places.bin_may_be_full(),
         Icon::Delete,
         msg("Empty Recycle Bin"),
         "",
@@ -517,7 +517,7 @@ fn commands(app: &App) -> Vec<Command> {
         add(true, Icon::Color, label, "", Action::SetTheme(theme));
     }
     add(
-        cfg!(windows),
+        true,
         Icon::MapDrive,
         msg("Map network drive"),
         "",

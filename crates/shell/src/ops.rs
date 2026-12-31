@@ -32,6 +32,8 @@ mod tests;
 #[cfg(test)]
 mod transfer_tests;
 
+pub use crate::types::Trash;
+
 use crate::places::{attributes, info_file, recycle_bin_info};
 use crate::util::{
     Apartment, Items, Pidl, disk_path, hwnd, literal, message, plain, pump_pending, shell_path,
@@ -72,6 +74,11 @@ use windows::core::{HSTRING, Interface, PCWSTR};
 const NOT_FOUND: &str = "This item could not be found. It may have been moved, renamed or deleted.";
 const EXISTS: &str = "There is already an item with this name in this location.";
 const INTO_ITSELF: &str = "The destination folder is inside the folder being copied or moved.";
+
+/// Only macOS needs it: Windows tells what is in the Recycle Bin (`places::recycle_bin_info`) and empties it.
+pub fn list_trash(_: &fx_core::CancelToken) -> Result<Trash, String> {
+    Err("Only macOS has a Trash.".into())
+}
 
 /// Run a file operation on its own thread. Name collisions are put to the UI through `OpControl::ask`, all at once and
 /// before anything is changed; `hwnd` is only the owner of the few dialogs Windows itself may show (administrator
@@ -228,6 +235,9 @@ impl Engine {
             OpRequest::Restore { items } => self.restore(&items),
             OpRequest::MoveExact { pairs } => self.move_exact(&pairs),
             OpRequest::EmptyRecycleBin => self.empty_recycle_bin(),
+            OpRequest::EmptyTrash { .. } => {
+                self.shared.error(Path::new(""), "Only macOS has a Trash.");
+            }
             OpRequest::Compress { zip, .. } | OpRequest::Extract { zip, .. } => {
                 self.shared
                     .error(&zip, "Archives are not handled by this engine.");

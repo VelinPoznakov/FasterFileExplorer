@@ -270,6 +270,7 @@ impl Transfer<'_> {
                 device: from.facts.device,
                 skip_attribute_files: dir.volume().is_ok_and(|v| !v.attributes),
                 refuse,
+                seen: None,
             };
             scan.tree(&dir, &mut item, &from.path)?;
         }

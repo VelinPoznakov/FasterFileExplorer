@@ -113,13 +113,15 @@ impl Remembered {
         let drive = |d: &Value| {
             let text = |key: &str| d.get(key)?.as_str();
             let kind = text("kind")?;
+            let kind = KINDS.iter().find(|(_, name)| *name == kind)?.0;
             Some(Drive {
                 root: text("root")?.into(),
                 name: text("name")?.to_owned(),
-                kind: KINDS.iter().find(|(_, name)| *name == kind)?.0,
+                kind,
                 file_system: text("fs")?.to_owned(),
                 total: d.get("total")?.as_u64()?,
                 free: d.get("free")?.as_u64()?,
+                ejectable: matches!(kind, DriveKind::Removable | DriveKind::Optical),
             })
         };
         let bin = |n: usize| v.get("bin")?.get(n)?.as_u64();
@@ -196,6 +198,7 @@ mod tests {
             file_system: "NTFS".into(),
             total: 1000,
             free,
+            ejectable: false,
         };
         Remembered {
             known: vec![Place {
@@ -241,6 +244,7 @@ mod tests {
         let usb = Drive {
             root: "Q:\\".into(),
             kind: DriveKind::Removable,
+            ejectable: true,
             ..r.drives[0].clone()
         };
         r.drives.push(usb);

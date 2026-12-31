@@ -272,6 +272,7 @@ pub fn drives() -> Vec<Drive> {
             file_system: String::new(),
             total: 0,
             free: 0,
+            ejectable: matches!(kind, DriveKind::Removable | DriveKind::Optical),
         };
         out.push(drive.clone());
         let flag = 1u32 << bit;

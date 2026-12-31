@@ -717,6 +717,13 @@ fn failure(v: &mut View, ui: &mut Ui, rect: Rect, text: &str) {
     ui.scope_builder(notice_area(rect, "failure"), |ui| {
         ui.vertical_centered(|ui| {
             notice(v, ui, icon, Some(title), text);
+            // Only on macOS, which keeps it from other programs.
+            if *v.pane.location() == Location::RecycleBin
+                && !cfg!(windows)
+                && chrome::plain_button(ui, tr("Open in the Finder"))
+            {
+                v.actions.push(chrome::trash_in_finder());
+            }
             if chrome::plain_button(ui, tr("Try again")) {
                 sync::start_load(ui.ctx(), v.settings, v.pane);
             }
