@@ -2,6 +2,7 @@
 //! `isize` so callers need no `windows` types.
 //! Threading: functions marked UI-THREAD must run on the thread owning the window; everything else is thread-safe and
 //! handles its own COM apartment.
+pub mod bin_limit;
 #[cfg(windows)]
 pub mod clipboard;
 #[cfg(windows)]
