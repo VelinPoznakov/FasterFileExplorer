@@ -709,6 +709,7 @@ fn bench_content_index() {
     let root = std::env::var_os("FX_BENCH_DIR").map(PathBuf::from);
     let root = root.unwrap_or_else(|| std::env::home_dir().unwrap().join(".cargo/registry/src"));
     let tmp = tempfile::tempdir().unwrap();
+    choose(tmp.path(), None, std::slice::from_ref(&root));
     let store = Fixture::store(tmp.path(), &root);
     let f = Fixture {
         _tmp: tmp,
