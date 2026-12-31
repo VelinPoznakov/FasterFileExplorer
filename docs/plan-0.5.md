@@ -42,7 +42,7 @@ The tests never touch the real Recycle Bin or Trash, real network drives or USB 
 
 ## 4. Known limits
 
-- Folder comparison: after a change of the time zone, FAT drives make files look changed. How full the Recycle Bin already is, is not considered.
+- Folder comparison: after a change of the time zone, FAT drives make files look changed.
 - macOS has no index of names yet; it needs another source of changes (FSEvents).
 - `https://anna:123/secret@server` is accepted: a password that begins with a number and a slash looks like a port and a folder.
 - Website, privacy page and pictures do not know the new functions yet.

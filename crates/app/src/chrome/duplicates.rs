@@ -16,8 +16,6 @@ use fx_core::i18n::{tr, tr_msg, trf, trn};
 use fx_core::location::{is_same_or_inside, same_path};
 use fx_core::ops::{EqualFiles, OpError, OpOutcome, OpRecord};
 use fx_fs::duplicates::{self as engine, Found, Options, Progress};
-#[cfg(not(test))]
-use fx_shell::bin_limit::bin_limit;
 use fx_shell::places::{DriveKind, real_path, system_folders};
 use list::List;
 use marks::{Keep, Marks};
@@ -174,27 +172,17 @@ fn by_all_names(mut folders: Vec<PathBuf>, root: &Path, real: &Path) -> Vec<Path
     folders
 }
 
-/// How much this tool may move to the Recycle Bin until the program ends: half of what it holds, as there is something in it
-/// already, and Windows deletes the oldest items for good to make room. `None`: any amount. 0: there is no Recycle Bin.
+/// How much may go to the Recycle Bin. `None`: any amount. 0: there is no Recycle Bin.
+#[cfg(not(test))]
 fn bin_room(root: &Path) -> Option<u64> {
-    #[cfg(windows)]
-    let unknown = || Some(unknown_room(fx_shell::bin_limit::drive_size(root)));
-    #[cfg(not(windows))]
-    let unknown = || None;
-    bin_limit(root).map_or_else(unknown, |holds| Some(holds.div_ceil(2)))
-}
-
-#[cfg(windows)]
-fn unknown_room(drive: Option<u64>) -> u64 {
-    const MOST: u64 = 5 << 30;
-    drive.map_or(MOST, |size| (size / 50).min(MOST))
+    fx_shell::bin_limit::room(root)
 }
 
 /// The one of a test is described by a file.
 #[cfg(test)]
-fn bin_limit(root: &Path) -> Option<u64> {
+fn bin_room(root: &Path) -> Option<u64> {
     let text = std::fs::read_to_string(root.join("bin-limit")).ok()?;
-    text.parse().ok()
+    text.parse().ok().map(|holds: u64| holds.div_ceil(2))
 }
 
 struct SearchJob<'a> {

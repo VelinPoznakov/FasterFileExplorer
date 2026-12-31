@@ -108,15 +108,28 @@ impl Test {
     fn wait(&mut self, label: &str) {
         let start = Instant::now();
         while self.ui.query_all_by_label_contains(label).next().is_none() {
-            assert!(start.elapsed().as_secs() < 20, "no \"{label}\"");
+            if start.elapsed().as_secs() >= 20 {
+                let all = self.ui.query_all_by_label_contains("");
+                let shown: Vec<_> = all.filter_map(|n| n.accesskit_node().label()).collect();
+                panic!("no \"{label}\" in {shown:?}");
+            }
             std::thread::sleep(Duration::from_millis(5));
             self.ui.run_steps(2);
         }
         // The dialog moves into the middle once its new size is known.
         self.ui.run_steps(4);
     }
+    /// The button moves when the drives appear, and then a click misses it.
+    fn begin(&mut self) {
+        let mut tries = 0;
+        while tries == 0 || self.ui.query_by_label("Include hidden items").is_some() {
+            assert!(tries < 20, "the search does not begin");
+            self.click(SEARCH);
+            tries += 1;
+        }
+    }
     fn search(&mut self) {
-        self.click(SEARCH);
+        self.begin();
         self.wait("looked at");
     }
     fn mark(&self, name: &str) -> String {
@@ -389,11 +402,11 @@ fn waits_until_no_other_operation_is_running() {
         t.ui.run_steps(3);
     };
     other(&mut t);
-    t.click(SEARCH);
+    t.begin();
     t.wait("Waiting for another operation");
     t.press(Key::Escape);
     t.wait("Where to look");
-    t.click(SEARCH);
+    t.begin();
     t.wait("Waiting for another operation");
     t.end(0, Some(OpOutcome::default()));
     t.wait("looked at");
@@ -454,15 +467,6 @@ fn no_more_than_the_recycle_bin_takes() {
     t.wait("Select fewer");
 }
 
-#[cfg(windows)]
-#[test]
-fn room_in_a_recycle_bin_of_unknown_size() {
-    const GB: u64 = 1 << 30;
-    assert_eq!(unknown_room(Some(100 * GB)), 2 * GB);
-    assert_eq!(unknown_room(Some(1000 * GB)), 5 * GB);
-    assert_eq!(unknown_room(None), 5 * GB);
-}
-
 #[test]
 fn works_with_the_keyboard_and_comes_back_after_a_look() {
     let mut t = window(&FILES);
@@ -501,10 +505,10 @@ fn works_with_the_keyboard_and_comes_back_after_a_look() {
 #[test]
 fn nothing_found_and_cancelled() {
     let mut t = window(&[("a", "x", 1), ("b", "y", 1)]);
-    t.click(SEARCH);
+    t.begin();
     t.wait("No duplicate files found");
     t.click("New search");
-    t.click(SEARCH);
+    t.begin();
     // Escape stops the search at any moment.
     t.press(Key::Escape);
     assert!(!t.is_open());
