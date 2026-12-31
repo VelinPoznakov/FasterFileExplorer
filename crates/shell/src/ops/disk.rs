@@ -165,6 +165,10 @@ pub fn flush(path: &Path) -> Step {
 
 /// Same, and the file stays open, so that it can be done once more later, whatever may be allowed by then.
 pub fn flush_open(path: &Path) -> std::result::Result<File, Trouble> {
+    Ok(try_flush(path)??)
+}
+
+fn try_flush(path: &Path) -> std::result::Result<std::io::Result<File>, Trouble> {
     let attrs = attributes(path).unwrap_or_default();
     let read_only = attrs & ATTR_READONLY != 0;
     if read_only {
@@ -175,16 +179,31 @@ pub fn flush_open(path: &Path) -> std::result::Result<File, Trouble> {
     if read_only {
         set_attributes(path, attrs)?;
     }
-    Ok(result?)
+    Ok(result)
 }
 
-/// Has the data written, and makes the system drop what it has of the file in memory, if possible: whoever reads it next
-/// gets what is on the drive.
-pub fn forget(path: &Path) -> Step {
-    flush(path)?;
+/// Has the data written, and makes the system drop what it has of the file in memory: whoever reads it next gets what is on
+/// the drive. False if the drive or its rights do not allow that. An error if the data could not be written.
+pub fn forget(path: &Path) -> std::result::Result<bool, Trouble> {
+    const UNKNOWN: [WIN32_ERROR; 3] = [
+        ERROR_INVALID_FUNCTION,
+        ERROR_NOT_SUPPORTED,
+        ERROR_INVALID_PARAMETER,
+    ];
+    let is_unknown =
+        |e: &std::io::Error| UNKNOWN.iter().any(|u| e.raw_os_error() == Some(u.0 as i32));
+    match try_flush(path) {
+        Ok(Err(e)) if is_unknown(&e) => return Ok(false),
+        Ok(Err(e)) => match e.into() {
+            Trouble::Denied => return Ok(false),
+            other => return Err(other),
+        },
+        Err(Trouble::Denied) => return Ok(false),
+        other => drop(other?),
+    }
     // Opening it past the cache does that, unless another program has it open as well.
     let _ = open(path, GENERIC_READ.0, FILE_FLAG_NO_BUFFERING.0);
-    Ok(())
+    Ok(true)
 }
 
 /// Same for a folder and the names in it. Some drives cannot do that, and FAT only claims to have done it.

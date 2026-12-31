@@ -9,7 +9,7 @@ use super::disk::{self, Trouble, Volume};
 use super::held::{self, Entry, Facts, Holds, Id, Lent, Pinned, Temporary, Unfinished};
 use super::large;
 use super::names::{NameSet, copy_name, free_name, taken_in};
-use super::same;
+use super::same::{self, Side};
 use super::sink::Shared;
 use super::{Engine, How, Leftover, NOT_FOUND, Shown, real};
 use crate::util::{literal, plain, pump_pending};
@@ -722,12 +722,12 @@ impl<'a> Copying<'a> {
             .sum()
     }
 
-    /// Returns what needs more rights than we have.
     /// What so many bytes count for in the progress: comparing them takes as long as copying.
     fn effort(&self, bytes: u64) -> u64 {
         if self.check { 2 * bytes } else { bytes }
     }
 
+    /// Returns what needs more rights than we have.
     fn work(mut self) -> Vec<Leftover> {
         let shared = self.shared;
         let crew = Crew::new(shared, self.effort(self.bytes()), true);
@@ -1156,7 +1156,7 @@ impl<'a> Copying<'a> {
                     }
                     self.compare(file, &original, &from, &to, crew)
                 };
-                is_safe().map_err(|trouble| {
+                let problem = is_safe().map_err(|trouble| {
                     crew.take_back(file.size);
                     // Not worth anything if it may be incomplete, unless somebody else has been at work there already.
                     let is_removed = ours.is_ok_and(|ours| held::delete_new(&to, &ours).is_ok());
@@ -1167,6 +1167,7 @@ impl<'a> Copying<'a> {
                         other => other,
                     }
                 })?;
+                self.tell(file, problem);
             }
             return Ok(done(false));
         }
@@ -1185,9 +1186,9 @@ impl<'a> Copying<'a> {
         let compared = copied.and_then(|id| {
             self.compare(file, &original, &from, &temporary, crew)
                 .inspect_err(|_| crew.take_back(file.size))
-                .map(|()| id)
+                .map(|problem| (id, problem))
         });
-        let id = compared.inspect_err(|_| {
+        let (id, problem) = compared.inspect_err(|_| {
             // Normally the system has done this already, unless the copy was complete.
             let removed =
                 held::facts(&temporary, false).and_then(|f| held::delete_new(&temporary, &f));
@@ -1232,6 +1233,7 @@ impl<'a> Copying<'a> {
             .map(|()| true)
         };
         let renamed = place().inspect_err(|_| crew.take_back(self.effort(file.size)))?;
+        self.tell(file, problem);
         Ok(done(renamed))
     }
 
@@ -1256,8 +1258,8 @@ impl<'a> Copying<'a> {
         copy_by_system(file, from, to, false, crew)
     }
 
-    /// If wanted: reads the copy back from the drive. It is as good as any other if that is not possible, which the user is
-    /// told, except that an original must not go then. `before`: the original before it was copied.
+    /// If wanted: reads the copy back from the drive. If that is not possible it is as good as any other, and the user is to
+    /// be told what is returned, except that an original must not go then. `before`: the original before it was copied.
     fn compare(
         &self,
         file: &File,
@@ -1265,25 +1267,23 @@ impl<'a> Copying<'a> {
         from: &Path,
         to: &Path,
         crew: &Crew,
-    ) -> Result<(), Trouble> {
+    ) -> Result<Option<&'static str>, Trouble> {
         if !self.check {
-            return Ok(());
+            return Ok(None);
         }
         let mut counted = 0;
-        let problem = self.problem_of(before, from, to, crew, &mut counted);
-        if problem.as_ref().is_ok_and(|p| p.is_none() || !self.moving) {
+        let mut result = self.problem_of(before, from, to, crew, &mut counted);
+        if self.moving
+            && let Ok(Some(problem)) = result
+        {
+            result = Err(Trouble::Other(problem.into()));
+        }
+        if result.is_ok() {
             // The same for all, whatever has become of the file meanwhile.
             crew.add(file.size);
         }
         crew.take_back(counted);
-        match problem? {
-            None => Ok(()),
-            Some(problem) if self.moving => Err(Trouble::Other(problem.into())),
-            Some(problem) => {
-                self.shared.error(&self.shown_file(file), problem);
-                Ok(())
-            }
-        }
+        result
     }
 
     /// Why nothing can be said about the copy. An error if it is not a good one.
@@ -1298,17 +1298,30 @@ impl<'a> Copying<'a> {
         #[cfg(test)]
         same::spoil(to, from);
         match held::patiently(|| disk::forget(to)) {
-            Err(e) if e == Trouble::Denied || e.is_in_use() => return Ok(Some(NOT_COMPARED)),
-            other => other?,
+            Ok(true) => {}
+            Ok(false) => return Ok(Some(NOT_COMPARED)),
+            Err(e) if e.is_in_use() => return Ok(Some(NOT_COMPARED)),
+            Err(e) => return Err(e),
         }
-        let result = same::has_contents_of(to, from, self.volume.streams, crew, counted);
-        match result {
-            Ok(true) => Ok(None),
-            Err(Trouble::Cancelled) => Err(Trouble::Cancelled),
-            _ if held::is_in_work(from, before) => Ok(Some(CHANGED_MEANWHILE)),
-            Ok(false) => Err(Trouble::Other(DIFFERENT.into())),
-            Err(e) if e == Trouble::Denied || e.is_in_use() => Ok(Some(NOT_COMPARED)),
-            Err(e) => Err(e),
+        // Once more if somebody may just have finished writing to the original without leaving a trace.
+        for _ in 0..2 {
+            match same::has_contents_of(to, from, self.volume.streams, crew, counted) {
+                Ok(true) => return Ok(None),
+                Err((_, Trouble::Cancelled)) => return Err(Trouble::Cancelled),
+                Ok(false) | Err((Side::Original, _)) if held::is_in_work(from, before) => {
+                    return Ok(Some(CHANGED_MEANWHILE));
+                }
+                Ok(false) => {}
+                Err((Side::Copy, e)) if e != Trouble::Denied && !e.is_in_use() => return Err(e),
+                Err(_) => return Ok(Some(NOT_COMPARED)),
+            }
+        }
+        Err(Trouble::Other(DIFFERENT.into()))
+    }
+
+    fn tell(&self, file: &File, problem: Option<&str>) {
+        if let Some(problem) = problem {
+            self.shared.error(&self.shown_file(file), problem);
         }
     }
 
@@ -1449,6 +1462,7 @@ impl<'a> Copying<'a> {
                                     crew.expect(file.size);
                                 }
                                 same::has_contents_of(&target, &source, true, &crew, &mut 0)
+                                    .map_err(|(_, e)| e)
                             }
                         };
                         held::delete_unchanged(&source, before, sure, is_copied)

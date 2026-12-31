@@ -621,14 +621,14 @@ pub fn delete_new(path: &Path, new: &Facts) -> Step {
     })
 }
 
-/// Whether anything has happened to a file since it was like `before`, or may happen at any time.
+/// Whether somebody has written to a file since it was like `before`, or may do so at any time.
 pub fn is_in_work(path: &Path, before: &Facts) -> bool {
-    let is_changed = facts(path, !before.is_link).map_or(true, |now| !now.is_untouched(before));
     let quiet = OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0)
         .open(path);
-    is_changed || quiet.is_err_and(|e| is(&e, ERROR_SHARING_VIOLATION))
+    quiet.is_err_and(|e| is(&e, ERROR_SHARING_VIOLATION))
+        || facts(path, !before.is_link).map_or(true, |now| !now.is_still(before))
 }
 
 /// Deletes the original of a copy, but only as it was when it was copied, and not while anybody is writing to it.

@@ -188,3 +188,24 @@ fn a_bad_copy_that_has_to_stay_is_not_said_to_be_gone() {
     );
     assert_eq!(found.len(), if is_gone { 1 } else { 2 }, "{found:?}");
 }
+
+/// Backups do that to files they have saved.
+#[test]
+fn a_bad_copy_stays_one_when_only_the_attributes_of_the_original_change() {
+    fn how(copy: &Path, original: &Path) {
+        wrong_bit(copy, original);
+        set_attrs(original, 0x80);
+    }
+    let (_t, d) = temp();
+    let into = d.join("into");
+    let file = write(&d.join("file"), "new");
+    write(&into.join("file"), "old");
+    let _spoiled = Spoiled::new(&into, how);
+    let (out, _) = checked(copy(&[&file], &into, false));
+    assert_eq!(out.errors.len(), 1, "{out:?}");
+    assert!(out.errors[0].message.contains("not the same"), "{out:?}");
+    assert_eq!(
+        (names(&into), read(into.join("file"))),
+        (vec!["file".into()], "old".into())
+    );
+}
