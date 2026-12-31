@@ -29,6 +29,8 @@ administrator rights); unpacking each block of a zip file again as a check (8 % 
 - Compare two folders and bring one up to date with the other, one direction at a time. Replaced and superfluous files go to the Recycle Bin.
 - 7z archives: look inside and extract. Not those with a password, and none can be created.
 - Tags and saved searches.
+- Index of the contents of files, for folders that the user chooses. Off by default. Among 23,571 files, rare words are found 4.5 times as
+  fast, "fn main" 3 times, "the" hardly faster. It takes 16 MB for them, and at most 512 MB for everything.
 - macOS: emptying the Trash, connecting to servers, ejecting drives.
 
 ## 3. To be tried by hand before a release
@@ -45,4 +47,7 @@ The tests never touch the real Recycle Bin or Trash, real network drives or USB 
 - Folder comparison: after a change of the time zone, FAT drives make files look changed.
 - macOS has no index of names yet; it needs another source of changes (FSEvents).
 - `https://anna:123/secret@server` is accepted: a password that begins with a number and a slash looks like a port and a folder.
-- Website, privacy page and pictures do not know the new functions yet.
+- Index of contents: a file that a program changes through its memory is only noticed once Windows has written it to the drive. While a
+  folder does not answer, an index cannot be switched off in the same window. How long it takes to build is not certain: 4 s and 40 s were
+  measured for the same folder. On a hard disk it has not been tried.
+- Website, privacy page and pictures do not know the new functions yet. The privacy page has to name the index of contents before a release.
