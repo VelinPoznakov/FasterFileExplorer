@@ -48,6 +48,6 @@ The tests never touch the real Recycle Bin or Trash, real network drives or USB 
 - macOS has no index of names yet; it needs another source of changes (FSEvents).
 - `https://anna:123/secret@server` is accepted: a password that begins with a number and a slash looks like a port and a folder.
 - Index of contents: a file that a program changes through its memory is only noticed once Windows has written it to the drive. While a
-  folder does not answer, an index cannot be switched off in the same window. How long it takes to build is not certain: 4 s and 40 s were
-  measured for the same folder. On a hard disk it has not been tried.
+  folder does not answer, an index cannot be switched off in the same window. Building it took 4.2 s for the files above, but once 40 s
+  for a reason that was not found. On a hard disk it has not been tried.
 - Website, privacy page and pictures do not know the new functions yet. The privacy page has to name the index of contents before a release.
