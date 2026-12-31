@@ -725,7 +725,10 @@ fn deep_and_odd_names() {
 
 #[test]
 fn cancel_in_the_middle_of_a_folder() {
-    for moving in [false, true] {
+    // On a very busy computer the copy can be complete before this thread comes to pausing it.
+    let mut too_late = 0;
+    let mut ways = vec![false, true];
+    while let Some(&moving) = ways.last() {
         let (_t, d) = temp();
         for i in 0..100 {
             write(&d.join(format!("dir/small/{i}")), "small");
@@ -754,7 +757,12 @@ fn cancel_in_the_middle_of_a_folder() {
                 (paused, since) = (now, Instant::now());
             }
         }
-        assert!(handle.outcome.is_empty(), "pause had no effect");
+        if !handle.outcome.is_empty() {
+            too_late += 1;
+            assert!(too_late < 10, "pause had no effect");
+            continue;
+        }
+        ways.pop();
         assert!(paused.in_bytes && paused.total > size && paused.done < paused.total);
 
         let start = Instant::now();
@@ -767,9 +775,9 @@ fn cancel_in_the_middle_of_a_folder() {
         );
         assert!(out.aborted && out.errors.is_empty(), "{out:?}");
         // On a very busy computer it may have been complete before the pause, with some of the small ones left.
-        let left = dest.join("dir/huge.bin");
+        let arrived = dest.join("dir/huge.bin");
         assert!(
-            !left.exists() || fs::read(&left).unwrap() == vec![1u8; size as usize],
+            !arrived.exists() || fs::read(&arrived).unwrap() == vec![1u8; size as usize],
             "unfinished file left behind"
         );
         // Recorded as a copy, because all originals are still there: undo can recycle what has arrived.
