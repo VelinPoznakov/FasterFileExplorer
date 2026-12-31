@@ -282,6 +282,56 @@ fn asks_once_more_right_before_a_file_goes() {
     assert_eq!(result.1, because(&["vanish"], GONE));
 }
 
+/// What Windows' engine is told right before it deletes something. It is not asked to do anything here.
+#[cfg(windows)]
+#[test]
+fn windows_is_stopped_at_the_last_moment() {
+    use windows::Win32::UI::Shell::{
+        COPYENGINE_E_PATH_NOT_FOUND_SRC, COPYENGINE_E_RECYCLE_BIN_NOT_FOUND,
+        TSF_DELETE_RECYCLE_IF_POSSIBLE,
+    };
+    let t = Test::new();
+    let [a, b] = ["a", "b"].map(|n| t.file(n, b"content"));
+    let _com = Apartment::ole();
+    let mut items = Items::default();
+    let [item_a, item_b] = [&a, &b].map(|f| items.get(&f.path).unwrap());
+    let shared = Arc::new(Shared::new(Arc::default(), Arc::default(), quiet()));
+    let job = Job::new(
+        [(a.path.as_path(), &item_a), (b.path.as_path(), &item_b)],
+        None,
+    );
+    shared.begin(job);
+    let sink: IFileOperationProgressSink = sink::Sink::new(shared.clone()).into();
+    let to_bin = TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32;
+    // SAFETY: live items; the sink only looks at them.
+    let ask = |flags: u32, item: &IShellItem| {
+        unsafe { sink.PreDeleteItem(flags, item) }.map_err(|e| e.code())
+    };
+
+    // Everything else is as it was.
+    assert_eq!(ask(0, &item_a), Ok(()));
+    shared.only_recycle(true);
+    assert_eq!(ask(0, &item_a), Err(COPYENGINE_E_RECYCLE_BIN_NOT_FOUND));
+    assert_eq!(ask(to_bin, &item_a), Ok(()));
+
+    shared.expected.set(&[&a]);
+    assert_eq!(ask(to_bin, &item_a), Ok(()));
+    assert_eq!(shared.error_count(), 0);
+    // Not one of those that are to go.
+    let refused = Err(COPYENGINE_E_PATH_NOT_FOUND_SRC);
+    assert_eq!(ask(to_bin, &item_b), refused);
+    t.file("a", b"CONTENT");
+    assert_eq!(ask(to_bin, &item_a), refused);
+    // Windows passes the refusal on. It counts once.
+    unsafe { sink.PostDeleteItem(to_bin, &item_a, COPYENGINE_E_PATH_NOT_FOUND_SRC, None) }.unwrap();
+    let errors = shared.take_outcome().errors;
+    let errors: Vec<_> = errors
+        .iter()
+        .map(|e| (&e.path, e.message.as_str()))
+        .collect();
+    assert_eq!(errors, [(&b.path, CHANGED), (&a.path, CHANGED)]);
+}
+
 #[test]
 fn stops_when_cancelled() {
     let t = Test::new();

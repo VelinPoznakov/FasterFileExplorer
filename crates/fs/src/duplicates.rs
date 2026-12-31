@@ -198,10 +198,8 @@ impl Finder<'_> {
         // Folders with an icon of their own are often marked as "system" as well.
         let system = raw.attrs & ATTR_SYSTEM != 0 && (hidden || !raw.is_dir());
         // Finder writes these next to files on drives that cannot hold everything about them.
-        let companion = !raw.is_dir() && raw.name.len() > 1 && starts_with_dot && {
-            let second = raw.name[1];
-            u32::from(second) == '_' as u32
-        };
+        let second = raw.name.get(1).map(|&c| u32::from(c));
+        let companion = !raw.is_dir() && starts_with_dot && second == Some('_' as u32);
         if companion || raw.is_dir() && is_always_left_out(&raw.os_name()) {
             return true;
         }

@@ -30,7 +30,7 @@ const GONE: &str = "It is gone, but it has not arrived in the Recycle Bin.";
 pub struct Expected(Mutex<Option<HashMap<PathBuf, Compared>>>);
 
 impl Expected {
-    fn set(&self, files: &[&Compared]) {
+    pub(super) fn set(&self, files: &[&Compared]) {
         let files = files.iter().map(|f| (f.path.clone(), (*f).clone()));
         *self.0.lock() = Some(files.collect());
     }

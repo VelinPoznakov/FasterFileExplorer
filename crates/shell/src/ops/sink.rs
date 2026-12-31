@@ -1,5 +1,5 @@
 //! Feedback from the copy engine: progress, cancel, pause and what happened to each item.
-use super::copies::Expected;
+use super::copies::{CHANGED, Expected};
 use super::names::{exact, key, leaf};
 use crate::places::attributes;
 use crate::util::{hresult_message, item_path, pump_pending};
@@ -100,6 +100,13 @@ struct State {
     filed: HashSet<String>,
     loose: Vec<String>,
     last_wake: Instant,
+}
+
+impl State {
+    /// How the item that the shell reports under this path was called in the request.
+    fn requested(&self, path: &Path) -> Option<PathBuf> {
+        self.job.items.get(&self.job.id(path)).cloned()
+    }
 }
 
 enum Fate {
@@ -258,16 +265,18 @@ impl Shared {
         self.only_recycle.store(on, Ordering::Relaxed);
     }
 
-    /// Whether this item is one of those that are to go, and still what it was.
+    /// Whether this item is one of those that are to go, and still what it was. If not, that is reported.
     fn is_expected(&self, item: Option<&IShellItem>) -> bool {
         if !self.expected.is_set() {
             return true;
         }
-        let requested = item.and_then(item_path).and_then(|path| {
-            let state = self.state.lock();
-            state.job.items.get(&state.job.id(&path)).cloned()
-        });
-        self.expected.allows(requested.as_deref())
+        let path = item.and_then(item_path);
+        let requested = path.as_ref().and_then(|p| self.state.lock().requested(p));
+        let fine = self.expected.allows(requested.as_deref());
+        if !fine {
+            self.error(&requested.or(path).unwrap_or_default(), CHANGED);
+        }
+        fine
     }
 
     /// Has the user decide about collisions. `None` = cancelled.
@@ -410,6 +419,14 @@ impl Shared {
             Fate::Later | Fate::Skipped => {}
             Fate::Cancelled => state.out.aborted = true,
             Fate::Failed => {
+                // The refusal of `is_expected` comes back in other words.
+                let last = state.out.errors.last().map(|e| &e.path);
+                if self.expected.is_set()
+                    && last.is_some()
+                    && last == state.requested(&path).as_ref()
+                {
+                    return;
+                }
                 let message = engine_message(hr).unwrap_or_else(|| hresult_message(hr));
                 state.out.errors.push(OpError { path, message });
             }
