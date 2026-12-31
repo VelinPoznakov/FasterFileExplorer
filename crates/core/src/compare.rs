@@ -101,35 +101,50 @@ pub fn is_part(name: &OsStr, exists: &dyn Fn(&OsStr) -> bool) -> bool {
             .is_some_and(|owner| exists(OsStr::new(owner)))
 }
 
+/// Whether a file is only one of those with which the engine finds out if one folder is inside another one. It should have
+/// removed it. Somebody's file with such a name would not be empty.
+pub fn is_mark(name: &OsStr, size: u64) -> bool {
+    let number = || {
+        let name = name.to_str()?.strip_suffix(".tmp")?;
+        name.strip_prefix("~copy-")
+            .or_else(|| name.strip_prefix(".~compare-"))
+    };
+    let is_hex = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_hexdigit());
+    size == 0 && number().is_some_and(|n| n.contains('-') && n.split('-').all(is_hex))
+}
+
 /// How exactly the drives of both folders can store a date.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Clock {
     tolerance: u64,
     /// FAT stores the time on the clock on the wall, which jumps by an hour twice a year and when somebody travels.
     on_the_wall: bool,
+    /// It is known that this is so, and not only possible.
+    is_fat: bool,
 }
 
 impl Clock {
     /// From the names of the file systems.
     pub fn of(left: &str, right: &str) -> Self {
         let one = |name: &str| match name.to_ascii_lowercase().as_str() {
-            "fat" | "fat12" | "fat16" | "fat32" | "msdos" => (2 * SECOND, true),
-            "exfat" => (2 * SECOND, false),
-            "hfs" => (SECOND - 1, false),
+            "fat" | "fat12" | "fat16" | "fat32" | "msdos" => (2 * SECOND, true, true),
+            "exfat" => (2 * SECOND, false, false),
+            "hfs" => (SECOND - 1, false, false),
             // Not known, so it may be any of them. macOS does not tell what a server has.
-            "" | "smbfs" | "afpfs" | "nfs" | "webdav" => (2 * SECOND, true),
-            _ => (0, false),
+            "" | "smbfs" | "afpfs" | "nfs" | "webdav" => (2 * SECOND, true, false),
+            _ => (0, false, false),
         };
         let (a, b) = (one(left), one(right));
         Self {
             tolerance: a.0.max(b.0),
             on_the_wall: a.1 || b.1,
+            is_fat: a.2 || b.2,
         }
     }
 
     fn is_same(self, left: u64, right: u64) -> bool {
         let apart = left.abs_diff(right);
-        apart <= self.tolerance || (self.on_the_wall && apart.abs_diff(HOUR) <= self.tolerance)
+        apart <= self.tolerance || (self.is_fat && apart.abs_diff(HOUR) <= self.tolerance)
     }
 
     /// Whether the difference may only come from the clock, so that the older date may be that of the newer file.
@@ -618,8 +633,11 @@ impl Comparison {
                 }
             }
         }
-        plan.sync.keep_old = how.bin > 0 && old_bytes <= how.bin;
-        plan.can_mirror = plan.sync.keep_old && old_bytes.saturating_add(surplus_bytes) <= how.bin;
+        plan.sync.keep_old = how.bin > 0;
+        // Undoing moves the new versions there before the old ones come back.
+        let replaced_bytes = old_bytes.saturating_add(plan.replaced.bytes);
+        plan.fits_bin = plan.sync.keep_old && replaced_bytes <= how.bin;
+        plan.can_mirror = plan.fits_bin && replaced_bytes.saturating_add(surplus_bytes) <= how.bin;
         if how.mirror && plan.can_mirror {
             for n in surplus {
                 plan.sync.recycle.push(Surplus {
@@ -684,7 +702,9 @@ pub struct Plan {
     pub newer: u64,
     /// Left alone because it is only in the cloud: it cannot be brought back from the Recycle Bin.
     pub online: u64,
-    /// The Recycle Bin has room for the old versions of replaced files and for everything that is superfluous.
+    /// The Recycle Bin has room for the replaced files, also when all of this is undone.
+    pub fits_bin: bool,
+    /// And for everything that is superfluous as well.
     pub can_mirror: bool,
     /// Rows with which nothing can be done.
     pub not_compared: u64,

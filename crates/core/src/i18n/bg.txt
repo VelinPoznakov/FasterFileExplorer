@@ -825,8 +825,8 @@ tr: Това, което е само в „{folder}“, остава, защот
 en: What is only in "{folder}" stays, because all of this may be too much for the Recycle Bin.
 tr: Това, което е само в „{folder}“, остава, защото всичко това може да е твърде много за кошчето.
 
-en: This may be too much for the Recycle Bin. The old versions of replaced files cannot be brought back.
-tr: Това може да е твърде много за кошчето. Старите версии на заменените файлове не могат да бъдат върнати.
+en: This may be too much for the Recycle Bin. Windows may then delete the oldest things in it for good, among them old versions of these files.
+tr: Това може да е твърде много за кошчето. Тогава Windows може да изтрие завинаги най-старите неща в него, сред тях и стари версии на тези файлове.
 
 en1: {n} item is left alone, because it is only in the cloud.
 en: {n} items are left alone, because they are only in the cloud.
@@ -884,6 +884,9 @@ tr: Старият елемент вече го няма, но не е прис�
 
 msg: The old item could not be put back. It is in the Recycle Bin.
 tr: Старият елемент не можа да бъде върнат на мястото му. Той е в кошчето.
+
+msg: The old version is not in the Recycle Bin any more. So the new one was left where it is, and nothing more was undone.
+tr: Старата версия вече не е в кошчето. Затова новата е оставена на мястото ѝ и нищо повече не е върнато.
 
 msg: The old version is not in the Recycle Bin any more. So the new one was left where it is.
 tr: Старата версия вече не е в кошчето. Затова новата е оставена на мястото ѝ.

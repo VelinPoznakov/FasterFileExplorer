@@ -302,3 +302,27 @@ fn folders_are_recognised_by_more_than_their_paths() {
     assert!(!is_known_to_be_in(&two.left.join("a"), &link.join("b")));
     assert!(!is_known_to_be_in(&two.left, &two.right));
 }
+
+/// The clone of a drive has the same numbers.
+#[cfg(windows)]
+#[test]
+fn identities_are_only_used_over_the_network() {
+    let tells = |a: &str, b: &str| identities_tell(Path::new(a), Path::new(b));
+    assert!(!tells(r"\\?\C:\data", r"\\?\C:\copy"));
+    assert!(!tells(r"C:\data", r"\\?\Volume{12-ab}\data"));
+    assert!(tells(r"\\?\UNC\pc\share\data", r"\\?\C:\data"));
+    assert!(tells(r"C:\data", r"\\pc\share"));
+}
+
+#[test]
+fn marks_that_were_left_behind_are_not_compared() {
+    let two = Two::new();
+    let name = "~copy-000000ab-1234-000001dc00000000-1.tmp";
+    fs::write(two.left.join(name), "").unwrap();
+    fs::write(two.right.join(".~compare-00112233aabbccdd-0.tmp"), "").unwrap();
+    // This may be what is left of something.
+    fs::write(two.right.join(name), "text").unwrap();
+    let all = two.compare(false);
+    assert_eq!(all.rows().len(), 1);
+    assert_eq!(all.get(all.rows()[0]).state, State::OnlyRight);
+}
