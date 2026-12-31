@@ -186,7 +186,7 @@ pub struct Tags {
 /// What is in the file.
 #[derive(Debug)]
 pub enum Stored {
-    Tags(Tags),
+    Tags(Box<Tags>),
     Missing,
     /// Could not be understood and was kept under this name.
     Damaged(PathBuf),
@@ -521,7 +521,7 @@ impl Tags {
             return Ok(Stored::Missing);
         };
         Ok(match parse(&bytes) {
-            Some(fields) => Stored::Tags(Self::from_fields(fields)),
+            Some(fields) => Stored::Tags(Box::new(Self::from_fields(fields))),
             None => Stored::Damaged(set_aside(file)?),
         })
     }
@@ -541,7 +541,7 @@ impl Tags {
         let _turn = take_turn(file);
         let (now, damaged) = match Self::load(file)? {
             Stored::Tags(before) => {
-                let mut now = before.clone();
+                let mut now = Self::clone(&before);
                 changes.iter().for_each(|c| now.apply(c));
                 if now.is_same(&before) {
                     return Ok((now, None));
@@ -638,7 +638,7 @@ mod tests {
     }
     fn stored(file: &Path) -> Tags {
         match Tags::load(file).unwrap() {
-            Stored::Tags(tags) => tags,
+            Stored::Tags(tags) => *tags,
             other => panic!("{other:?}"),
         }
     }

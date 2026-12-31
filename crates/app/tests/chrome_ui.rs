@@ -1954,7 +1954,7 @@ fn two_windows_share_the_tags() {
     let settings = own.path().join("settings.json");
     let (one, two) = (dir.path().join("one.txt"), dir.path().join("two.txt"));
     let on_disk = || match Tags::load(&own.path().join("tags.json")).unwrap() {
-        Stored::Tags(tags) => tags,
+        Stored::Tags(tags) => *tags,
         _ => Tags::default(),
     };
     let mut a = window(dir.path(), &settings);

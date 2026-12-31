@@ -199,7 +199,7 @@ fn look(tags: Tags, file: &Path, seen: Option<Stamp>) -> Done {
         };
     }
     let result = Tags::load(file).map(|stored| match stored {
-        Stored::Tags(now) => Some((now, None)),
+        Stored::Tags(now) => Some((*now, None)),
         Stored::Missing => None,
         // What this window knows goes into a new file with the next change.
         Stored::Damaged(kept) => Some((tags, Some(kept))),
