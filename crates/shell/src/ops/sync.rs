@@ -37,6 +37,21 @@ const NOT_ALL: &str =
 /// Of a path. The same one may be spelled in several ways.
 type Key = Vec<Vec<u8>>;
 
+/// A version of a file that is to come back when something is undone, and in which step.
+#[derive(Clone)]
+struct Old {
+    step: usize,
+    physical: PathBuf,
+    original: PathBuf,
+}
+
+/// The place of a file whose new version is in the Recycle Bin, and the old one maybe still as well.
+struct Gap {
+    old: Old,
+    /// Where it is in the Recycle Bin, and where it was.
+    new: (PathBuf, PathBuf),
+}
+
 impl Engine {
     pub(super) fn sync(&self, mut plan: SyncPlan) {
         let Some(ours) = Mark::in_folder(&plan.target) else {
@@ -123,9 +138,14 @@ impl Engine {
                 }
                 continue;
             }
+            // It may also have been in a folder that is there now.
+            if path.ancestors().skip(1).any(|a| recycled.contains(a)) {
+                continue;
+            }
             let others =
                 others.get_or_insert_with(|| recycled.iter().filter_map(|p| real(p)).collect());
-            if real(path).is_none_or(|p| !others.contains(&p)) {
+            let is_there = |p: &Path| real(p).is_some_and(|p| others.contains(&p));
+            if !path.ancestors().any(is_there) {
                 self.shared.error(path, GONE);
                 fine = false;
             }
@@ -136,57 +156,71 @@ impl Engine {
     /// Several steps, mostly those that undo something. A file does not go to the Recycle Bin if the one it has replaced cannot
     /// come back. Windows drops the oldest items when the Recycle Bin is full, so that can also happen in between.
     pub(super) fn run_batch(&self, steps: Vec<OpRequest>) {
-        let steps = self.with_successors_kept(steps);
-        // What is to come back, and in which step.
-        let mut old: HashMap<Key, Vec<(usize, PathBuf)>> = HashMap::new();
-        for (n, step) in steps.iter().enumerate() {
-            if let OpRequest::Restore { items } = step {
+        let mut gaps = Vec::new();
+        self.run_each(self.with_successors_kept(steps), &mut gaps);
+        self.fill(&mut gaps, usize::MAX);
+    }
+
+    fn run_each(&self, steps: Vec<OpRequest>, gaps: &mut Vec<Gap>) {
+        let mut old: HashMap<Key, Vec<Old>> = HashMap::new();
+        for (step, request) in steps.iter().enumerate() {
+            if let OpRequest::Restore { items } = request {
                 for (physical, original) in items {
-                    let all = old.entry(identity(original)).or_default();
-                    all.push((n, physical.clone()));
+                    old.entry(identity(original)).or_default().push(Old {
+                        step,
+                        physical: physical.clone(),
+                        original: original.clone(),
+                    });
                 }
             }
         }
+        // Whose old versions stay in the Recycle Bin.
         let mut kept: HashSet<Key> = HashSet::new();
+        let mut stop = false;
         for (n, step) in steps.into_iter().enumerate() {
             if self.shared.cancelled() {
                 return;
             }
             match step {
                 OpRequest::Delete { paths, permanent } => {
-                    if !kept.is_empty() {
+                    if stop {
                         return;
                     }
-                    let old = |new: &Path| {
-                        let all = old.get(&identity(new))?;
-                        all.iter().find(|o| o.0 > n).map(|o| o.1.as_path())
-                    };
-                    let is_lost = |new: &&PathBuf| old(new).is_some_and(is_gone);
-                    let lost: Vec<&PathBuf> = paths.iter().filter(is_lost).collect();
-                    if !lost.is_empty() {
-                        for path in lost {
-                            self.shared.error(path, NOTHING_MORE);
-                        }
+                    let old = |new: &Path| old.get(&identity(new))?.iter().find(|o| o.step > n);
+                    let paired: Vec<(&PathBuf, &Old)> =
+                        paths.iter().filter_map(|p| Some((p, old(p)?))).collect();
+                    let lost = paired.iter().filter(|(_, old)| is_gone(&old.physical));
+                    for (path, _) in lost {
+                        self.shared.error(path, NOTHING_MORE);
+                        stop = true;
+                    }
+                    if stop {
                         return;
                     }
-                    if !paths.iter().any(|p| old(p).is_some()) {
+                    if permanent || paired.is_empty() {
                         self.run(OpRequest::Delete { paths, permanent });
                         continue;
                     }
                     let before = self.shared.record_count();
-                    self.run(OpRequest::Delete { paths, permanent });
-                    let cancelled = self.shared.cancelled();
+                    stop = !self.recycle_or_report(&paths);
+                    let refused = paired.iter().filter(|(path, _)| facts(path).is_ok());
+                    kept.extend(refused.map(|(path, _)| identity(path)));
                     for record in self.shared.take_records_since(before) {
                         if let OpRecord::Recycled { original, physical } = &record
                             && let Some(old) = old(original)
-                            && (cancelled || is_gone(old))
                         {
-                            kept.insert(identity(original));
-                            if self.return_from_bin(physical, original) {
-                                if !cancelled {
+                            if is_gone(&old.physical) {
+                                stop = true;
+                                kept.insert(identity(original));
+                                if self.return_from_bin(physical, original) {
                                     self.shared.error(original, NOTHING_MORE);
+                                    continue;
                                 }
-                                continue;
+                            } else {
+                                gaps.push(Gap {
+                                    old: old.clone(),
+                                    new: (physical.clone(), original.clone()),
+                                });
                             }
                         }
                         self.shared.record(record);
@@ -195,8 +229,46 @@ impl Engine {
                 OpRequest::Restore { mut items } => {
                     items.retain(|(_, original)| !kept.contains(&identity(original)));
                     self.run(OpRequest::Restore { items });
+                    self.fill(gaps, n);
                 }
                 other => self.run(other),
+            }
+        }
+    }
+
+    /// Also after cancelling, or if a single item could not be restored: where a file was, there has to be the old version or
+    /// the new one. Up to this step.
+    fn fill(&self, gaps: &mut Vec<Gap>, step: usize) {
+        let mut returned: HashSet<PathBuf> = HashSet::new();
+        gaps.retain(|Gap { old, new }| {
+            if old.step > step {
+                return true;
+            }
+            if !is_gone(&old.original) {
+                return false;
+            }
+            // What has just failed would only fail again.
+            let has_failed = self.shared.failed().contains(&old.original);
+            if !has_failed
+                && !is_gone(&old.physical)
+                && self.return_from_bin(&old.physical, &old.original)
+            {
+                self.shared.record(OpRecord::Restored {
+                    physical: old.physical.clone(),
+                    to: old.original.clone(),
+                });
+            } else if self.return_from_bin(&new.0, &new.1) {
+                returned.insert(new.0.clone());
+            }
+            false
+        });
+        if returned.is_empty() {
+            return;
+        }
+        for record in self.shared.take_records_since(0) {
+            if !matches!(&record, OpRecord::Recycled { physical, .. } if returned.contains(physical))
+            {
+                self.shared.record(record);
             }
         }
     }
