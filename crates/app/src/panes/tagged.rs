@@ -188,8 +188,8 @@ mod tests {
         assert_eq!(gone_from(&tags, &from), [from.join("moved")]);
         std::fs::remove_dir_all(&from).unwrap();
         assert_eq!(gone_from(&tags, &from).len(), 3);
-        let elsewhere = dir.path().join("missing").join("from");
-        assert!(gone_from(&tagged(&[elsewhere.clone()]), &elsewhere).is_empty());
+        let elsewhere = [dir.path().join("missing").join("from")];
+        assert!(gone_from(&tagged(&elsewhere), &elsewhere[0]).is_empty());
     }
 
     #[test]
