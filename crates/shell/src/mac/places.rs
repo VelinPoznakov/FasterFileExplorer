@@ -116,10 +116,14 @@ pub(super) fn source(m: &libc::statfs) -> String {
     text(&m.f_mntfromname).to_string_lossy().into_owned()
 }
 
-/// Whether the user can take it off. Never the volume of the system, nor one on a disk inside of the computer.
+/// Whether the user can take it off. Never a volume of the system, some of which are disk images, nor one on a disk inside
+/// of the computer.
 pub(super) fn is_ejectable(m: &libc::statfs) -> bool {
     let root = Path::new(text(&m.f_mntonname));
-    if root == Path::new("/") || m.f_flags & libc::MNT_ROOTFS as u32 != 0 {
+    if root == Path::new("/")
+        || root.starts_with("/System")
+        || m.f_flags & libc::MNT_ROOTFS as u32 != 0
+    {
         return false;
     }
     match kind(&text(&m.f_fstypename).to_string_lossy(), m.f_flags) {
@@ -250,7 +254,9 @@ mod tests {
         let own = own
             .iter()
             .filter(|m| text(&m.f_mntonname).as_bytes().starts_with(b"/System/"));
-        assert!(own.into_iter().all(|m| !is_ejectable(m)));
+        for m in own {
+            assert!(!is_ejectable(m), "{:?}", text(&m.f_mntonname));
+        }
     }
 
     #[test]

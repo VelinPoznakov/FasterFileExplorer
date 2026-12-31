@@ -523,15 +523,18 @@ fn drives_can_be_ejected() {
         assert_eq!(text(&image.at("a.txt")), "a", "{kind}: {error}");
         drop(open);
         // The system may still be looking at the new volume itself.
-        let mut result = eject(&image.mounted);
-        for _ in 0..10 {
-            if result.is_ok() {
-                break;
-            }
+        let mut results = Vec::new();
+        while results.len() < 10 && results.last() != Some(&Ok(())) && image.at("a.txt").exists() {
             std::thread::sleep(std::time::Duration::from_secs(1));
-            result = eject(&image.mounted);
+            results.push(eject(&image.mounted));
         }
-        assert_eq!(result, Ok(()), "{kind}");
+        let disks = Command::new("/usr/sbin/diskutil").arg("list").output();
+        let disks = String::from_utf8_lossy(&disks.unwrap().stdout).into_owned();
+        assert_eq!(
+            results.last(),
+            Some(&Ok(())),
+            "{kind}, first {error}, {results:?}, {disks}"
+        );
         assert!(!image.at("a.txt").exists(), "{kind}");
         // Nothing was lost.
         image.attach(&[]);

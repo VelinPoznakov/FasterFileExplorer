@@ -149,7 +149,7 @@ mod tests {
         assert!(ui.get_by_label("Cancel").is_focused());
         ui.get_by_label_contains("3 items (2.00 KB) will be deleted permanently.");
         ui.get_by_label("This cannot be undone.");
-        ui.get_by_label("Empty Recycle Bin").click();
+        ui.get_by_label(tr("Empty Recycle Bin")).click();
         ui.run_steps(3);
         assert!(ui.state().closed);
         let [Action::RunOp { request, .. }] = ui.state().actions() else {
@@ -172,8 +172,8 @@ mod tests {
             ),
         ] {
             let mut ui = show(tool);
-            ui.get_by_label(text);
-            let button = ui.get_by_label("Empty Recycle Bin");
+            ui.get_by_label(tr(text));
+            let button = ui.get_by_label(tr("Empty Recycle Bin"));
             assert!(button.accesskit_node().is_disabled());
             button.click();
             ui.run_steps(3);
@@ -185,7 +185,7 @@ mod tests {
     fn without_access_only_the_finder_is_offered() {
         let mut ui = show(found(Err("No access.".into())));
         ui.get_by_label("No access.");
-        assert!(ui.query_by_label("Empty Recycle Bin").is_none());
+        assert!(ui.query_by_label(tr("Empty Recycle Bin")).is_none());
         assert!(ui.get_by_label("Cancel").is_focused());
         ui.get_by_label("Open in the Finder").click();
         ui.run_steps(3);
