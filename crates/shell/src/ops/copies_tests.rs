@@ -381,6 +381,8 @@ fn a_change_during_a_pause_is_noticed() {
 fn the_one_that_stays_is_looked_at_again_as_well() {
     let t = Test::new();
     let [a, b, kept] = ["a", "b", "kept"].map(|n| t.file(n, b"content"));
+    // The clock of some computers moves on only every 16 ms. Nobody can tell apart what happens to a file within that time.
+    std::thread::sleep(std::time::Duration::from_millis(50));
     let expected = copies::Expected::default();
     assert_eq!(expected.allows(Some(&b.path)), Ok(()));
     expected.set(&[(&a, &kept)]);
