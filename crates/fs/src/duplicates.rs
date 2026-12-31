@@ -79,7 +79,8 @@ pub struct Duplicate {
     /// The file has further names (hard links), maybe elsewhere. Deleting one of them frees nothing.
     pub shared: bool,
     stamp: Stamp,
-    /// Changed so shortly before it was read that a later change could have the same time.
+    /// Changed so shortly before it was read that a later change could have the same time, or the file system does not
+    /// tell enough: `recheck` compares the content again.
     fresh: bool,
 }
 

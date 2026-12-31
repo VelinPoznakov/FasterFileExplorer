@@ -560,7 +560,8 @@ impl Comparer<'_> {
 }
 
 fn is_fresh(stamp: &Stamp) -> bool {
-    stamp.modified.max(stamp.changed) > now_filetime().saturating_sub(FRESH)
+    // Without the time that no program can set there is no certainty.
+    stamp.changed == 0 || stamp.modified.max(stamp.changed) > now_filetime().saturating_sub(FRESH)
 }
 
 /// Something can be freed.
