@@ -302,8 +302,9 @@ mod tests {
                     vec![root.clone()]
                 });
             });
+            // Only against real hangs: the keeper lets everybody else go first, and waits while all processors are busy.
             let start = Instant::now();
-            while store.files(volume).is_empty() && start.elapsed() < Duration::from_secs(30) {
+            while store.files(volume).is_empty() && start.elapsed() < Duration::from_secs(300) {
                 std::thread::sleep(Duration::from_millis(5));
             }
             let known = store.snapshot(volume, &root).map(|s| s.index.folders());
@@ -313,7 +314,7 @@ mod tests {
             std::fs::remove_file(dir.join("not ours")).unwrap();
             forget(&dir);
             let gone = !dir.exists();
-            while !keeper.is_finished() && start.elapsed() < Duration::from_secs(60) {
+            while !keeper.is_finished() && start.elapsed() < Duration::from_secs(600) {
                 bell.1.notify_all();
                 std::thread::sleep(Duration::from_millis(5));
             }

@@ -201,15 +201,16 @@ mod tests {
         let bell = Bell::default();
         std::thread::scope(|scope| {
             let keeper = scope.spawn(|| keep(&store, &cancel, &bell, Duration::ZERO));
+            // Only against real hangs: the keeper lets everybody else go first, and waits while all processors are busy.
             let start = Instant::now();
             let path = store.path(system::place(&root).unwrap());
-            while !path.exists() && start.elapsed() < Duration::from_secs(30) {
+            while !path.exists() && start.elapsed() < Duration::from_secs(300) {
                 std::thread::sleep(Duration::from_millis(5));
             }
             let made = path.exists();
             chosen::forget(&dir);
             let gone = !dir.exists();
-            while !keeper.is_finished() && start.elapsed() < Duration::from_secs(60) {
+            while !keeper.is_finished() && start.elapsed() < Duration::from_secs(600) {
                 bell.1.notify_all();
                 std::thread::sleep(Duration::from_millis(5));
             }

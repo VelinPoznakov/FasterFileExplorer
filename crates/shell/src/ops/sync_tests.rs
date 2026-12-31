@@ -816,6 +816,14 @@ fn with_the_real_recycle_bin() {
     assert!(outcome.errors.is_empty(), "{outcome:?}");
     assert_eq!(all(&two.right), all(&two.left));
     let undone = super::tests::run(invert(&outcome).unwrap());
+    let after = all(&two.right);
+    // Undoing puts the copies in there. Nothing of this may stay.
+    let rest = super::tests::bin_items_of(&two.right);
+    let rescue = (rest.iter().enumerate()).map(|(i, p)| (p.clone(), two.bin.join(format!("{i}"))));
+    super::tests::run(OpRequest::Restore {
+        items: rescue.collect(),
+    });
+    assert!(super::tests::bin_items_of(&two.right).is_empty());
     assert!(undone.errors.is_empty(), "{undone:?}");
-    assert_eq!(all(&two.right), before);
+    assert_eq!(after, before);
 }

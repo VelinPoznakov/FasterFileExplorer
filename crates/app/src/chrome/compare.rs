@@ -103,6 +103,20 @@ fn room(folder: &Path) -> u64 {
     }
 }
 
+/// `real`: where the folder really is. A link may lead to another drive.
+fn drive_of<'a>(path: &Path, real: &Path, drives: &'a [Drive]) -> Option<&'a Drive> {
+    let around = |path: &Path| {
+        let around = drives.iter().filter(|d| is_same_or_inside(path, &d.root));
+        around.max_by_key(|d| d.root.as_os_str().len())
+    };
+    let real = real.to_string_lossy();
+    if real.starts_with(r"\\?\UNC\") {
+        // On another computer, whatever drive the link to it is on. That one's Recycle Bin is of no use there.
+        return around(path).filter(|d| d.kind == DriveKind::Network);
+    }
+    around(Path::new(real.trim_start_matches(r"\\?\"))).or_else(|| around(path))
+}
+
 /// WORKER.
 fn read(
     [left, right]: [PathBuf; 2],
@@ -111,17 +125,14 @@ fn read(
     cancel: &fx_core::CancelToken,
 ) -> Result<Shown, String> {
     let drives = places::drives();
-    let around = |path: &Path| {
-        let around = drives.iter().filter(|d| is_same_or_inside(path, &d.root));
-        around.max_by_key(|d| d.root.as_os_str().len())
+    let drive = |path: &Path| {
+        drive_of(
+            path,
+            &std::fs::canonicalize(path).unwrap_or_default(),
+            &drives,
+        )
     };
-    // A link may lead to another drive.
-    let drive_of = |path: &Path| {
-        let real = std::fs::canonicalize(path).unwrap_or_default();
-        let real = real.to_string_lossy();
-        around(Path::new(real.trim_start_matches(r"\\?\"))).or_else(|| around(path))
-    };
-    let on = [drive_of(&left), drive_of(&right)];
+    let on = [drive(&left), drive(&right)];
     let system = |drive: Option<&Drive>| drive.map_or("", |d| d.file_system.as_str()).to_owned();
     let clock = Clock::of(&system(on[0]), &system(on[1]));
     let all = compare(&left, &right, clock, contents, progress, cancel);
@@ -371,5 +382,40 @@ impl Tool for Compare {
                 false
             }
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn links_to_other_computers_have_no_recycle_bin() {
+        let drive = |root: &str, kind| Drive {
+            root: root.into(),
+            name: root.into(),
+            kind,
+            file_system: "NTFS".into(),
+            total: 100,
+            free: 50,
+            ejectable: false,
+        };
+        let drives = [
+            drive(r"C:\", DriveKind::Fixed),
+            drive(r"D:\", DriveKind::Fixed),
+            drive(r"Z:\", DriveKind::Network),
+        ];
+        let of = |path: &str, real: &str| {
+            let found = drive_of(path.as_ref(), real.as_ref(), &drives);
+            let place = Place::of(path.as_ref(), found);
+            (found.and_then(|d| d.root.to_str()), place.bin > 0)
+        };
+        assert_eq!(of(r"C:\a", r"\\?\C:\a"), (Some(r"C:\"), true));
+        assert_eq!(of(r"C:\link", r"\\?\D:\a"), (Some(r"D:\"), true));
+        assert_eq!(of(r"C:\link", r"\\?\UNC\nas\share\a"), (None, false));
+        assert_eq!(of(r"Z:\a", r"\\?\UNC\nas\share\a"), (Some(r"Z:\"), false));
+        assert_eq!(of(r"\\nas\share", r"\\?\UNC\nas\share"), (None, false));
+        // Could not be found out.
+        assert_eq!(of(r"C:\a", ""), (Some(r"C:\"), true));
     }
 }
