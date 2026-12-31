@@ -36,12 +36,19 @@ pub fn address(typed: &str) -> Result<String, AddressError> {
             AddressError::Scheme
         }
     })?;
-    // Only up to the first slash, although some passwords contain one: then what is in front of it is no valid server.
+    let scheme = scheme.to_ascii_lowercase();
     let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-    if has_password(authority) {
+    // A slash in a name or password ends the server for everybody who reads the address, and the rest of the password would be
+    // taken for a folder. So a colon in front of any "@" is refused, wherever the slashes are. Only behind the port of a web
+    // server an "@" is common. A folder that is really called like that can be written with "%40".
+    let password = if scheme == "https" {
+        has_password(authority) || has_password(path)
+    } else {
+        has_password(rest)
+    };
+    if password {
         return Err(AddressError::Password);
     }
-    let scheme = scheme.to_ascii_lowercase();
     if !SCHEMES.contains(&scheme.as_str()) {
         return Err(AddressError::Scheme);
     }
@@ -223,16 +230,28 @@ mod tests {
             // Also where the kind is wrong or missing.
             "ftp://anna:secret@server",
             "anna:secret@server/share",
+            // With a slash in the name or in the password.
+            "smb://WORK/anna:secret@server/share",
+            "https://WORK/anna:secret@server/dav",
+            "smb://anna:123/secret@server/share",
+            "smb://anna:secret/secret@server",
+            "smb://WORK/anna%3Asecret@server",
+            "https://WORK/anna:secret/secret@server/dav",
+            "afp://WORK/anna:secret@server",
+            "nfs://anna:123/a/secret@server",
         ] {
             let error = address(typed).unwrap_err();
             assert_eq!(error, AddressError::Password, "{typed}");
             assert!(!error.to_string().contains("secret"));
         }
-        // A slash ends the server, so this is a server "anna" with a wrong port.
-        assert_eq!(
-            address("smb://anna:sec/ret@server"),
-            Err(AddressError::Server)
-        );
+        // Folders with these signs.
+        for typed in [
+            "smb://server/a@b.com/c:d",
+            "smb://server:445/a%40b",
+            "https://server:8443/a@b/c:d",
+        ] {
+            assert_eq!(address(typed).as_deref(), Ok(typed));
+        }
     }
 
     #[test]

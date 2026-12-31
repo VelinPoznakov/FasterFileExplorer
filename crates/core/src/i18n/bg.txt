@@ -2710,6 +2710,12 @@ tr: Това устройство е вградено в компютъра. Т�
 msg: This drive is still in use. Close the files and programs that use it, then try again.
 tr: Това устройство все още се използва. Затворете файловете и програмите, които го ползват, и опитайте отново.
 
+msg: macOS could not close this drive. It may still be in use.
+tr: macOS не можа да затвори това устройство. Възможно е все още да се използва.
+
+msg: This drive is closed, but macOS has not let go of the device yet. Wait a little before you unplug it.
+tr: Това устройство е затворено, но macOS още не го е освободила. Изчакайте малко, преди да го изключите.
+
 msg: This drive is closed, but do not unplug it yet: another part of the same device is still open. Eject that as well.
 tr: Това устройство е затворено, но още не го изключвайте: друга част от него все още е отворена. Извадете и нея.
 

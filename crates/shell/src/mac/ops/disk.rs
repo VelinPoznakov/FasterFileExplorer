@@ -6,7 +6,6 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
-use std::time::SystemTime;
 
 pub const NOT_FOUND: &str =
     "This item could not be found. It may have been moved, renamed or deleted.";
@@ -136,14 +135,6 @@ pub struct Time {
 }
 
 impl Time {
-    /// `None`: before 1970.
-    pub fn of(time: SystemTime) -> Option<Self> {
-        let since = time.duration_since(SystemTime::UNIX_EPOCH).ok()?;
-        Some(Self {
-            seconds: i64::try_from(since.as_secs()).ok()?,
-            nanoseconds: since.subsec_nanos().into(),
-        })
-    }
     fn spec(self) -> libc::timespec {
         libc::timespec {
             tv_sec: self.seconds,

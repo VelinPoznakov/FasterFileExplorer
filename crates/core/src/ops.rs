@@ -1,10 +1,10 @@
 //! File-operation requests and results shared by the engines (`fx_shell::ops`, `fx_fs::archive`) and the UI.
 use crossbeam_channel::Receiver;
 use parking_lot::{Condvar, Mutex};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::SystemTime;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OpRequest {
@@ -50,10 +50,10 @@ pub enum OpRequest {
         pairs: Vec<(PathBuf, PathBuf)>,
     },
     EmptyRecycleBin,
-    /// macOS: deletes these items of the Trash for good. What was put there or changed after `listed` stays.
+    /// macOS: deletes these items of the Trash for good. What is not in `seen`, or was changed since, stays.
     EmptyTrash {
         items: Vec<TrashItem>,
-        listed: SystemTime,
+        seen: Arc<TrashTimes>,
     },
     Compress {
         sources: Vec<PathBuf>,
@@ -68,6 +68,10 @@ pub enum OpRequest {
     /// Run in order; stops at the first aborted step.
     Batch(Vec<OpRequest>),
 }
+
+/// When everything in the Trash was last changed (seconds, nanoseconds), by the number of the file. As the disk says it: its
+/// clock may be another one than that of the computer.
+pub type TrashTimes = HashMap<u64, (i64, i64)>;
 
 /// An item that lies in the Trash of macOS.
 #[derive(Clone, Debug, PartialEq, Eq)]

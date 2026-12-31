@@ -1,8 +1,7 @@
 //! What the functions of this crate take and return, the same on every system.
-use fx_core::ops::TrashItem;
+use fx_core::ops::{TrashItem, TrashTimes};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::SystemTime;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileClip {
@@ -167,13 +166,13 @@ pub struct Program {
 }
 
 /// What is in the Trash of macOS.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Trash {
     pub items: Vec<TrashItem>,
     /// Of everything in it.
     pub bytes: u64,
-    /// Just before it was looked at.
-    pub listed: SystemTime,
+    /// Also of what is inside of the items.
+    pub seen: Arc<TrashTimes>,
 }
 
 /// The entry "Open in Faster File Explorer" in the menu of Windows Explorer.

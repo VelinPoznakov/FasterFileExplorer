@@ -246,7 +246,7 @@ impl Engine {
             }
             OpRequest::Restore { items } => self.restore(&items),
             OpRequest::MoveExact { pairs } => self.move_exact(&pairs),
-            OpRequest::EmptyTrash { items, listed } => emptying::run(self, &items, listed),
+            OpRequest::EmptyTrash { items, seen } => emptying::run(self, &items, &seen),
             // Nobody has said what would be lost.
             OpRequest::EmptyRecycleBin => self.shared.error(
                 Path::new(""),

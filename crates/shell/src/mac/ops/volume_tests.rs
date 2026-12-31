@@ -516,32 +516,32 @@ fn drives_can_be_ejected() {
     for kind in ["APFS", "ExFAT"] {
         let image = Image::new(kind, 40);
         write(&image.at("a.txt"), "a");
-        assert!(is_attached(&image));
+        assert!(is_attached(&image.file()));
         // Not while somebody uses it, and then nothing happens to it.
         let open = fs::File::open(image.at("a.txt")).unwrap();
         let error = eject(&image.mounted).unwrap_err();
-        assert!(error.contains("still in use"), "{kind}: {error}");
+        assert!(error.contains("in use"), "{kind}: {error}");
         assert_eq!(text(&image.at("a.txt")), "a", "{kind}: {error}");
         drop(open);
         assert_eq!(eject_patiently(&image.mounted), Ok(()), "{kind}");
         assert!(!image.at("a.txt").exists(), "{kind}");
         // The whole device, and nothing was lost.
-        assert!(!is_attached(&image), "{kind}");
+        assert!(!is_attached(&image.file()), "{kind}");
         image.attach(&[]);
         assert_eq!(text(&image.at("a.txt")), "a", "{kind}");
     }
 }
 
-fn is_attached(image: &Image) -> bool {
+fn is_attached(file: &Path) -> bool {
     let all = hdiutil(&["info".as_ref()]);
-    String::from_utf8_lossy(&all.stdout).contains(image.file().to_str().unwrap())
+    String::from_utf8_lossy(&all.stdout).contains(file.to_str().unwrap())
 }
 
 /// The system itself may still be looking at a new volume.
 fn eject_patiently(root: &Path) -> Result<(), String> {
     let mut result = crate::mac::launch::eject(root);
     for _ in 0..15 {
-        if !matches!(&result, Err(e) if e.contains("still in use")) {
+        if !matches!(&result, Err(e) if e.contains("in use")) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_secs(1));
@@ -550,39 +550,65 @@ fn eject_patiently(root: &Path) -> Result<(), String> {
     result
 }
 
+/// The plain content of a small volume.
+fn raw_volume(kind: &str, name: &str) -> Vec<u8> {
+    let (_t, d) = temp();
+    let (image, raw) = (d.join("one.dmg"), d.join("one.cdr"));
+    let args = ["create", "-size", "24m", "-layout", "NONE", "-fs", kind];
+    let mut create: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+    create.extend(["-volname".as_ref(), OsStr::new(name), image.as_os_str()]);
+    let convert = [
+        "convert".as_ref(),
+        image.as_os_str(),
+        "-format".as_ref(),
+        "UDTO".as_ref(),
+        "-o".as_ref(),
+        raw.as_os_str(),
+    ];
+    for args in [&create[..], &convert] {
+        let output = hdiutil(args);
+        assert!(output.status.success(), "{kind}: {output:?}");
+    }
+    fs::read(raw).unwrap()
+}
+
+/// A disk with two partitions. Put together by hand: no tool that divides disks is let loose on the Mac of somebody.
 #[test]
 fn other_volumes_of_the_device_stay_open() {
-    let image = Image::new("APFS", 60);
-    let mounted = crate::mac::places::mount(&image.mounted).unwrap();
-    let source = crate::mac::places::source(&mounted);
-    let container = source.rsplit_once('s').unwrap().0;
-    let output = Command::new("/usr/sbin/diskutil")
-        .args([
-            "apfs",
-            "addVolume",
-            container,
-            "APFS",
-            "FXTEST2",
-            "-nomount",
-        ])
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    image.detach();
+    const SECTOR: usize = 512;
+    const START: usize = 2048;
+    let mut disk = vec![0; START * SECTOR];
+    for (n, kind, name, id) in [(0, "ExFAT", "FXONE", 0x07), (1, "HFS+", "FXTWO", 0xAF)] {
+        let volume = raw_volume(kind, name);
+        let (start, count) = (disk.len() / SECTOR, volume.len() / SECTOR);
+        let entry = &mut disk[446 + n * 16..][..16];
+        entry[4] = id;
+        entry[8..12].copy_from_slice(&u32::try_from(start).unwrap().to_le_bytes());
+        entry[12..].copy_from_slice(&u32::try_from(count).unwrap().to_le_bytes());
+        disk.extend(volume);
+    }
+    disk[510..512].copy_from_slice(&[0x55, 0xAA]);
     let (_t, d) = temp();
-    let file = image.file();
-    let mut args: Vec<&OsStr> = ["attach", "-nobrowse", "-noautoopen", "-mountroot"]
-        .iter()
-        .map(OsStr::new)
-        .collect();
+    let file = d.join("two.img");
+    fs::write(&file, disk).unwrap();
+    let args = [
+        "attach",
+        "-imagekey",
+        "diskimage-class=CRawDiskImage",
+        "-nobrowse",
+        "-noautoopen",
+        "-mountroot",
+    ];
+    let mut args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
     args.extend([d.as_os_str(), file.as_os_str()]);
     let output = hdiutil(&args);
-    let [first, second] = ["FXTEST", "FXTEST2"].map(|name| d.join(name));
+    let [first, second] = ["FXONE", "FXTWO"].map(|name| d.join(name));
     let written = fs::write(second.join("b.txt"), "b");
     let one = eject_patiently(&first);
     let content = fs::read_to_string(second.join("b.txt"));
+    let first_is_open = crate::mac::places::mount(&first).is_some();
     let both = eject_patiently(&second);
-    let attached = is_attached(&image);
+    let attached = is_attached(&file);
     // Takes the whole image along, if it is still there.
     for volume in [&first, &second] {
         hdiutil(&["detach".as_ref(), volume.as_os_str(), "-force".as_ref()]);
@@ -592,9 +618,51 @@ fn other_volumes_of_the_device_stay_open() {
         one.as_ref().is_err_and(|e| e.contains("do not unplug")),
         "{one:?}"
     );
+    assert!(!first_is_open);
     assert_eq!(content.unwrap(), "b");
     assert_eq!(both, Ok(()));
     assert!(!attached);
+}
+
+/// Another volume in the place of the Trash is not the Trash.
+#[test]
+fn a_volume_in_the_place_of_the_trash_is_refused() {
+    let image = Image::new("APFS", 20);
+    write(&image.at("precious.txt"), "a");
+    let number = facts(&image.at("precious.txt")).inode;
+    image.detach();
+    let (_t, home) = temp();
+    let at = home.join(".Trash");
+    fs::create_dir(&at).unwrap();
+    let args = ["attach", "-nobrowse", "-noautoopen", "-mountpoint"];
+    let mut args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+    let file = image.file();
+    args.extend([at.as_os_str(), file.as_os_str()]);
+    let output = hdiutil(&args);
+    let looked_at = super::emptying::list(&home, &fx_core::CancelToken::new());
+    let mut seen = fx_core::ops::TrashTimes::new();
+    if let Ok(facts) = fs::metadata(at.join("precious.txt")) {
+        use std::os::unix::fs::MetadataExt;
+        seen.insert(number, (facts.ctime(), facts.ctime_nsec()));
+    }
+    let knobs = Knobs {
+        home: Some(home.clone()),
+        ..Knobs::default()
+    };
+    let request = OpRequest::EmptyTrash {
+        items: vec![fx_core::ops::TrashItem {
+            path: at.join("precious.txt"),
+            number,
+        }],
+        seen: seen.into(),
+    };
+    let outcome = run_with(request, knobs);
+    let content = fs::read_to_string(at.join("precious.txt"));
+    hdiutil(&["detach".as_ref(), at.as_os_str(), "-force".as_ref()]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(looked_at.is_err(), "{looked_at:?}");
+    assert_eq!(content.unwrap(), "a", "{outcome:?}");
+    assert_eq!(outcome.errors.len(), 1, "{outcome:?}");
 }
 
 /// A volume that hangs in the Trash is not a part of it.
@@ -622,8 +690,8 @@ fn other_volumes_in_the_trash_are_left_alone() {
     };
     let request = OpRequest::EmptyTrash {
         items: before.items,
-        // Far in the future, so that only the volume itself can stop it.
-        listed: std::time::SystemTime::now() + std::time::Duration::from_secs(9999),
+        // Only the volume itself can stop it.
+        seen: super::emptying_tests::seen_everywhere(&home),
     };
     let outcome = run_with(request, knobs);
     let content = fs::read_to_string(at.join("precious.txt"));

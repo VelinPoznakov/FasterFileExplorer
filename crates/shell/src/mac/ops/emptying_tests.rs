@@ -5,10 +5,11 @@ use super::tests::*;
 use super::*;
 use crate::types::Trash;
 use fx_core::CancelToken;
-use fx_core::ops::TrashItem;
+use fx_core::ops::{TrashItem, TrashTimes};
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
-use std::time::{Duration, SystemTime};
+use std::sync::Arc;
+use std::time::Duration;
 
 /// A home folder with a Trash, and things around it that must stay.
 fn home() -> (tempfile::TempDir, PathBuf) {
@@ -37,8 +38,22 @@ fn knobs(home: &Path) -> Knobs {
 fn request(trash: Trash) -> OpRequest {
     OpRequest::EmptyTrash {
         items: trash.items,
-        listed: trash.listed,
+        seen: trash.seen,
     }
+}
+
+/// As if all of this had been in the Trash when it was listed, so that only the place can stop a request.
+pub fn seen_everywhere(root: &Path) -> Arc<TrashTimes> {
+    let mut seen = TrashTimes::new();
+    let mut left = vec![root.to_owned()];
+    while let Some(path) = left.pop() {
+        let facts = fs::symlink_metadata(&path).unwrap();
+        seen.insert(facts.ino(), (facts.ctime(), facts.ctime_nsec()));
+        if facts.is_dir() {
+            left.extend(names(&path).iter().map(|n| path.join(n)));
+        }
+    }
+    Arc::new(seen)
 }
 
 /// The clock of the file system has to move on.
@@ -53,7 +68,6 @@ fn is_unhurt(home: &Path) {
 #[test]
 fn everything_that_was_listed_goes_and_nothing_else() {
     let (_t, d) = home();
-    pause();
     let trash = look(&d);
     let names_of = |trash: &Trash| -> Vec<_> {
         let names = trash.items.iter().map(|i| i.path.file_name().unwrap());
@@ -81,7 +95,6 @@ fn what_comes_later_stays() {
     write(&d.join("new.txt"), "new");
     write(&d.join("deep.txt"), "deep");
     write(&d.join("other.txt"), "other");
-    pause();
     let trash = look(&d);
     pause();
     // Another item, one with a name that was listed, and one inside of a listed folder.
@@ -105,7 +118,6 @@ fn what_comes_later_stays() {
 #[test]
 fn what_has_changed_stays() {
     let (_t, d) = home();
-    pause();
     let trash = look(&d);
     pause();
     write(&d.join(".Trash/a.txt"), "changed");
@@ -145,7 +157,7 @@ fn items_elsewhere_are_refused() {
     let count = items.len();
     let request = OpRequest::EmptyTrash {
         items: items.into(),
-        listed: SystemTime::now() + Duration::from_secs(9999),
+        seen: seen_everywhere(&d),
     };
     let outcome = run_with(request, knobs(&d));
     assert_eq!(outcome.errors.len(), count, "{outcome:?}");
@@ -157,7 +169,6 @@ fn items_elsewhere_are_refused() {
 #[test]
 fn a_link_in_its_place_is_refused() {
     let (_t, d) = home();
-    pause();
     let trash = look(&d);
     fs::rename(d.join(".Trash"), d.join("aside")).unwrap();
     symlink(d.join("aside"), d.join(".Trash")).unwrap();
@@ -173,7 +184,6 @@ fn a_link_in_its_place_is_refused() {
 fn links_that_appear_later_are_not_followed() {
     let (_t, d) = home();
     let (folder, documents) = (d.join(".Trash/folder"), d.join("Documents"));
-    pause();
     let trash = look(&d);
     let hook = interfering(knobs(&d), Moment::Deleting, "b.txt", {
         let folder = folder.clone();
@@ -218,7 +228,7 @@ fn what_cannot_be_looked_at_is_left_to_the_finder() {
 fn tests_have_no_trash_of_their_own() {
     let request = OpRequest::EmptyTrash {
         items: Vec::new(),
-        listed: SystemTime::now(),
+        seen: Arc::default(),
     };
     assert_eq!(run(request).errors.len(), 1);
 }
@@ -227,7 +237,6 @@ fn tests_have_no_trash_of_their_own() {
 fn locked_items_and_cancelling() {
     let (_t, d) = home();
     lock(&d.join(".Trash/a.txt"), true);
-    pause();
     let outcome = run_with(request(look(&d)), knobs(&d));
     lock(&d.join(".Trash/a.txt"), false);
     assert_eq!(outcome.errors.len(), 1, "{outcome:?}");
@@ -237,4 +246,22 @@ fn locked_items_and_cancelling() {
     stopped.cancel();
     assert!(list(&d, &stopped).is_err());
     is_unhurt(&d);
+}
+
+/// The times come from the disk, and their order says nothing.
+#[test]
+fn an_older_time_is_a_change_as_well() {
+    let (_t, d) = home();
+    let trash = look(&d);
+    let mut seen = TrashTimes::clone(&trash.seen);
+    let number = fs::metadata(d.join(".Trash/folder/sub")).unwrap().ino();
+    seen.get_mut(&number).unwrap().0 += 1000;
+    let request = OpRequest::EmptyTrash {
+        items: trash.items,
+        seen: Arc::new(seen),
+    };
+    let outcome = run_with(request, knobs(&d));
+    assert_eq!(outcome.errors.len(), 1, "{outcome:?}");
+    assert_eq!(text(&d.join(".Trash/folder/sub/b.txt")), "123");
+    assert_eq!(names(&d.join(".Trash")), [".DS_Store", "folder"]);
 }

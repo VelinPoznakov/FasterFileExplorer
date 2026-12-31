@@ -1,5 +1,5 @@
 //! Taking off drives, and disconnecting from servers.
-use super::places::{all_mounts, is_ejectable, mount, source};
+use super::places::{all_mounts, is_ejectable, mount, mounted_at, source};
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::NSWorkspace;
 use objc2_foundation::NSURL;
@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 /// The system has only this number to say it.
 const IN_USE: isize = -47;
 
+const OTHERS_OPEN: &str = "This drive is closed, but do not unplug it yet: another part of the same device is still open. Eject that as well.";
+
 /// WORKER: takes as long as the disk needs to write what is left.
 pub fn eject(root: &Path) -> Result<(), String> {
     let mounted = mount(root).ok_or("This drive is not connected any more.")?;
@@ -17,8 +19,37 @@ pub fn eject(root: &Path) -> Result<(), String> {
     if !is_ejectable(&mounted) {
         return Err("This drive is built into the computer. It cannot be ejected.".into());
     }
-    let disk = disk_of(&source(&mounted));
-    let device = disk.as_deref().and_then(device_of);
+    let Some(disk) = disk_of(&source(&mounted)) else {
+        return eject_all(root);
+    };
+    let device = device_of(&disk);
+    // The system may close everything on a device when one volume is ejected. The user has been asked about this one only.
+    if device.as_deref().is_none_or(|d| has_others(d, root)) {
+        let path = root.to_str().ok_or("The name is not valid there.")?;
+        return Err(match diskutil(&["unmount", path]) {
+            Some(_) => OTHERS_OPEN.into(),
+            None => "macOS could not close this drive. It may still be in use.".into(),
+        });
+    }
+    eject_all(root)?;
+    // With APFS, the system closes the volume and leaves the device alone, even if there is nothing else on it.
+    let device = device.as_deref().unwrap_or(&disk);
+    for _ in 0..3 {
+        if is_gone(&disk) {
+            return Ok(());
+        }
+        if has_others(device, root) {
+            return Err(OTHERS_OPEN.into());
+        }
+        diskutil(&["eject", device]);
+    }
+    if is_gone(&disk) {
+        return Ok(());
+    }
+    Err("This drive is closed, but macOS has not let go of the device yet. Wait a little before you unplug it.".into())
+}
+
+fn eject_all(root: &Path) -> Result<(), String> {
     autoreleasepool(|_| {
         let url = NSURL::from_directory_path(root).ok_or("The name is not valid there.")?;
         NSWorkspace::sharedWorkspace()
@@ -28,14 +59,7 @@ pub fn eject(root: &Path) -> Result<(), String> {
                 // In the language of the user.
                 _ => e.localizedDescription().to_string(),
             })
-    })?;
-    // With APFS, the system closes the volume and leaves the device alone, even if there is nothing else on it.
-    match disk {
-        Some(disk) if !is_gone(&disk) && !device.is_some_and(|d| let_go(&d)) => {
-            Err("This drive is closed, but do not unplug it yet: another part of the same device is still open. Eject that as well.".into())
-        }
-        _ => Ok(()),
-    }
+    })
 }
 
 /// "disk4" for something mounted from "/dev/disk4s1". `None` for servers.
@@ -88,17 +112,17 @@ fn physical(info: &str, disk: &str) -> Option<String> {
     }
 }
 
-/// Only if nothing on the device is open any more: other volumes are not closed without a question.
-fn let_go(device: &str) -> bool {
-    let mut open = all_mounts()
-        .iter()
-        .filter_map(|m| disk_of(&source(m)))
-        .collect::<Vec<_>>();
-    open.sort();
-    open.dedup();
-    // Not knowing it counts as open.
-    let elsewhere = |disk: &String| device_of(disk).is_some_and(|d| d != device);
-    open.iter().all(elsewhere) && diskutil(&["eject", device]).is_some()
+/// Whether anything but `root` is open on the device. Not knowing it counts as open.
+fn has_others(device: &str, root: &Path) -> bool {
+    all_mounts().iter().any(|m| {
+        let at = mounted_at(m);
+        at != root
+            && disk_of(&source(m)).is_some_and(|disk| match device_of(&disk) {
+                Some(other) => other == device,
+                // Perhaps it was taken off just now.
+                None => mount(at).is_some(),
+            })
+    })
 }
 
 #[cfg(test)]

@@ -111,6 +111,11 @@ pub(super) fn mount(root: &Path) -> Option<libc::statfs> {
         .find(|m| text(&m.f_mntonname) == root.as_os_str())
 }
 
+/// The folder in which it is shown.
+pub(super) fn mounted_at(m: &libc::statfs) -> &Path {
+    Path::new(text(&m.f_mntonname))
+}
+
 /// The device or server that it comes from.
 pub(super) fn source(m: &libc::statfs) -> String {
     text(&m.f_mntfromname).to_string_lossy().into_owned()

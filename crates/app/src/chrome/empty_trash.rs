@@ -107,7 +107,7 @@ impl Tool for EmptyTrash {
                 label: tr("Empty Recycle Bin").into(),
                 request: OpRequest::EmptyTrash {
                     items: trash.items,
-                    listed: trash.listed,
+                    seen: trash.seen,
                 },
             });
             return true;
@@ -122,7 +122,7 @@ mod tests {
     use super::*;
     use egui_kittest::kittest::{NodeT, Queryable};
     use fx_core::ops::TrashItem;
-    use std::time::SystemTime;
+    use std::sync::Arc;
 
     fn found(found: Result<Trash, String>) -> EmptyTrash {
         EmptyTrash {
@@ -139,7 +139,7 @@ mod tests {
         Trash {
             items: (0..count).map(item).collect(),
             bytes: 2048,
-            listed: SystemTime::UNIX_EPOCH,
+            seen: Arc::new([(1, (2, 3))].into()),
         }
     }
 
@@ -155,8 +155,8 @@ mod tests {
         let [Action::RunOp { request, .. }] = ui.state().actions() else {
             panic!("{:?}", ui.state().actions());
         };
-        let Trash { items, listed, .. } = trash(3);
-        assert_eq!(*request, OpRequest::EmptyTrash { items, listed });
+        let Trash { items, seen, .. } = trash(3);
+        assert_eq!(*request, OpRequest::EmptyTrash { items, seen });
     }
 
     #[test]

@@ -2,15 +2,15 @@
 //! `run` deletes only that. If anything cannot be looked at, the whole thing is left to the Finder.
 //!
 //! Only `~/.Trash`: the folder itself must not be a link, nothing in it is followed, and other volumes are not entered.
-use super::disk::{self, CHANGED, Dir, Facts, Time, Trouble};
+use super::disk::{self, CHANGED, Dir, Facts, Trouble};
 use super::{Engine, Folder, is_in_trash, removing, tree};
 use crate::types::Trash;
 use fx_core::CancelToken;
-use fx_core::ops::TrashItem;
+use fx_core::ops::{TrashItem, TrashTimes};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::SystemTime;
+use std::sync::Arc;
 
 const NAME: &str = ".Trash";
 /// How the Finder shows the folder, and where things came from. No item, and it stays.
@@ -31,16 +31,12 @@ pub fn list_trash(cancel: &CancelToken) -> Result<Trash, String> {
 /// `home`: the folder with the Trash in it.
 pub(super) fn list(home: &Path, cancel: &CancelToken) -> Result<Trash, String> {
     disk::allow_many_files();
-    let listed = SystemTime::now();
-    let mut trash = Trash {
-        items: Vec::new(),
-        bytes: 0,
-        listed,
-    };
+    let (mut items, mut bytes) = (Vec::new(), 0);
+    let mut seen = TrashTimes::new();
     let dir = match open(home) {
         Ok(dir) => dir,
         // Never used so far.
-        Err(e) if e.is_gone() => return Ok(trash),
+        Err(e) if e.is_gone() => return Ok(Trash::default()),
         Err(e) => return Err(why(&e).into()),
     };
     let device = dir.facts().map_err(|e| why(&e))?.device;
@@ -51,13 +47,17 @@ pub(super) fn list(home: &Path, cancel: &CancelToken) -> Result<Trash, String> {
         let Some(facts) = dir.look(&name).map_err(|_| NOT_ALL)? else {
             continue;
         };
-        trash.bytes += size(&dir, &name, &facts, device, 0, cancel).map_err(|_| NOT_ALL)?;
-        trash.items.push(TrashItem {
+        bytes += size(&dir, &name, &facts, device, 0, &mut seen, cancel).map_err(|_| NOT_ALL)?;
+        items.push(TrashItem {
             path: home.join(NAME).join(&name),
             number: facts.inode,
         });
     }
-    Ok(trash)
+    Ok(Trash {
+        items,
+        bytes,
+        seen: Arc::new(seen),
+    })
 }
 
 fn why(e: &Trouble) -> &'static str {
@@ -68,16 +68,23 @@ fn why(e: &Trouble) -> &'static str {
 }
 
 fn open(home: &Path) -> disk::Result<Dir> {
-    Dir::open(home)?.child(OsStr::new(NAME))
+    let home = Dir::open(home)?;
+    let dir = home.child(OsStr::new(NAME))?;
+    // Another volume in its place.
+    if dir.facts()?.device != home.facts()?.device {
+        return Err(tree::OTHER_DRIVE.into());
+    }
+    Ok(dir)
 }
 
-/// Of an item with everything in it.
+/// Of an item with everything in it. Everything goes into `seen`.
 fn size(
     dir: &Dir,
     name: &OsStr,
     facts: &Facts,
     device: i32,
     depth: u32,
+    seen: &mut TrashTimes,
     cancel: &CancelToken,
 ) -> disk::Result<u64> {
     /// This runs on an ordinary thread.
@@ -87,6 +94,11 @@ fn size(
     }
     if facts.device != device || depth > MAX_DEPTH {
         return Err(tree::OTHER_DRIVE.into());
+    }
+    let now = time(facts);
+    // Another name of the same file.
+    if seen.insert(facts.inode, now).is_some_and(|t| t != now) {
+        return Err(CHANGED.into());
     }
     if !facts.is_dir() {
         return Ok(facts.size);
@@ -99,14 +111,14 @@ fn size(
     let mut sum = 0;
     for name in inside.names()? {
         if let Some(facts) = inside.look(&name)? {
-            sum += size(&inside, &name, &facts, device, depth + 1, cancel)?;
+            sum += size(&inside, &name, &facts, device, depth + 1, seen, cancel)?;
         }
     }
     Ok(sum)
 }
 
 /// Deletes those of `items` that are still what they were when they were listed.
-pub fn run(engine: &Engine, items: &[TrashItem], listed: SystemTime) {
+pub fn run(engine: &Engine, items: &[TrashItem], seen: &TrashTimes) {
     let shared = &engine.shared;
     let refuse = |text: &str| shared.error(Path::new(""), text);
     let Some(home) = home(engine) else {
@@ -126,9 +138,6 @@ pub fn run(engine: &Engine, items: &[TrashItem], listed: SystemTime) {
         Ok(_) => return refuse(NOT_ALL),
         Err(e) => return refuse(why(&e)),
     };
-    let Some(listed) = Time::of(listed) else {
-        return refuse(NOT_ALL);
-    };
     let mut selected = Vec::new();
     for TrashItem { path, number } in items {
         let name = path.file_name();
@@ -137,19 +146,18 @@ pub fn run(engine: &Engine, items: &[TrashItem], listed: SystemTime) {
             continue;
         }
         match engine.look_up(path, folder.clone()) {
-            Ok(item) if item.facts.inode != *number || item.facts.touched > listed => {
-                shared.error(path, NEWER);
-            }
-            Ok(item) => match engine.refusal(&item) {
-                Some(refusal) => shared.error(path, refusal),
-                None => selected.push(item),
+            Ok(item) if item.facts.inode != *number => shared.error(path, NEWER),
+            Ok(item) => match (engine.refusal(&item), changed(&item.facts, Some(seen))) {
+                (Some(refusal), _) => shared.error(path, refusal),
+                (None, Some(e)) => shared.error(path, &e.text()),
+                (None, None) => selected.push(item),
             },
             // The Finder was faster.
             Err(e) if e.is_gone() => {}
             Err(e) => shared.error(path, &e.text()),
         }
     }
-    removing::run(engine, selected, Some(listed));
+    removing::run(engine, selected, Some(seen));
 }
 
 #[cfg(not(test))]
@@ -175,8 +183,12 @@ impl Engine {
 }
 
 /// See `removing::run`.
-pub fn is_newer(facts: &Facts, listed: Option<Time>) -> Option<Trouble> {
-    listed
-        .is_some_and(|listed| facts.touched > listed)
+pub fn changed(facts: &Facts, seen: Option<&TrashTimes>) -> Option<Trouble> {
+    seen.is_some_and(|seen| seen.get(&facts.inode) != Some(&time(facts)))
         .then(|| NEWER.into())
+}
+
+/// Also changes when an item is moved, and no program can set it.
+fn time(facts: &Facts) -> (i64, i64) {
+    (facts.touched.seconds, facts.touched.nanoseconds)
 }

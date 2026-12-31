@@ -1,7 +1,8 @@
 //! What is in a folder, looked at once before anything is done with it.
 use super::Engine;
-use super::disk::{Dir, Facts, Kind, Result, Time, Trouble};
-use super::emptying::is_newer;
+use super::disk::{Dir, Facts, Kind, Result, Trouble};
+use super::emptying::changed;
+use fx_core::ops::TrashTimes;
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
@@ -46,7 +47,7 @@ pub struct Scan<'a> {
     /// Why an item cannot be worked on, if so.
     pub refuse: fn(&Dir, &OsStr, &Facts) -> Option<Trouble>,
     /// See `removing::run`.
-    pub listed: Option<Time>,
+    pub seen: Option<&'a TrashTimes>,
 }
 
 impl Scan<'_> {
@@ -106,7 +107,7 @@ impl Scan<'_> {
                 }
             };
             let refusal = if facts.device == self.device {
-                (self.refuse)(&dir, &name, &facts).or_else(|| is_newer(&facts, self.listed))
+                (self.refuse)(&dir, &name, &facts).or_else(|| changed(&facts, self.seen))
             } else {
                 Some(OTHER_DRIVE.into())
             };
