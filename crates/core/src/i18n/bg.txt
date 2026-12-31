@@ -622,6 +622,147 @@ tr: Какво заема място
 en: Find duplicate files
 tr: Намиране на еднакви файлове
 
+en: Finds files with exactly the same content, whatever their names are.
+tr: Намира файлове с напълно еднакво съдържание, независимо от имената им.
+
+en: Where to look
+tr: Къде да се търси
+
+en: Smallest size
+tr: Най-малък размер
+
+en: Include hidden items
+tr: Включване на скритите елементи
+
+en: Links, files that are only in the cloud, and the folders of the system and of programs are left out.
+tr: Връзките, файловете, които са само в облака, и папките на системата и на програмите се пропускат.
+
+en: This folder belongs to the system or to programs, which need all of their files. Choose another one.
+tr: Тази папка е на системата или на програми, на които са нужни всичките им файлове. Изберете друга.
+
+en: The search has stopped because of an internal error.
+tr: Търсенето спря заради вътрешна грешка.
+
+en: Looking for duplicate files...
+tr: Търсене на еднакви файлове...
+
+en1: Reading the folders: {n} file so far
+en: Reading the folders: {n} files so far
+tr1: Четене на папките: {n} файл досега
+tr: Четене на папките: {n} файла досега
+
+en: Comparing files of the same size: {percent} %
+tr: Сравняване на файловете с еднакъв размер: {percent} %
+
+en1: {n} group of equal files found, {size} can be freed
+en: {n} groups of equal files found, {size} can be freed
+tr1: Намерена е {n} група еднакви файлове, може да се освободят {size}
+tr: Намерени са {n} групи еднакви файлове, може да се освободят {size}
+
+en: No duplicate files found
+tr: Няма намерени еднакви файлове
+
+en1: {n} group of equal files, {size} can be freed
+en: {n} groups of equal files, {size} can be freed
+tr1: {n} група еднакви файлове, може да се освободят {size}
+tr: {n} групи еднакви файлове, може да се освободят {size}
+
+en: Select all but the newest
+tr: Избиране на всички без най-новия
+
+en: The newest file of each group stays
+tr: Най-новият файл от всяка група остава
+
+en: Select all but the oldest
+tr: Избиране на всички без най-стария
+
+en: The oldest file of each group stays
+tr: Най-старият файл от всяка група остава
+
+en: Select the files that you do not need. One of each group always stays.
+tr: Изберете файловете, които не са ви нужни. По един от всяка група винаги остава.
+
+en1: {n} file goes to the Recycle Bin.
+en: {n} files go to the Recycle Bin.
+tr1: {n} файл отива в кошчето.
+tr: {n} файла отиват в кошчето.
+
+en1: {n} file selected, {size}
+en: {n} files selected, {size}
+tr1: Избран е {n} файл, {size}
+tr: Избрани са {n} файла, {size}
+
+en: New search
+tr: Ново търсене
+
+en1: {n} file was looked at. Files smaller than {size} were left out.
+en: {n} files were looked at. Files smaller than {size} were left out.
+tr1: Прегледан е {n} файл. Файловете под {size} са пропуснати.
+tr: Прегледани са {n} файла. Файловете под {size} са пропуснати.
+
+en1: {n} file could not be read.
+en: {n} files could not be read.
+tr1: {n} файл не можа да бъде прочетен.
+tr: {n} файла не можаха да бъдат прочетени.
+
+en1: {n} file changed during the search.
+en: {n} files changed during the search.
+tr1: {n} файл се промени по време на търсенето.
+tr: {n} файла се промениха по време на търсенето.
+
+en1: {n} folder could not be opened.
+en: {n} folders could not be opened.
+tr1: {n} папка не можа да бъде отворена.
+tr: {n} папки не можаха да бъдат отворени.
+
+en1: Move {n} file to the Recycle Bin?
+en: Move {n} files to the Recycle Bin?
+tr1: Да се премести ли {n} файл в кошчето?
+tr: Да се преместят ли {n} файла в кошчето?
+
+en: At least one file of each group stays where it is.
+tr: Поне един файл от всяка група остава на мястото си.
+
+en: {size} will be free once the Recycle Bin is emptied.
+tr: {size} ще се освободят, когато кошчето се изпразни.
+
+en: Making sure that nothing has changed...
+tr: Проверка дали нещо не се е променило...
+
+en1: {n} file stays where it is
+en: {n} files stay where they are
+tr1: {n} файл остава на мястото си
+tr: {n} файла остават на местата си
+
+en: It has changed since it was compared.
+tr: Променен е, след като беше сравнен.
+
+en: The equal file that was to stay is gone or has changed.
+tr: Еднаквият файл, който трябваше да остане, липсва или е променен.
+
+en: Continue
+tr: Продължаване
+
+en: Equal files
+tr: Еднакви файлове
+
+en1: {n} equal file of {size}
+en: {n} equal files of {size}
+tr1: {n} еднакъв файл от {size}
+tr: {n} еднакви файла по {size}
+
+en: {size} can be freed
+tr: Може да се освободят {size}
+
+en: Delete {name} in {folder}
+tr: Изтриване на {name} в {folder}
+
+en: This file has several names (hard links). Deleting one of them frees nothing.
+tr: Този файл има няколко имена (твърди връзки). Изтриването на едно от тях не освобождава място.
+
+en: One file of each group always stays.
+tr: По един файл от всяка група винаги остава.
+
 en: Compare folders
 tr: Сравняване на папки
 

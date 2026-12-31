@@ -101,6 +101,8 @@ pub struct ChromeState {
     side: sidepane::SideState,
     menus: menu::Menus,
     dialogs: dialogs::Dialogs,
+    /// Results of the search for equal files, put aside to look at one of them.
+    duplicates: Option<Box<duplicates::Duplicates>>,
     palette: Option<palette::Palette>,
     toasts: toasts::Toasts,
     ops_panel: ops_panel::OpsPanel,
@@ -164,6 +166,7 @@ impl ChromeState {
             side: Default::default(),
             menus: Default::default(),
             dialogs: Default::default(),
+            duplicates: None,
             palette: None,
             toasts: Default::default(),
             ops_panel: Default::default(),

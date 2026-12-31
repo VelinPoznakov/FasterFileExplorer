@@ -76,3 +76,16 @@ tr: macOS could not start another thread.
 
 msg: Windows needs this folder. It cannot be deleted or moved.
 tr: macOS needs this folder. It cannot be deleted or moved.
+
+en1: {n} file goes to the Recycle Bin.
+en: {n} files go to the Recycle Bin.
+tr1: {n} file goes to the Trash.
+tr: {n} files go to the Trash.
+
+en1: Move {n} file to the Recycle Bin?
+en: Move {n} files to the Recycle Bin?
+tr1: Move {n} file to the Trash?
+tr: Move {n} files to the Trash?
+
+en: {size} will be free once the Recycle Bin is emptied.
+tr: {size} will be free once the Trash is emptied.
