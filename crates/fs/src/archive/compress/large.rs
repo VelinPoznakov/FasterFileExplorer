@@ -404,7 +404,7 @@ pub(super) fn verify(zip: &Path, large: &HashMap<String, Written>) -> Result<(),
     let mut reader = file.try_clone().map_err(|e| e.to_string())?;
     let len = file.metadata().map_err(|e| e.to_string())?.len();
     let wrong = |_| WRONG.to_owned();
-    let index = Index::read(file, len, &crate::text::oem()).map_err(|_| WRONG)?;
+    let index = Index::read(file, len, crate::text::oem()).map_err(|_| WRONG)?;
     let mut found = 0;
     for (at, item) in index.items.iter().enumerate() {
         let Some(expected) = large.get(&item.name) else {

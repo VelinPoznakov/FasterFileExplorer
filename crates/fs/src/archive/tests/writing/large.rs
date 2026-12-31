@@ -46,7 +46,8 @@ fn fill_folder(src: &Path) {
     for i in 0..40 {
         fs::write(src.join(format!("small/{i}.txt")), text(i * 997)).unwrap();
     }
-    let kinds: [(&str, fn(usize) -> Vec<u8>); 4] = [
+    type Make = fn(usize) -> Vec<u8>;
+    let kinds: [(&str, Make); 4] = [
         ("нули.bin", |len| vec![0; len]),
         ("шум", noise),
         ("текст.txt", text),
@@ -204,9 +205,22 @@ fn run(program: &str, args: &[&std::ffi::OsStr]) {
 }
 
 #[cfg(windows)]
-fn read_by_others(zip: &Path, src: &Path, work: &Path) {
-    // .NET checks sizes and checksums, and so does tar, which here reads only what is in front of the files.
-    let dest = work.join("net");
+#[test]
+#[ignore = "slow: uses PowerShell and tar"]
+fn other_programs_can_read_it() {
+    let t = tempfile::tempdir().unwrap();
+    let (src, plain) = (t.path().join("src"), t.path().join("plain"));
+    fill_folder(&src);
+    // The tar of Windows cannot read Cyrillic names on every computer.
+    fs::create_dir(&plain).unwrap();
+    for (i, content) in tree(&src).into_values().flatten().enumerate() {
+        fs::write(plain.join(format!("{i}")), content).unwrap();
+    }
+    let (zip, plain_zip) = (t.path().join("a.zip"), t.path().join("b.zip"));
+    for (from, to) in [(&src, &zip), (&plain, &plain_zip)] {
+        assert!(compress(std::slice::from_ref(from), to).errors.is_empty());
+    }
+    let dest = t.path().join("dest");
     let script = format!(
         "$ErrorActionPreference = 'Stop'; Expand-Archive -LiteralPath '{}' -DestinationPath '{}'",
         zip.display(),
@@ -216,33 +230,23 @@ fn read_by_others(zip: &Path, src: &Path, work: &Path) {
         "powershell.exe",
         &["-NoProfile", "-Command", &script].map(std::ffi::OsStr::new),
     );
-    let name = src.file_name().unwrap();
-    assert!(tree(&dest.join(name)) == tree(src), "Expand-Archive");
-    fs::remove_dir_all(&dest).unwrap();
-    for streamed in [false, true] {
-        fs::create_dir(&dest).unwrap();
-        let mut tar = std::process::Command::new("C:/Windows/System32/tar.exe");
-        tar.arg("-xf")
-            .arg(if streamed { Path::new("-") } else { zip });
-        tar.arg("-C").arg(&dest);
-        tar.stdin(File::open(zip).unwrap());
-        let out = tar.output().unwrap();
-        assert!(out.status.success(), "{out:?}");
-        assert!(tree(&dest.join(name)) == tree(src), "tar {streamed}");
+    assert!(tree(&dest.join("src")) == tree(&src), "Expand-Archive");
+    // From a pipe it goes only by what is written in front of the files, not by the directory at the end.
+    for piped in [false, true] {
         fs::remove_dir_all(&dest).unwrap();
+        fs::create_dir(&dest).unwrap();
+        let from = if piped { Path::new("-") } else { &plain_zip };
+        let out = std::process::Command::new("C:/Windows/System32/tar.exe")
+            .arg("-xf")
+            .arg(from)
+            .arg("-C")
+            .arg(&dest)
+            .stdin(File::open(&plain_zip).unwrap())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(tree(&dest.join("plain")) == tree(&plain), "tar {piped}");
     }
-}
-
-#[cfg(windows)]
-#[test]
-#[ignore = "slow: uses PowerShell and tar"]
-fn other_programs_can_read_it() {
-    let t = tempfile::tempdir().unwrap();
-    let src = t.path().join("src");
-    fill_folder(&src);
-    let zip = t.path().join("a.zip");
-    assert!(compress(std::slice::from_ref(&src), &zip).errors.is_empty());
-    read_by_others(&zip, &src, t.path());
 }
 
 /// More than 2 GB, where the 64-bit format begins, and more than 4 GB, where nothing else is possible; also in the archive.
