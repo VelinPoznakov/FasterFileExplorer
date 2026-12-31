@@ -31,6 +31,9 @@ use windows::Win32::Storage::FileSystem::{
 
 /// From this size on a file counts as big: at most two of them are copied at the same time.
 const BIG: u64 = 8 << 20;
+/// The same for drives that work at many places at once. Such a file is copied by several threads already. (30 videos of
+/// 20 MB: 0.14 s instead of 0.20 with two at a time.)
+const BIG_FAST: u64 = large::WORTH;
 /// The same for drives that are to write one larger file at a time (`Volume::one_by_one`). On a USB stick files below that
 /// were faster two at a time, pictures of some megabytes one by one.
 const BIG_ALONE: u64 = 1 << 20;
@@ -736,11 +739,15 @@ impl<'a> Copying<'a> {
             let failed = Mutex::new(Vec::new());
             let places = self.spread(&mut waiting);
             let alone = self.volume.one_by_one;
-            let queue = Mutex::new(Queue::new(&self.files, &waiting, alone));
-            let big = queue.lock().from;
+            let big = match (alone, self.threads > 2) {
+                (true, _) => BIG_ALONE,
+                (false, true) => BIG_FAST,
+                (false, false) => BIG,
+            };
+            let queue = Mutex::new(Queue::new(&self.files, &waiting, big, alone));
             let board = Board::new(&self, waiting.iter().copied());
             crew.run(
-                self.threads.min(places.max(3)).min(waiting.len()),
+                self.at_once(places, &waiting),
                 || queue.lock().next(),
                 |i| {
                     let file = &self.files[i];
@@ -906,6 +913,19 @@ impl<'a> Copying<'a> {
             .map(|&i| self.place(self.files[i].folder))
             .collect::<HashSet<_>>()
             .len()
+    }
+
+    /// The number of threads for these files, which are in so many folders. Creating files in the same folder means waiting
+    /// for each other, so more than three do not help there, unless the contents take longer than that (200 photos: 0.34 s
+    /// with twelve, 0.45 with three).
+    fn at_once(&self, places: usize, waiting: &[usize]) -> usize {
+        let bytes: u64 = waiting.iter().map(|&i| self.files[i].size).sum();
+        let places = if bytes / waiting.len() as u64 >= LARGE {
+            waiting.len()
+        } else {
+            places.max(3)
+        };
+        self.threads.min(places).min(waiting.len())
     }
 
     /// Creates the folders level by level, so that each finds the one it belongs into.
@@ -1620,21 +1640,17 @@ struct Queue {
     small: Vec<usize>,
     big: Vec<usize>,
     big_active: usize,
-    /// The size from which on a file is big.
-    from: u64,
     /// Big ones after all the others, and one by one.
     alone: bool,
 }
 
 impl Queue {
-    fn new(files: &[File], waiting: &[usize], alone: bool) -> Self {
-        let from = if alone { BIG_ALONE } else { BIG };
+    fn new(files: &[File], waiting: &[usize], from: u64, alone: bool) -> Self {
         let (big, small) = waiting.iter().rev().partition(|&&i| files[i].size >= from);
         Self {
             small,
             big,
             big_active: 0,
-            from,
             alone,
         }
     }
@@ -1643,7 +1659,8 @@ impl Queue {
     fn next(&mut self) -> Option<usize> {
         let limit = match (self.alone, self.small.is_empty()) {
             (false, true) => 2,
-            (false, false) | (true, true) => 1,
+            (false, false) => 1,
+            (true, true) => 1,
             (true, false) => 0,
         };
         if self.big_active < limit
@@ -1741,7 +1758,8 @@ mod tests {
         };
         let files: Vec<File> = sizes.iter().map(file).collect();
         let waiting: Vec<usize> = (0..files.len()).collect();
-        let mut queue = Queue::new(&files, &waiting, alone);
+        let from = if alone { BIG_ALONE } else { BIG };
+        let mut queue = Queue::new(&files, &waiting, from, alone);
         let (mut threads, mut active, mut steps) = (2, Vec::new(), Vec::new());
         loop {
             while active.len() < threads {
@@ -1754,7 +1772,7 @@ mod tests {
                 return steps;
             }
             steps.push(active.clone());
-            if files[active.remove(0)].size >= queue.from {
+            if files[active.remove(0)].size >= from {
                 queue.big_active -= 1;
             }
         }
