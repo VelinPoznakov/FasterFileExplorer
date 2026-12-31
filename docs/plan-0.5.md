@@ -18,9 +18,25 @@ Medians on a Ryzen 7 8845HS with a built-in SSD and warm cache; "Windows" is Rob
 | Zip 20,000 small files | 1.84 s | 1.34 s | 14.7 s |
 | Zip one file of 500 MB | 8.5 s | 0.9 s | 11.0 s |
 
+Later the same day, measured against the state above and in other conditions, so only comparable with each other:
+
+| | above | now | Robocopy |
+|---|---|---|---|
+| Copy 200 photos, 1 GB | 0.225 s | 0.206 s | 0.161 s |
+| Copy 30 videos of 20 MB | 0.123 s | 0.114 s | 0.099 s |
+| Copy one file of 5 MB, app already open | 18.8 ms | 7.4 ms | |
+| Copy one file of 10 KB, app already open | 15.0 ms | 4.0 ms | |
+| Delete one small file for good, app already open | 4.6 ms | 1.7 ms | |
+
+The first two include starting the measuring program, which takes about 20 ms longer for ours than for Robocopy. A copy now gets its final
+name while the system still has it open, and what kind of drive a folder is on is asked only once. If the app is killed in the moment between
+the new name and the end of the copy, the file is complete, but has the current date. As before, the contents are not forced onto the drive
+after a copy (only after a move), so a power failure right afterwards can still damage it.
+
 Tried and left out, because it was not faster or not safe: reading and writing ourselves instead of `CopyFile`; closing files on other
 threads; 24 threads; writing without a temporary name; reserving space as FastCopy does and asking for Dev Drives (both need
-administrator rights); unpacking each block of a zip file again as a check (8 % slower); more than 8 threads for extracting.
+administrator rights); unpacking each block of a zip file again as a check (8 % slower); more than 8 threads for extracting;
+short temporary names, and one thread that does all the renaming.
 
 ## 2. New functions
 
