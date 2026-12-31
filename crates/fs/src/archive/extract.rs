@@ -1,7 +1,7 @@
 use super::folder::Folder;
 use super::index::{self, Content, Index, Item, NEW_DIR_MODE};
 use super::job::Job;
-use super::output::{Unfinished, create_unique, is_disk_full, message};
+use super::output::{Unfinished, create_unique, fill, is_disk_full, message};
 use super::plan::{self, Plan};
 use super::sevenzip::TOO_MUCH_MEMORY;
 #[cfg(windows)]
@@ -711,20 +711,6 @@ impl<'a> Output<'a> {
             }
         }
     }
-}
-
-/// Read until the buffer is full or the item ends (then the checksum has been verified).
-fn fill(source: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
-    let mut len = 0;
-    while len < buffer.len() {
-        match source.read(&mut buffer[len..]) {
-            Ok(0) => break,
-            Ok(n) => len += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(len)
 }
 
 #[cfg(test)]

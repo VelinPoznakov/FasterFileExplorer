@@ -1234,6 +1234,7 @@ version = "0.4.0"
 dependencies = [
  "crc32fast",
  "crossbeam-channel",
+ "flate2",
  "fx_core",
  "libc",
  "memchr",
