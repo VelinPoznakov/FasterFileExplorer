@@ -10,6 +10,7 @@ use fx_core::Location;
 use fx_core::i18n::{tr_msg, trf, trn};
 use fx_core::ops::OpRecord;
 use fx_core::tags::{Change, MAX_TAGGED, Stored, Tag, TagSet, Tags};
+use rayon::prelude::*;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -241,19 +242,25 @@ pub fn pump(ctx: &egui::Context, app: &mut App) {
 
 /// Tags of the selected items: those that all of them have, and those that any of them has.
 pub fn of_selection(app: &App) -> (TagSet, TagSet) {
-    let tags = &app.tags.now;
-    if tags.is_empty() {
-        return (TagSet::NONE, TagSet::NONE);
+    let (tags, pane) = (&app.tags.now, app.pane());
+    let none = (TagSet::NONE, TagSet::NONE);
+    let nothing_here = match pane.location() {
+        Location::Folder(dir) => tags.list(Some(dir)).next().is_none(),
+        _ => tags.is_empty(),
+    };
+    if nothing_here {
+        return none;
     }
-    let (mut all, mut any) = (TagSet::ALL, TagSet::NONE);
-    for path in app.pane().selected_paths() {
-        let set = tags.of(&path);
-        (all, any) = (all.and(set), any.or(set));
-        if all.is_empty() && any == TagSet::ALL {
-            break;
-        }
+    let paths = pane.selected_paths();
+    if paths.is_empty() {
+        return none;
     }
-    (all.and(any), any)
+    // With 200,000 selected items this would take half a second on one core.
+    let sets = paths.par_iter().with_min_len(256).map(|p| tags.of(p));
+    sets.map(|set| (set, set)).reduce(
+        || (TagSet::ALL, TagSet::NONE),
+        |a, b| (a.0.and(b.0), a.1.or(b.1)),
+    )
 }
 
 /// Give the tag to all selected items, or take it away if all have it.
