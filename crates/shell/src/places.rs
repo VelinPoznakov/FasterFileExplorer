@@ -34,7 +34,8 @@ use windows::Win32::System::WindowsProgramming::{
 };
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music,
-    FOLDERID_NetworkFolder, FOLDERID_Pictures, FOLDERID_Recent, FOLDERID_Videos, IEnumShellItems,
+    FOLDERID_NetworkFolder, FOLDERID_Pictures, FOLDERID_ProgramData, FOLDERID_ProgramFiles,
+    FOLDERID_ProgramFilesX86, FOLDERID_Recent, FOLDERID_Videos, FOLDERID_Windows, IEnumShellItems,
     IShellItem, IShellItem2, KF_FLAG_DEFAULT, SHFILEINFOW, SHGFI_DISPLAYNAME, SHGetFileInfoW,
     SHGetKnownFolderItem, SHGetKnownFolderPath, SHQUERYRBINFO, SHQueryRecycleBinW,
 };
@@ -78,6 +79,28 @@ pub fn known_folders() -> Vec<Place> {
         Some(Place { name, path })
     })
     .collect()
+}
+
+/// Folders of Windows and of programs, which need every file in them. Also those with the same names on the drive of
+/// `folder`: a second Windows, or programs installed there. Some may not exist.
+pub fn system_folders(folder: &Path) -> Vec<PathBuf> {
+    let _com = Apartment::enter();
+    let mut all: Vec<PathBuf> = [
+        FOLDERID_Windows,
+        FOLDERID_ProgramFiles,
+        FOLDERID_ProgramFilesX86,
+        FOLDERID_ProgramData,
+    ]
+    .iter()
+    .filter_map(known_path)
+    .collect();
+    if let Some(drive) = folder.ancestors().last() {
+        let names = all.iter().filter_map(|p| p.file_name());
+        let there: Vec<PathBuf> = names.map(|name| drive.join(name)).collect();
+        all.extend(there);
+        all.push(drive.join("WindowsApps"));
+    }
+    all
 }
 
 /// Case-insensitive key for removing duplicates.
@@ -688,6 +711,13 @@ mod tests {
         }
         data.extend(units.iter().flat_map(|u| u.to_le_bytes()));
         data
+    }
+
+    #[test]
+    fn folders_of_the_system() {
+        let all = system_folders(Path::new(r"X:\some\folder"));
+        assert!(all.contains(&crate::util::windows_dir()), "{all:?}");
+        assert!(all.contains(&PathBuf::from(r"X:\Program Files")), "{all:?}");
     }
 
     #[test]

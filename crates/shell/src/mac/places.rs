@@ -38,6 +38,29 @@ pub fn known_folders() -> Vec<Place> {
     paths.filter(|p| p.is_dir()).map(place).collect()
 }
 
+/// Folders of the system and of programs, which need every file in them. Some may not exist.
+pub fn system_folders(_: &Path) -> Vec<PathBuf> {
+    const FOLDERS: [&str; 12] = [
+        "/Applications",
+        "/Library",
+        "/Network",
+        "/System",
+        "/bin",
+        "/cores",
+        "/dev",
+        "/nix",
+        "/opt",
+        "/private",
+        "/sbin",
+        "/usr",
+    ];
+    let home = home();
+    let user = home
+        .iter()
+        .flat_map(|h| ["Library", "Applications"].map(|n| h.join(n)));
+    FOLDERS.iter().map(PathBuf::from).chain(user).collect()
+}
+
 fn place(path: PathBuf) -> Place {
     Place {
         name: display_name(&path),

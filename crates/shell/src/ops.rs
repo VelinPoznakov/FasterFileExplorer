@@ -70,6 +70,11 @@ const NOT_FOUND: &str = "This item could not be found. It may have been moved, r
 const EXISTS: &str = "There is already an item with this name in this location.";
 const INTO_ITSELF: &str = "The destination folder is inside the folder being copied or moved.";
 
+/// Whether the drive with this folder becomes slow when several large files are read at the same time.
+pub fn is_slow_in_parallel(folder: &Path) -> bool {
+    disk::one_by_one(folder)
+}
+
 /// Run a file operation on its own thread. Name collisions are put to the UI through `OpControl::ask`, all at once and
 /// before anything is changed; `hwnd` is only the owner of the few dialogs Windows itself may show (administrator
 /// rights, items that do not fit into the Recycle Bin). Supports every request except Compress / Extract (reports an

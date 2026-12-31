@@ -49,6 +49,12 @@ use transfer::{Mode, Taken};
 const INTO_ITSELF: &str = "The destination folder is inside the folder being copied or moved.";
 const WHOLE_DRIVE: &str = "A whole drive cannot be deleted or moved.";
 
+/// Whether the drive with this folder becomes slow when several large files are read at the same time. The one in the
+/// computer never does; others may be of any kind.
+pub fn is_slow_in_parallel(folder: &Path) -> bool {
+    folder.starts_with("/Volumes")
+}
+
 /// Runs a file operation on its own thread. Name collisions are put to the UI through `OpControl::ask`, all at once and
 /// before anything is changed. Supports every request except Compress and Extract (reports an error for those). Batch steps
 /// run in order on the same thread and share one handle.
