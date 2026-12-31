@@ -288,3 +288,17 @@ fn many_folders() {
     let first = all.get(all.rows()[0]).state;
     assert_eq!(first, State::Same);
 }
+
+/// Through a link as an example of a path that does not show it.
+#[test]
+fn folders_are_recognised_by_more_than_their_paths() {
+    let two = Two::new();
+    fs::create_dir_all(two.left.join("a/b")).unwrap();
+    let link = two.right.join("link");
+    junction(&link, &two.left.join("a"));
+    assert!(is_known_to_be_in(&link.join("b"), &two.left.join("a")));
+    assert!(is_known_to_be_in(&two.left.join("a/b"), &link));
+    assert!(is_known_to_be_in(&link, &two.left.join("a")));
+    assert!(!is_known_to_be_in(&two.left.join("a"), &link.join("b")));
+    assert!(!is_known_to_be_in(&two.left, &two.right));
+}

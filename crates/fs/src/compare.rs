@@ -1,4 +1,6 @@
 //! Reads two folders at the same time to find out what is different between them. Nothing is changed.
+#[cfg(windows)]
+use crate::index;
 use crate::index::{At, Buffers, Known};
 use crate::list::{self, RawEntry};
 use crate::read;
@@ -68,9 +70,12 @@ pub fn compare(
     };
     let (left_root, left_real) = read(Side::Left, left)?;
     let (right_root, right_real) = read(Side::Right, right)?;
+    let is_in = |inner: &Path, outer: &Path| {
+        is_same_or_inside(inner, outer) || is_known_to_be_in(inner, outer)
+    };
     match (
-        is_same_or_inside(&left_real, &right_real),
-        is_same_or_inside(&right_real, &left_real),
+        is_in(&left_real, &right_real),
+        is_in(&right_real, &left_real),
     ) {
         (true, true) => return Err(Refusal::Same),
         (true, false) => return Err(Refusal::Inside(Side::Left)),
@@ -109,6 +114,32 @@ pub fn compare(
         return Err(Refusal::Cancelled);
     }
     Ok(Comparison::new(left.to_owned(), right.to_owned(), tree))
+}
+
+/// The same folder can have paths that have nothing in common, for example that of a share of this computer.
+fn is_known_to_be_in(inner: &Path, outer: &Path) -> bool {
+    let Some(outer) = identity(outer) else {
+        return false;
+    };
+    inner.ancestors().any(|dir| identity(dir) == Some(outer))
+}
+
+#[cfg(windows)]
+fn identity(folder: &Path) -> Option<index::Identity> {
+    use crate::win::open_existing;
+    use windows::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+    let handle = open_existing(folder, 0, FILE_FLAG_BACKUP_SEMANTICS).ok()?;
+    // Some servers have no numbers for their folders.
+    index::identity(&handle)
+        .ok()
+        .filter(|i| ![0, u64::MAX].contains(&i.id))
+}
+
+#[cfg(not(windows))]
+fn identity(folder: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let facts = std::fs::metadata(folder).ok()?;
+    Some((facts.dev(), facts.ino()))
 }
 
 struct Reader<'a> {
