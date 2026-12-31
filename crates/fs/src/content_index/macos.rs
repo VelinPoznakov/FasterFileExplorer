@@ -1,12 +1,13 @@
 //! There is no list of changes, but the system itself notes when anything about a file was last changed, to the nanosecond.
 //! Programs cannot set that date, and it is up to date while a file is open. So each file is asked for it.
 //!
-//! What cannot be noticed is a program that changes a file by way of its memory, until the system writes that to the drive.
+//! What is noticed late is a program that changes a file by way of its memory: only when the system writes that to the drive.
 use super::file::Stamp;
 use crate::index::At;
 use crate::list::{self, DirBuffer, RawEntry};
 use crate::{mac, read, text};
 use fx_core::Entry;
+use std::ffi::{CStr, CString};
 use std::fs::{File, Metadata};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -41,9 +42,31 @@ pub(super) fn now() -> u64 {
     since.unwrap_or_default().as_nanos() as u64
 }
 
-/// Where a folder is. The number of a volume can be another one after the next start, so its path stands for it; a file on
+/// Whether the volume is in this computer and keeps the dates that everything here depends on. Others are asked over the
+/// network each time, or have dates that are too coarse.
+fn is_reliable(folder: &Path) -> bool {
+    let Ok(path) = CString::new(folder.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: a terminated string and a buffer of the right type, which is only read after it has been filled in.
+    let info = unsafe {
+        if libc::statfs(path.as_ptr(), info.as_mut_ptr()) != 0 {
+            return false;
+        }
+        info.assume_init()
+    };
+    // SAFETY: the system ends the name with a zero.
+    let kind = unsafe { CStr::from_ptr(info.f_fstypename.as_ptr()) };
+    info.f_flags & libc::MNT_LOCAL as u32 != 0 && [c"apfs", c"hfs"].contains(&kind)
+}
+
+/// Where a folder is. `None` if it is not on a reliable volume. The number of a volume can be another one after the next start, so its path stands for it; a file on
 /// another volume in the same place would have to agree in its number and in both dates.
 pub(super) fn place(folder: &Path) -> Option<Identity> {
+    if !is_reliable(folder) {
+        return None;
+    }
     let id = folder.metadata().ok().filter(Metadata::is_dir)?.ino();
     let path = folder.as_os_str().as_bytes();
     let halves = path.split_at(path.len() / 2);
@@ -84,9 +107,31 @@ pub(super) fn list(
     })
 }
 
+/// A file and its state. Nobody is kept from anything by it.
+pub(super) struct Held {
+    pub id: u64,
+    pub stamp: Stamp,
+}
+
+impl Held {
+    pub fn settle(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub fn is_in_the_way(&self) -> bool {
+        false
+    }
+
+    /// Whether `file` is this one, and still in the same state.
+    pub fn is(&self, file: &File) -> io::Result<bool> {
+        Ok(state_of(&file.metadata()?) == (self.id, self.stamp))
+    }
+}
+
 /// Which file this is, and its state, without reading it.
-pub(super) fn look(path: &Path) -> io::Result<Option<(u64, Stamp)>> {
-    Ok(Some(state_of(&path.symlink_metadata()?)))
+pub(super) fn look(path: &Path) -> io::Result<Option<Held>> {
+    let (id, stamp) = state_of(&path.symlink_metadata()?);
+    Ok(Some(Held { id, stamp }))
 }
 
 /// To read the text.
@@ -108,13 +153,14 @@ fn state_of(meta: &Metadata) -> (u64, Stamp) {
         size: meta.size(),
         modified: nanoseconds(meta.mtime(), meta.mtime_nsec()),
         changed: nanoseconds(meta.ctime(), meta.ctime_nsec()),
+        position: 0,
     };
     (meta.ino(), stamp)
 }
 
-/// Which file this is, and its state.
-pub(super) fn state(file: &File) -> io::Result<(u64, Stamp)> {
-    Ok(state_of(&file.metadata()?))
+#[cfg(test)]
+pub(super) fn id(file: &File) -> io::Result<u64> {
+    Ok(file.metadata()?.ino())
 }
 
 /// The state of a file that a search has found, and where it is.
@@ -142,17 +188,19 @@ pub(super) fn is_saving_power() -> bool {
     false
 }
 
-/// Free space has to be left for others.
-pub(super) fn has_room(dir: &Path) -> bool {
-    const ROOM: u64 = 2 << 30;
-    let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
-        return false;
+/// How many bytes are free. None at all if that cannot be found out.
+pub(super) fn free(dir: &Path) -> u64 {
+    let Ok(path) = CString::new(dir.as_os_str().as_bytes()) else {
+        return 0;
     };
     // SAFETY: plain numbers, for which zero is valid.
     let mut volume: libc::statvfs = unsafe { std::mem::zeroed() };
     // SAFETY: a terminated string and a valid out pointer.
     let result = unsafe { libc::statvfs(path.as_ptr(), &mut volume) };
-    result == 0 && u64::from(volume.f_bavail).saturating_mul(volume.f_frsize) > ROOM
+    if result != 0 {
+        return 0;
+    }
+    u64::from(volume.f_bavail).saturating_mul(volume.f_frsize)
 }
 
 /// Here an open file is not in the way of anybody.
@@ -175,5 +223,14 @@ impl Quiet {
     pub fn new() -> Option<Self> {
         mac::work_in_background();
         Some(Self)
+    }
+}
+
+/// Nobody has to wait for us.
+pub(super) struct Loud;
+
+impl Loud {
+    pub fn new() -> Option<Self> {
+        None
     }
 }

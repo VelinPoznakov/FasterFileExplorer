@@ -266,11 +266,16 @@ pub(crate) fn is_saving_power() -> bool {
     unsafe { GetSystemPowerStatus(&mut status) }.is_ok() && status.SystemStatusFlag == 1
 }
 
-pub(crate) fn has_room(dir: &Path) -> bool {
+/// How many bytes are free. None at all if that cannot be found out.
+pub(crate) fn free(dir: &Path) -> u64 {
     let mut free = 0;
     // SAFETY: a valid string and out pointer.
-    unsafe { GetDiskFreeSpaceExW(&HSTRING::from(dir), Some(&mut free), None, None) }.is_ok()
-        && free > ROOM
+    let asked = unsafe { GetDiskFreeSpaceExW(&HSTRING::from(dir), Some(&mut free), None, None) };
+    asked.map_or(0, |()| free)
+}
+
+fn has_room(dir: &Path) -> bool {
+    free(dir) > ROOM
 }
 
 #[cfg(test)]

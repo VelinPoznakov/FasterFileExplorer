@@ -1,7 +1,7 @@
 mod shared;
 
-pub use shared::Origin;
-pub(crate) use shared::{parse, read, take_turn};
+pub use shared::{Origin, Turn, take_turn, try_turn};
+pub(crate) use shared::{parse, read};
 
 use crate::Location;
 use crate::location::{same_path, storage_key};

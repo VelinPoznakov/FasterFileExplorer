@@ -1,7 +1,7 @@
 //! Keeps the index files up to date while the app is running.
-use super::build::{LOCK, UNFINISHED, need, rest};
+use super::build::{need, rest};
 use super::system::{self, Quiet};
-use super::{Folder, INDEX, Identity, Store};
+use super::{Folder, Identity, Store, chosen};
 use fx_core::CancelToken;
 use parking_lot::{Condvar, Mutex};
 use std::path::{Path, PathBuf};
@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 /// How often to look whether there is anything to do.
 const PAUSE: Duration = Duration::from_secs(30);
+/// Free space that has to be left for others.
+const LEAVE: u64 = 2 << 30;
 
 type Bell = (Mutex<()>, Condvar);
 
@@ -29,15 +31,19 @@ pub(super) fn store() -> Option<Arc<Store>> {
     KEEPER.lock().as_ref().map(|k| k.store.clone())
 }
 
-/// From now on searches use the index in `dir`, which is kept up to date in the background for these folders. The work
-/// begins after `first`. If there is one for other folders, `stop` it first.
-pub fn start(dir: PathBuf, folders: Vec<PathBuf>, first: Duration) {
+/// From now on searches use the index in `dir`, which is kept up to date in the background for these folders as long as they
+/// are chosen: see `choose`. `own`: folders of the program, which are left out. The work begins after `first`. If there is
+/// one for other folders, `stop` it first.
+pub fn start(dir: PathBuf, folders: Vec<PathBuf>, own: Vec<PathBuf>, first: Duration) {
     let mut keeper = KEEPER.lock();
     // The files of the user are not to be written with the rights of an administrator.
     if system::is_elevated() || keeper.as_ref().is_some_and(|k| !k.thread.is_finished()) {
         return;
     }
-    let store = Arc::new(Store::new(dir, folders));
+    let store = Arc::new(Store {
+        own,
+        ..Store::new(dir, folders)
+    });
     let cancel = CancelToken::new();
     let bell = Arc::new(Bell::default());
     let work = {
@@ -55,35 +61,15 @@ pub fn start(dir: PathBuf, folders: Vec<PathBuf>, first: Duration) {
     }
 }
 
-/// Searches read every file again. An index being made is given up, which can take a moment.
+/// Searches read every file again. An index being made is given up soon, but that is not waited for: a drive may not answer.
 pub fn stop() {
     let Some(keeper) = KEEPER.lock().take() else {
         return;
     };
     keeper.cancel.cancel();
-    {
-        // Under the lock, so that it cannot come between looking and waiting.
-        let _look = keeper.bell.0.lock();
-        keeper.bell.1.notify_all();
-    }
-    let _ = keeper.thread.join();
-}
-
-fn is_ours(path: &Path) -> bool {
-    path.extension().is_some_and(|e| e == INDEX)
-        || path.ends_with(UNFINISHED)
-        || path.ends_with(LOCK)
-}
-
-/// Delete the index files and their folder. Other windows notice that it is gone, and give up as well.
-pub fn forget(dir: &Path) {
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        if is_ours(&entry.path()) {
-            let _ = std::fs::remove_file(entry.path());
-        }
-    }
-    // Only if it is empty.
-    let _ = std::fs::remove_dir(dir);
+    // Under the lock, so that it cannot come between looking and waiting.
+    let _look = keeper.bell.0.lock();
+    keeper.bell.1.notify_all();
 }
 
 /// What there is for a folder.
@@ -116,14 +102,10 @@ pub fn status(folder: &Path) -> Option<Status> {
 #[derive(Default)]
 struct Kept {
     rests_until: Option<Instant>,
-    /// There has been a file.
-    had_one: bool,
 }
 
 fn keep(store: &Store, cancel: &CancelToken, (look, bell): &Bell, first: Duration) {
     let _quiet = Quiet::new();
-    let _ = std::fs::create_dir_all(&store.dir);
-    store.discard_others();
     let mut kept: Vec<Kept> = store.folders.iter().map(|_| Kept::default()).collect();
     let mut wait = first;
     loop {
@@ -145,41 +127,35 @@ fn keep(store: &Store, cancel: &CancelToken, (look, bell): &Bell, first: Duratio
 }
 
 impl Store {
-    /// Delete the files for folders that have been taken from the list. Those that are not there at the moment, such as
-    /// one on a drive that is not connected, are lost with them and made again.
-    fn discard_others(&self) {
-        let places = self.folders.iter().filter_map(|f| system::place(&f.path));
-        let ours: Vec<PathBuf> = places.map(|p| self.path(p)).collect();
-        for entry in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
-            let path = entry.path();
-            if path.extension().is_some_and(|e| e == INDEX) && !ours.contains(&path) {
-                let _ = std::fs::remove_file(path);
-            }
-        }
-    }
-
     fn maintain(&self, folder: &Folder, kept: &mut Kept, cancel: &CancelToken) {
         let Some(place) = system::place(&folder.path) else {
             *folder.status.lock() = Status::Impossible;
             return;
         };
-        let is_there = self.path(place).is_file();
         // Taken from the list in another window.
-        if kept.had_one && !is_there {
+        if !chosen::is_chosen(&self.dir, &folder.path) {
+            *folder.state.lock() = None;
+            *folder.status.lock() = Status::Waiting;
             return;
         }
-        kept.had_one = is_there;
         self.look(folder, place, cancel);
         let Ok((_, first, next)) = system::position(&folder.path) else {
             // The list of changes has been switched off for this drive.
             *folder.status.lock() = Status::Impossible;
             return;
         };
-        let need = need(folder.state.lock().as_ref(), (first, next), system::now());
+        let size = self.size(None);
+        let need = need(
+            folder.state.lock().as_ref(),
+            (first, next),
+            size,
+            system::now(),
+        );
         let Some(trust) = need else { return };
         if kept.rests_until.is_some_and(|at| Instant::now() < at)
             || system::is_saving_power()
-            || !system::has_room(&self.dir)
+            // The old one stays until the new one is complete.
+            || system::free(&self.dir) < LEAVE + self.room_for(place)
         {
             return;
         }
@@ -188,8 +164,7 @@ impl Store {
         folder.done.store(0, Ordering::Relaxed);
         *folder.status.lock() = Status::Working { files: 0 };
         let begun = Instant::now();
-        let built = self.build(folder, trust, cancel, &turn);
-        kept.had_one |= built.is_ok();
+        let _ = self.build(folder, trust, cancel, &turn);
         kept.rests_until = Some(Instant::now() + rest(begun.elapsed()));
         self.look(folder, place, cancel);
     }
@@ -220,12 +195,7 @@ mod tests {
         std::fs::create_dir_all(root.join("a")).unwrap();
         std::fs::write(root.join("a/b"), "some words").unwrap();
         let dir = t.path().join("app").join("index");
-        std::fs::create_dir_all(&dir).unwrap();
-        // Of a folder that is not on the list any more.
-        let old = dir
-            .join("0000000000000001-0000000000000002")
-            .with_extension(INDEX);
-        std::fs::write(&old, "old").unwrap();
+        chosen::choose(&dir, None, std::slice::from_ref(&root));
         let store = Store::new(dir.clone(), vec![root.clone(), t.path().join("missing")]);
         let cancel = CancelToken::new();
         let bell = Bell::default();
@@ -236,12 +206,8 @@ mod tests {
             while !path.exists() && start.elapsed() < Duration::from_secs(30) {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            let (made, old_gone) = (path.exists(), !old.exists());
-            std::fs::write(dir.join("not ours"), "").unwrap();
-            forget(&dir);
-            let left = std::fs::read_dir(&dir).unwrap().count();
-            std::fs::remove_file(dir.join("not ours")).unwrap();
-            forget(&dir);
+            let made = path.exists();
+            chosen::forget(&dir);
             let gone = !dir.exists();
             while !keeper.is_finished() && start.elapsed() < Duration::from_secs(60) {
                 bell.1.notify_all();
@@ -250,8 +216,7 @@ mod tests {
             let gave_up = keeper.is_finished();
             cancel.cancel();
             bell.1.notify_all();
-            assert!(made && old_gone && gone && gave_up && !dir.exists());
-            assert_eq!(left, 1);
+            assert!(made && gone && gave_up && !dir.exists());
         });
     }
 }

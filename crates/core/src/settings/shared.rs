@@ -59,7 +59,7 @@ pub(crate) fn read(file: &Path) -> io::Result<Option<Vec<u8>>> {
 
 /// Keeps other windows from saving between our reading and writing. Without it after a while: saving matters more. Too early
 /// would be a loss, though, since the other window then writes over what we have saved.
-pub(crate) fn take_turn(file: &Path) -> Option<Turn> {
+pub fn take_turn(file: &Path) -> Option<Turn> {
     let lock = with_suffix(file, ".lock");
     let begin = Instant::now();
     // While a lock is being removed the system says "denied" for a moment, so only that alone for a while counts.
@@ -78,6 +78,11 @@ pub(crate) fn take_turn(file: &Path) -> Option<Turn> {
     }
 }
 
+/// The same without waiting.
+pub fn try_turn(file: &Path) -> Option<Turn> {
+    exclusive(&with_suffix(file, ".lock")).ok()
+}
+
 /// Another window has the lock.
 fn is_taken(e: &io::Error) -> bool {
     const ERROR_SHARING_VIOLATION: i32 = 32;
@@ -87,7 +92,7 @@ fn is_taken(e: &io::Error) -> bool {
 
 /// The lock file, which the system deletes when it is closed.
 #[cfg(windows)]
-pub(crate) type Turn = File;
+pub type Turn = File;
 
 #[cfg(windows)]
 fn exclusive(lock: &Path) -> io::Result<File> {
@@ -104,7 +109,7 @@ fn exclusive(lock: &Path) -> io::Result<File> {
 
 /// The lock file; it goes when this is dropped.
 #[cfg(unix)]
-pub(crate) struct Turn {
+pub struct Turn {
     path: PathBuf,
     _file: File,
 }
@@ -162,9 +167,15 @@ pub(super) fn merge(
     );
 
     let mut lists = theirs.clone();
-    lists.pinned = joined(&base.pinned, &mine.pinned, &theirs.pinned, |a, b| {
-        same_path(a, b)
-    });
+    let folders = |base: &[PathBuf], mine: &[PathBuf], theirs: &[PathBuf]| {
+        joined(base, mine, theirs, |a, b| same_path(a, b))
+    };
+    lists.pinned = folders(&base.pinned, &mine.pinned, &theirs.pinned);
+    lists.content_folders = folders(
+        &base.content_folders,
+        &mine.content_folders,
+        &theirs.content_folders,
+    );
     lists.saved_searches = searches(
         &base.saved_searches,
         &mine.saved_searches,
@@ -198,6 +209,7 @@ pub(super) fn merge(
     let mut lists = fields(&lists)?;
     for name in [
         "pinned",
+        "content_folders",
         "recent_folders",
         "saved_searches",
         "folder_views",
@@ -354,6 +366,8 @@ mod tests {
         one.remember_view(Path::new(r"C:\one"), view(ViewMode::Tiles));
         two.compact = true;
         two.pinned.remove(0);
+        one.content_folders = list("x");
+        two.content_folders = list("y");
         two.note_recent(Path::new(r"C:\two"));
         two.remember_view(Path::new(r"C:\two"), view(ViewMode::List));
         one.save(&file).unwrap();
@@ -361,6 +375,7 @@ mod tests {
         let both = Settings::load(&file);
         assert!(both.theme == ThemeChoice::Dark && both.compact);
         assert_eq!(text(&both.pinned), "bc");
+        assert_eq!(text(&both.content_folders), "xy");
         assert_eq!(both.recent_folders.len(), 1);
         assert_eq!(both.view_for(Path::new(r"C:\one")).mode, ViewMode::Tiles);
         assert_eq!(both.view_for(Path::new(r"C:\two")).mode, ViewMode::List);

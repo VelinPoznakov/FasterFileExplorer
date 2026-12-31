@@ -44,6 +44,25 @@ impl Drop for Quiet {
     }
 }
 
+/// A quiet thread is an ordinary one again as long as this exists: while others may have to wait for it.
+pub(crate) struct Loud;
+
+impl Loud {
+    /// `None` if the thread is not quiet.
+    pub fn new() -> Option<Self> {
+        // SAFETY: as above.
+        let ended = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END) };
+        ended.is_ok().then_some(Self)
+    }
+}
+
+impl Drop for Loud {
+    fn drop(&mut self) {
+        // SAFETY: as above.
+        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
+    }
+}
+
 static PAUSES: AtomicUsize = AtomicUsize::new(0);
 /// Folders that are open at this moment.
 static READING: AtomicUsize = AtomicUsize::new(0);

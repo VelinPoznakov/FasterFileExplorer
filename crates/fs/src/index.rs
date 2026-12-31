@@ -17,12 +17,12 @@ mod file;
 pub(crate) mod journal;
 mod keeper;
 
+pub(crate) use build::{Loud, Quiet, Reading, is_paused, now};
 pub use build::{Pause, pause};
-pub(crate) use build::{Quiet, Reading, is_paused, now};
 use file::Content;
 pub(crate) use file::{Items, Listing};
 pub use keeper::{forget, start, stop};
-pub(crate) use keeper::{has_room, is_saving_power};
+pub(crate) use keeper::{free, is_saving_power};
 
 use crate::list::{self, Chunk, DirBuffer, Ids, RawEntry};
 use crate::win::{self, Handle};

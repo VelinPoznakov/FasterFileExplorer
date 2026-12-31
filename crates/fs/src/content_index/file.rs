@@ -12,12 +12,14 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
 /// To be changed together with the format, with what counts as text, and with how it is folded.
-const MAGIC: u64 = u64::from_le_bytes(*b"FFEtext1");
+const MAGIC: u64 = u64::from_le_bytes(*b"FFEtext2");
 const FIELDS: usize = 11;
 const HEADER: usize = FIELDS * 8 + 4;
 /// Enough for one block. A record that is larger has a block of its own.
 pub(super) const BLOCK: usize = 1 << 20;
-const RECORD: usize = 36;
+pub(super) const RECORD: usize = 44;
+/// In place of the length, for a file that is always read. Nothing follows.
+const ALWAYS: u32 = u32::MAX;
 
 /// Which state of a file this is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -26,6 +28,9 @@ pub(super) struct Stamp {
     pub modified: u64,
     /// When anything about it was last changed, including its dates. Programs do not set this one.
     pub changed: u64,
+    /// Where the last change is in the list of changes, if there is one. Also moves when a program has changed the file by
+    /// way of its memory, which none of the dates tell. Means something only together with `Header::journal`.
+    pub position: i64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -108,17 +113,28 @@ pub(super) struct Page {
 }
 
 impl Page {
-    /// `bits`: appends what is known about the text.
-    pub fn add(&mut self, id: u64, stamp: Stamp, bits: impl FnOnce(&mut Vec<u8>)) {
-        for field in [id, stamp.size, stamp.modified, stamp.changed] {
+    fn begin(&mut self, id: u64, stamp: Stamp) {
+        let position = stamp.position as u64;
+        for field in [id, stamp.size, stamp.modified, stamp.changed, position] {
             self.bytes.extend(field.to_le_bytes());
         }
+        self.files += 1;
+    }
+
+    /// A file that every search has to read.
+    pub fn add_unknown(&mut self, id: u64, stamp: Stamp) {
+        self.begin(id, stamp);
+        self.bytes.extend(ALWAYS.to_le_bytes());
+    }
+
+    /// `bits`: appends what is known about the text.
+    pub fn add(&mut self, id: u64, stamp: Stamp, bits: impl FnOnce(&mut Vec<u8>)) {
+        self.begin(id, stamp);
         let at = self.bytes.len();
         self.bytes.extend([0; 4]);
         bits(&mut self.bytes);
         let len = (self.bytes.len() - at - 4) as u32;
         self.bytes[at..at + 4].copy_from_slice(&len.to_le_bytes());
-        self.files += 1;
     }
 
     pub fn is_full(&self) -> bool {
@@ -129,7 +145,8 @@ impl Page {
 pub(super) struct Record<'a> {
     pub id: u64,
     pub stamp: Stamp,
-    pub bits: &'a [u8],
+    /// `None`: every search has to read the file.
+    pub bits: Option<&'a [u8]>,
 }
 
 /// Calls `each` for all of them. `None` if they are not what they should be.
@@ -137,14 +154,20 @@ fn parse(mut bytes: &[u8], each: &mut dyn FnMut(Record<'_>)) -> Option<()> {
     while !bytes.is_empty() {
         let (head, rest) = bytes.split_at_checked(RECORD)?;
         let field = |i: usize| Some(u64::from_le_bytes(head[i * 8..][..8].try_into().ok()?));
-        let len = u32::from_le_bytes(head[32..].try_into().ok()?);
-        let (bits, rest) = rest.split_at_checked(len as usize)?;
+        let (bits, rest) = match u32::from_le_bytes(head[40..].try_into().ok()?) {
+            ALWAYS => (None, rest),
+            len => {
+                let (bits, rest) = rest.split_at_checked(len as usize)?;
+                (Some(bits), rest)
+            }
+        };
         each(Record {
             id: field(0)?,
             stamp: Stamp {
                 size: field(1)?,
                 modified: field(2)?,
                 changed: field(3)?,
+                position: field(4)? as i64,
             },
             bits,
         });
@@ -192,10 +215,6 @@ impl Writer {
         page.bytes.clear();
         page.files = 0;
         Ok(())
-    }
-
-    pub fn len(&self) -> u64 {
-        self.0.lock().end
     }
 
     pub fn is_empty(&self) -> bool {
@@ -299,7 +318,7 @@ impl Index {
         each: &mut dyn FnMut(u64, Stamp),
     ) -> io::Result<()> {
         self.read(stop, &mut |record| {
-            if !wanted.may_be_in(record.bits) {
+            if record.bits.is_some_and(|b| !wanted.may_be_in(b)) {
                 each(record.id, record.stamp);
             }
         })
@@ -321,11 +340,13 @@ mod tests {
                     size: i,
                     modified: part,
                     changed: 7,
+                    position: -9,
                 };
                 page.add(part * 10 + i, stamp, |out| {
                     out.extend(vec![0xA5; i as usize * 8])
                 });
             }
+            page.add_unknown(part * 10 + 9, Stamp::default());
             writer.write(&mut page).unwrap();
         }
         let header = Header {
@@ -341,13 +362,13 @@ mod tests {
         writer.finish(header, &[11, 12]).unwrap()
     }
 
-    type Contents = (Header, Vec<(u64, Stamp, usize)>, Vec<u64>);
+    type Contents = (Header, Vec<(u64, Stamp, Option<usize>)>, Vec<u64>);
 
     fn read(path: &Path) -> io::Result<Contents> {
         let mut index = Index::open(File::open(path)?)?;
         let mut records = Vec::new();
         let folders = index.read(&|| false, &mut |r| {
-            records.push((r.id, r.stamp, r.bits.len()));
+            records.push((r.id, r.stamp, r.bits.map(<[u8]>::len)));
         })?;
         Ok((index.header, records, folders))
     }
@@ -358,14 +379,18 @@ mod tests {
         let path = t.path().join("f");
         let written = write(&path);
         let (header, records, folders) = read(&path).unwrap();
-        assert_eq!((header, header.files, header.next), (written, 15, -4));
+        assert_eq!((header, header.files, header.next), (written, 18, -4));
         assert_eq!(folders, [11, 12]);
         let stamp = Stamp {
             size: 4,
             modified: 2,
             changed: 7,
+            position: -9,
         };
-        assert_eq!(records.last(), Some(&(24, stamp, 32)));
+        assert_eq!(
+            records[16..],
+            [(24, stamp, Some(32)), (29, Stamp::default(), None)]
+        );
         let mut index = Index::open(File::open(&path).unwrap()).unwrap();
         assert!(index.read(&|| true, &mut |_| ()).is_err(), "stopped");
     }
