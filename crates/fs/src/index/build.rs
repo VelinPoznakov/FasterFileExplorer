@@ -3,6 +3,7 @@ use super::file::{Listing, Origin, Page, Writer, encode};
 use super::{Changes, Journal, LISTINGS, MARKS, Snapshot, Store, is_elevated, locate};
 use crate::list::{self, DirBuffer, Ids};
 use crate::walk::{self, Visitor};
+use crate::win::is_win32;
 use fx_core::CancelToken;
 use parking_lot::Mutex;
 use std::fs::File;
@@ -11,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
+use windows::Win32::Foundation::ERROR_JOURNAL_ENTRY_DELETED;
 use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END,
 };
@@ -218,7 +220,7 @@ impl Store {
         let place = locate(root).ok_or(io::ErrorKind::Unsupported)?;
         let base = base.filter(|b| b.index.origin.root == place.id);
         // Before any folder is read.
-        let journal = Journal::open(root)?;
+        let mut journal = Journal::open(root)?;
         let written = now();
         let (origin, mut changes) = match base {
             // What is taken from there is true for that moment, and what is read now is read later.
@@ -234,11 +236,22 @@ impl Store {
             ),
             None => {
                 // Only to find out which files are being written.
-                let mut before = Changes {
-                    next: journal.first,
-                    ..Changes::default()
+                let mut attempts = 0;
+                let before = loop {
+                    let mut before = Changes {
+                        next: journal.first,
+                        ..Changes::default()
+                    };
+                    match before.follow(&journal, journal.id) {
+                        Ok(()) => break before,
+                        // While much is written to the drive, the beginning of the list goes at any moment.
+                        Err(e) if attempts < 10 && is_win32(&e, &[ERROR_JOURNAL_ENTRY_DELETED]) => {
+                            attempts += 1;
+                            journal = Journal::open(root)?;
+                        }
+                        Err(e) => return Err(e),
+                    }
                 };
-                before.follow(&journal, journal.id)?;
                 let origin = Origin {
                     volume: place.volume,
                     root: place.id,

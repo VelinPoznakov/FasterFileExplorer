@@ -9,7 +9,7 @@ use crate::settings::{parse, read, take_turn, with_suffix, write};
 use crate::text::{fold_search, search_key};
 use crate::undo::flat_key;
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
@@ -395,6 +395,9 @@ impl Tags {
         let (mut steps, mut unsure) = (Vec::new(), Vec::new());
         // Usually everything comes from one folder and nothing in it has a tag: then one look is enough.
         let mut clean: [Option<&'a Path>; 2] = [None; 2];
+        // Making folders equal puts the old version into the Recycle Bin and then a copy in its place, which keeps the tags
+        // as it does when it is replaced directly.
+        let mut old_versions: HashMap<&'a Path, TagSet> = HashMap::new();
         for record in records {
             if self.items.is_empty() && !all {
                 break;
@@ -425,6 +428,25 @@ impl Tags {
                     any.then(|| self.step(original, physical, false, true))
                 }
             };
+            if let OpRecord::Recycled { original, .. } = record {
+                let tags = self.of(original);
+                if !tags.is_empty() {
+                    old_versions.insert(original, tags);
+                }
+            }
+            if let OpRecord::Copied { to, .. } = record
+                && let Some(add) = old_versions.remove(to.as_path())
+            {
+                let set = Change::Set {
+                    paths: vec![to.clone()],
+                    add,
+                    remove: TagSet::NONE,
+                };
+                self.apply(&set);
+                clean = [None; 2];
+                steps.push(set);
+                continue;
+            }
             let Some(change) = change else { continue };
             if let OpRecord::Moved {
                 from,
@@ -740,6 +762,50 @@ mod tests {
         assert_eq!(tags.of(&p("/a")), set(&[Tag::Blue]));
         assert_eq!(tags.of(&p("/b")), set(&[Tag::Red]));
         assert_eq!(tags.len(), 2);
+    }
+
+    #[test]
+    fn a_new_version_keeps_the_tags_when_the_old_one_is_recycled() {
+        let mut tags = tagged(&[("/b/x", Tag::Red), ("/a/x", Tag::Blue), ("/a/z", Tag::Blue)]);
+        let recycled = |name: &str| OpRecord::Recycled {
+            original: p("/b").join(name),
+            physical: p("/bin").join(name),
+        };
+        let copied = |name: &str| OpRecord::Copied {
+            from: p("/a").join(name),
+            to: p("/b").join(name),
+            replaced: false,
+        };
+        let records = [
+            recycled("x"),
+            recycled("y"),
+            copied("x"),
+            copied("y"),
+            copied("z"),
+        ];
+        let (steps, unsure) = tags.follow(&records, false);
+        assert!(unsure.is_empty());
+        assert_eq!(tags.of(&p("/b/x")), set(&[Tag::Red]));
+        assert!(tags.of(&p("/b/y")).is_empty() && tags.of(&p("/b/z")).is_empty());
+        // The same happens to the content of the file.
+        let mut file = tagged(&[("/b/x", Tag::Red), ("/a/x", Tag::Blue), ("/a/z", Tag::Blue)]);
+        steps.iter().for_each(|s| file.apply(s));
+        assert!(file.is_same(&tags));
+        // Undone: the copy goes, and the old version comes back.
+        tags.follow(
+            &[
+                OpRecord::Recycled {
+                    original: p("/b/x"),
+                    physical: p("/bin/copy"),
+                },
+                OpRecord::Restored {
+                    physical: p("/bin/x"),
+                    to: p("/b/x"),
+                },
+            ],
+            false,
+        );
+        assert_eq!(tags.of(&p("/b/x")), set(&[Tag::Red]));
     }
 
     #[test]

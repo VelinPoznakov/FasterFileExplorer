@@ -1991,7 +1991,9 @@ fn two_windows_share_the_tags() {
 fn a_damaged_file_with_tags_is_kept_and_reported() {
     let (dir, own) = (temp(), tempfile::tempdir().unwrap());
     std::fs::write(own.path().join("tags.json"), "{ damaged").unwrap();
-    let ui = &mut window(dir.path(), &own.path().join("settings.json"));
+    // Not after waiting for the folder: by then a slow computer may have shown the message long enough.
+    let file = Some(own.path().join("settings.json"));
+    let ui = &mut start(settings(), &[dir.path()], vec2(1000.0, 700.0), file);
     wait_ui(ui, "message", |ui| {
         ui.query_all_by_label_contains("The file with your tags was damaged.")
             .next()
