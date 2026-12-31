@@ -260,13 +260,13 @@ impl Kept {
     }
 }
 
-fn is_saving_power() -> bool {
+pub(crate) fn is_saving_power() -> bool {
     let mut status = SYSTEM_POWER_STATUS::default();
     // SAFETY: valid out pointer.
     unsafe { GetSystemPowerStatus(&mut status) }.is_ok() && status.SystemStatusFlag == 1
 }
 
-fn has_room(dir: &Path) -> bool {
+pub(crate) fn has_room(dir: &Path) -> bool {
     let mut free = 0;
     // SAFETY: a valid string and out pointer.
     unsafe { GetDiskFreeSpaceExW(&HSTRING::from(dir), Some(&mut free), None, None) }.is_ok()

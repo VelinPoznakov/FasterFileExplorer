@@ -1,5 +1,7 @@
 //! Fast file-system engine. Every function here is blocking and meant for worker threads.
 pub mod archive;
+mod checksum;
+pub mod content_index;
 #[cfg_attr(not(windows), path = "index/none.rs")]
 pub mod index;
 pub mod list;

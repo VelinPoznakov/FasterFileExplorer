@@ -24,7 +24,7 @@ pub(super) const UNFINISHED_MARKS: &str = "unfinished-changes";
 pub(super) const LOCK: &str = "lock";
 
 /// The thread asks the drive only when nobody else does, and yields the processor.
-pub(super) struct Quiet;
+pub(crate) struct Quiet;
 
 impl Quiet {
     /// `None` if the thread already is quiet, or cannot be.
@@ -67,11 +67,16 @@ impl Drop for Pause {
     }
 }
 
-struct Reading;
+/// Whether somebody is waiting for us to close what is open.
+pub(crate) fn is_paused() -> bool {
+    PAUSES.load(Ordering::SeqCst) > 0
+}
+
+pub(crate) struct Reading;
 
 impl Reading {
     /// `None` if `stopped` while waiting.
-    fn new(stopped: impl Fn() -> bool) -> Option<Self> {
+    pub fn new(stopped: impl Fn() -> bool) -> Option<Self> {
         loop {
             READING.fetch_add(1, Ordering::SeqCst);
             let reading = Self;
@@ -94,7 +99,7 @@ impl Drop for Reading {
 }
 
 /// 100 ns since 1601.
-pub(super) fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     const TO_1970: Duration = Duration::from_secs(11_644_473_600);
     let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
     ((since.unwrap_or_default() + TO_1970).as_nanos() / 100) as u64

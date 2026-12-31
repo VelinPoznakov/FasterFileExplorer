@@ -5,6 +5,7 @@
 //! ```text
 //! header | listings, in any order | one row for each, sorted by the number of the folder
 //! ```
+use crate::checksum::hash;
 use crate::list::RawEntry;
 use fx_core::entry::{ATTR_DIRECTORY, ATTR_REPARSE_POINT};
 use parking_lot::Mutex;
@@ -92,20 +93,6 @@ struct Row {
     at: u64,
     len: u32,
     hash: u32,
-}
-
-fn hash(bytes: &[u8]) -> u32 {
-    const FACTOR: u64 = 0x9E37_79B9_7F4A_7C15;
-    let mut sum = (bytes.len() as u64).wrapping_mul(FACTOR);
-    let (chunks, rest) = bytes.as_chunks::<8>();
-    let mut last = [0; 8];
-    last[..rest.len()].copy_from_slice(rest);
-    for chunk in chunks.iter().chain([&last]) {
-        sum = (sum ^ u64::from_le_bytes(*chunk))
-            .wrapping_mul(FACTOR)
-            .rotate_left(29);
-    }
-    (sum ^ (sum >> 32)) as u32
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

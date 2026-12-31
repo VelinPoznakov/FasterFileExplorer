@@ -89,9 +89,9 @@ impl Fixture {
     /// Compare with the drive. Returns how many folders came from the index.
     fn check(&self) -> usize {
         let roots = [self.root.clone()];
-        let (known, places) = Known::below_with(&self.store, &roots, true);
+        let (known, places) = Known::below_with(Some(&self.store), &roots, true);
         let (seen, from_index) = self.walk(&known, places[0]);
-        let (truth, none) = self.walk(&Known(Vec::new()), None);
+        let (truth, none) = self.walk(&Known::default(), None);
         assert_eq!(seen, truth);
         assert_eq!(none, 0);
         from_index
@@ -110,9 +110,9 @@ fn unchanged_folders_come_from_the_index() {
     assert_eq!(f.check(), 4);
     // Another program finds it as well.
     let other = Arc::new(Store::new(f.store.dir.clone()));
-    let (known, places) = Known::below_with(&other, &[f.root.join("a")], true);
+    let (known, places) = Known::below_with(Some(&other), &[f.root.join("a")], true);
     assert!(
-        known.0[0]
+        known.snapshots[0]
             .get()
             .unwrap()
             .listing(places[0].unwrap().folder, &mut Vec::new())
@@ -130,7 +130,7 @@ fn searches_show_what_is_on_the_drive_even_if_the_index_is_wrong() {
     }
     f.build(false);
     let roots = [f.root.clone()];
-    let (known, places) = Known::below_with(&f.store, &roots, true);
+    let (known, places) = Known::below_with(Some(&f.store), &roots, true);
     f.write("a/hit", "much longer");
     f.write("a/second hit", "new");
     let opts = crate::search::SearchOptions {
@@ -140,7 +140,8 @@ fn searches_show_what_is_on_the_drive_even_if_the_index_is_wrong() {
     };
     let found = Mutex::new(Vec::new());
     let stats = crate::search::search_in(
-        |_| (known, places),
+        |_, _| (known, places),
+        |_, _| None,
         &roots,
         &Query::parse("hit", 0, 0),
         opts,
@@ -177,7 +178,7 @@ fn searches_for_dates_find_folders() {
     f.build(false);
     let find = |query: &str| {
         let roots = [f.root.clone()];
-        let (known, places) = Known::below_with(&f.store, &roots, true);
+        let (known, places) = Known::below_with(Some(&f.store), &roots, true);
         let opts = crate::search::SearchOptions {
             include_hidden: false,
             include_system: false,
@@ -185,7 +186,8 @@ fn searches_for_dates_find_folders() {
         };
         let found = Mutex::new(Vec::new());
         crate::search::search_in(
-            |_| (known, places),
+            |_, _| (known, places),
+            |_, _| None,
             &roots,
             &Query::parse(query, fx_core::format::now_filetime(), 0),
             opts,

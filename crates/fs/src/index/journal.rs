@@ -12,7 +12,7 @@ use windows::Win32::System::Ioctl::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Change {
+pub(crate) struct Change {
     pub item: u64,
     pub folder: u64,
     pub is_folder: bool,
@@ -20,7 +20,7 @@ pub(super) struct Change {
     pub closed: bool,
 }
 
-pub(super) struct Journal {
+pub(crate) struct Journal {
     handle: Handle,
     pub id: u64,
     /// The oldest change that is still there.

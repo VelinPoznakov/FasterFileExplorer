@@ -56,6 +56,10 @@ impl CodePage {
         Self { id, lead }
     }
 
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
     /// Length of `bytes` without a two-byte character cut off at the end.
     pub fn complete_len(&self, bytes: &[u8]) -> usize {
         // Second bytes start at 0x40, so after anything lower a new character begins.
