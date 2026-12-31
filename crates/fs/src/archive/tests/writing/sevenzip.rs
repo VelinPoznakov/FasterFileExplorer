@@ -7,7 +7,6 @@ use sevenz_rust2::encoder_options::{DeltaOptions, Lzma2Options};
 use sevenz_rust2::{
     ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMethod, NtTime, SourceReader,
 };
-use std::io::Read;
 use std::ops::Range;
 
 const COPY: &[u8] = &[0x01, 0x00];
@@ -744,7 +743,8 @@ fn a_panic_is_an_error_of_the_item() {
     let (good, small) = (file("good", b"1"), bad(file("small", b"2")));
     let damaged = "The item is damaged";
     let unreachable = "The archive is damaged, and the item cannot be reached";
-    let cases: [(&[Raw], &[(&str, &str)]); 5] = [
+    type Case<'a> = (&'a [Raw<'a>], &'a [(&'a str, &'a str)]);
+    let cases: [Case; 5] = [
         (&[small], &[("small", damaged)]),
         (&[bad_large], &[("large", damaged)]),
         (&[good, small], &[("small", damaged)]),
@@ -770,6 +770,7 @@ fn a_panic_is_an_error_of_the_item() {
 #[cfg(windows)]
 #[test]
 fn an_archive_that_cannot_be_read_any_more() {
+    use std::io::Read;
     let content = noise(400_000);
     let files: [(&str, &[u8]); 3] = [("a", &content), ("b", b"2"), ("c", b"3")];
     for method in [
