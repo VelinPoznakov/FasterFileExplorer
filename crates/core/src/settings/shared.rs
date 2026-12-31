@@ -59,7 +59,7 @@ pub(super) fn read(file: &Path) -> io::Result<Option<Vec<u8>>> {
 
 /// Keeps other windows from saving between our reading and writing. Without it after a while: saving matters more. Too early
 /// would be a loss, though, since the other window then writes over what we have saved.
-pub(super) fn take_turn(file: &Path) -> Option<Turn> {
+pub fn take_turn(file: &Path) -> Option<Turn> {
     let lock = with_suffix(file, ".lock");
     let begin = Instant::now();
     // While a lock is being removed the system says "denied" for a moment, so only that alone for a while counts.
@@ -78,6 +78,11 @@ pub(super) fn take_turn(file: &Path) -> Option<Turn> {
     }
 }
 
+/// The same without waiting.
+pub fn try_turn(file: &Path) -> Option<Turn> {
+    exclusive(&with_suffix(file, ".lock")).ok()
+}
+
 /// Another window has the lock.
 fn is_taken(e: &io::Error) -> bool {
     const ERROR_SHARING_VIOLATION: i32 = 32;
@@ -87,7 +92,7 @@ fn is_taken(e: &io::Error) -> bool {
 
 /// The lock file, which the system deletes when it is closed.
 #[cfg(windows)]
-type Turn = File;
+pub type Turn = File;
 
 #[cfg(windows)]
 fn exclusive(lock: &Path) -> io::Result<File> {
@@ -104,7 +109,7 @@ fn exclusive(lock: &Path) -> io::Result<File> {
 
 /// The lock file; it goes when this is dropped.
 #[cfg(unix)]
-pub(super) struct Turn {
+pub struct Turn {
     path: PathBuf,
     _file: File,
 }
@@ -163,6 +168,11 @@ pub(super) fn merge(
 
     let mut lists = theirs.clone();
     lists.pinned = pins(&base.pinned, &mine.pinned, &theirs.pinned);
+    lists.content_folders = pins(
+        &base.content_folders,
+        &mine.content_folders,
+        &theirs.content_folders,
+    );
     lists.recent_folders = recent(
         &base.recent_folders,
         &mine.recent_folders,
@@ -191,6 +201,7 @@ pub(super) fn merge(
     let mut lists = fields(&lists)?;
     for name in [
         "pinned",
+        "content_folders",
         "recent_folders",
         "folder_views",
         "folder_view_order",
@@ -322,6 +333,8 @@ mod tests {
         one.remember_view(Path::new(r"C:\one"), view(ViewMode::Tiles));
         two.compact = true;
         two.pinned.remove(0);
+        one.content_folders = list("x");
+        two.content_folders = list("y");
         two.note_recent(Path::new(r"C:\two"));
         two.remember_view(Path::new(r"C:\two"), view(ViewMode::List));
         one.save(&file).unwrap();
@@ -329,6 +342,7 @@ mod tests {
         let both = Settings::load(&file);
         assert!(both.theme == ThemeChoice::Dark && both.compact);
         assert_eq!(text(&both.pinned), "bc");
+        assert_eq!(text(&both.content_folders), "xy");
         assert_eq!(both.recent_folders.len(), 1);
         assert_eq!(both.view_for(Path::new(r"C:\one")).mode, ViewMode::Tiles);
         assert_eq!(both.view_for(Path::new(r"C:\two")).mode, ViewMode::List);
