@@ -11,6 +11,7 @@ mod combos;
 mod compare;
 mod conflicts;
 mod connect;
+mod content_folders;
 mod dialogs;
 mod drive_map;
 mod duplicates;

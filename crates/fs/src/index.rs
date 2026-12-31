@@ -14,13 +14,15 @@
 //! brings the size in the folder up to date late, and the list has it only when the file is closed.
 mod build;
 mod file;
-mod journal;
+pub(crate) mod journal;
 mod keeper;
 
 pub use build::{Pause, pause};
+pub(crate) use build::{Quiet, Reading, is_paused, now};
 use file::Content;
 pub(crate) use file::{Items, Listing};
 pub use keeper::{forget, start, stop};
+pub(crate) use keeper::{has_room, is_saving_power};
 
 use crate::list::{self, Chunk, DirBuffer, Ids, RawEntry};
 use crate::win::{self, Handle};
@@ -79,12 +81,16 @@ pub(crate) struct Identity {
     pub id: u64,
 }
 
-pub(crate) fn identity(folder: &Handle) -> io::Result<Identity> {
+pub(crate) fn identity(item: &Handle) -> io::Result<Identity> {
+    identity_of(item.raw())
+}
+
+pub(crate) fn identity_of(item: HANDLE) -> io::Result<Identity> {
     let mut info = FILE_ID_INFO::default();
     // SAFETY: the structure belongs to this class and has the size passed.
     unsafe {
         GetFileInformationByHandleEx(
-            folder.raw(),
+            item,
             FileIdInfo,
             (&raw mut info).cast(),
             size_of_val(&info) as u32,
@@ -106,7 +112,7 @@ pub(crate) fn identity(folder: &Handle) -> io::Result<Identity> {
 
 /// `None` if there cannot be an index for this folder: only drives in this computer with NTFS have a list of changes that
 /// can be relied on. An external one may have been written to by other systems in the meantime.
-fn locate(folder: &Path) -> Option<Identity> {
+pub(crate) fn locate(folder: &Path) -> Option<Identity> {
     let handle = win::open_existing(folder, 0, FILE_FLAG_BACKUP_SEMANTICS).ok()?;
     let mut system = [0u16; 16];
     // SAFETY: the handle is open; the buffer is passed with its length.
@@ -180,7 +186,7 @@ fn is_external(volume: &str) -> bool {
         && external.contains(&i32::from(answer.BusType))
 }
 
-fn is_elevated() -> bool {
+pub(crate) fn is_elevated() -> bool {
     static ELEVATED: OnceLock<bool> = OnceLock::new();
     *ELEVATED.get_or_init(|| {
         let mut token = HANDLE::default();
@@ -382,18 +388,31 @@ pub(crate) struct At {
 
 /// What is known about the folders of a traversal. It does not wait for that: while the index is being opened, folders are
 /// read from their drive, so small folders are not held up by a large index.
-pub(crate) struct Known(Vec<Arc<OnceLock<Snapshot>>>);
+#[derive(Default)]
+pub(crate) struct Known {
+    snapshots: Vec<Arc<OnceLock<Snapshot>>>,
+    volumes: Vec<u64>,
+}
 
 impl Known {
     /// Also returns where each root is.
     pub fn below(roots: &[PathBuf]) -> (Self, Vec<Option<At>>) {
         match keeper::store() {
-            Some(store) => Self::below_with(&store, roots, false),
-            None => (Self(Vec::new()), vec![None; roots.len()]),
+            Some(store) => Self::below_with(Some(&store), roots, false),
+            None => (Self::default(), vec![None; roots.len()]),
         }
     }
 
-    fn below_with(store: &Arc<Store>, roots: &[PathBuf], wait: bool) -> (Self, Vec<Option<At>>) {
+    /// The same, but where everything is will be known even if there is no index.
+    pub fn numbered(roots: &[PathBuf]) -> (Self, Vec<Option<At>>) {
+        Self::below_with(keeper::store().as_ref(), roots, false)
+    }
+
+    fn below_with(
+        store: Option<&Arc<Store>>,
+        roots: &[PathBuf],
+        wait: bool,
+    ) -> (Self, Vec<Option<At>>) {
         let mut volumes = Vec::new();
         let mut known = Vec::new();
         let places = roots.iter().map(|root| {
@@ -403,7 +422,10 @@ impl Known {
                 let slot = Arc::new(OnceLock::new());
                 known.push(slot.clone());
                 volumes.push(place.volume);
-                let (store, root) = (store.clone(), root.clone());
+                let Some(store) = store.cloned() else {
+                    return volumes.len() - 1;
+                };
+                let root = root.clone();
                 let open = move || {
                     if let Some(snapshot) = store.snapshot(place.volume, &root) {
                         let _ = slot.set(snapshot);
@@ -424,7 +446,19 @@ impl Known {
             })
         });
         let places = places.collect();
-        (Self(known), places)
+        let known = Self {
+            snapshots: known,
+            volumes,
+        };
+        (known, places)
+    }
+
+    /// The drive and the number of what is there.
+    pub fn identity(&self, at: At) -> Option<Identity> {
+        Some(Identity {
+            volume: *self.volumes.get(usize::from(at.volume))?,
+            id: at.folder,
+        })
     }
 
     /// Where an item in the folder `of` is.
@@ -445,7 +479,7 @@ impl Known {
         on_chunk: &mut dyn FnMut(Chunk<'_>),
     ) -> io::Result<()> {
         let known = at.and_then(|at| {
-            let volume = self.0.get(usize::from(at.volume))?;
+            let volume = self.snapshots.get(usize::from(at.volume))?;
             volume.get()?.listing(at.folder, &mut buffers.scratch)
         });
         if let Some(listing) = known

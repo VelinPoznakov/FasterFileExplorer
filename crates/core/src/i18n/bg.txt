@@ -2706,6 +2706,37 @@ tr: Нямате право да ги отваряте, затова е възм
 en: Keep a list of all files for fast searches
 tr: Поддържане на списък с всички файлове за бързо търсене
 
+en: Search inside files
+tr: Търсене в съдържанието на файлове
+
+en: Index the contents of these folders
+tr: Индексиране на съдържанието на тези папки
+
+en: Searches for text inside the files of these folders get faster. The index is stored only on this computer. It does not hold the texts, but numbers made from groups of three letters.
+tr: Търсенето на текст във файловете в тези папки става по-бързо. Индексът се пази само на този компютър. В него няма текстове, а числа, получени от групи от по три букви.
+
+en: Add the current folder
+tr: Добавяне на текущата папка
+
+en: Remove {folder} from the list
+tr: Премахване на {folder} от списъка
+
+en: Waiting to be indexed
+tr: Изчаква индексиране
+
+en1: Being indexed: {n} file so far
+en: Being indexed: {n} files so far
+tr1: Индексира се: {n} файл досега
+tr: Индексира се: {n} файла досега
+
+en1: {n} file indexed, {size}
+en: {n} files indexed, {size}
+tr1: {n} индексиран файл, {size}
+tr: {n} индексирани файла, {size}
+
+en: This folder cannot be indexed. It has to be on a drive inside this computer.
+tr: Тази папка не може да се индексира. Тя трябва да е на диск в този компютър.
+
 en: There is already an item with this name.
 tr: Вече има елемент с това име.
 

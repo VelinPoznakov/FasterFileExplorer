@@ -1294,6 +1294,38 @@ fn finished_operations_keep_their_line_under_the_pointer() {
     assert!(ui.query_by_label("Copy B").is_some() && b.is_finite());
 }
 
+#[test]
+fn folders_whose_contents_are_indexed() {
+    let dir = temp();
+    let deep = dir.path().join("alpha");
+    let mut ui = open_with(settings(), &[&deep], vec2(1000.0, 800.0));
+    assert!(!app(&ui).settings.content_index, "off unless asked for");
+    push(&mut ui, Action::ShowSettings);
+    let add = "Add the current folder";
+    // It is further down than the dialog is high.
+    let click = |ui: &mut Ui, label: &str| {
+        ui.get_by_role_and_label(Role::Button, label).scroll_to_me();
+        ui.run_steps(20);
+        ui.get_by_role_and_label(Role::Button, label).click();
+        ui.run_steps(3);
+    };
+    click(&mut ui, add);
+    let folders = |ui: &Ui| app(ui).settings.content_folders.clone();
+    assert_eq!(folders(&ui), std::slice::from_ref(&deep));
+    assert!(app(&ui).settings.content_index);
+    // It is on the list already: nothing happens.
+    click(&mut ui, add);
+    assert_eq!(folders(&ui).len(), 1);
+    // The folder above contains it.
+    push(&mut ui, Action::Navigate(folder(dir.path())));
+    push(&mut ui, Action::ShowSettings);
+    click(&mut ui, add);
+    assert_eq!(folders(&ui), [dir.path().to_path_buf()]);
+    let remove = format!("Remove {} from the list", dir.path().display());
+    click(&mut ui, &remove);
+    assert!(folders(&ui).is_empty());
+}
+
 // ---- repaints ----
 
 fn repaint_delay(ui: &Ui) -> Duration {

@@ -148,6 +148,9 @@ pub struct Settings {
     pub folder_sizes: bool,
     /// Remember what is on the drives, so that searches need not read all of it (Windows).
     pub search_index: bool,
+    /// Remember which words may be in the files of `content_folders`, so that searches need not read all of them.
+    pub content_index: bool,
+    pub content_folders: Vec<PathBuf>,
     pub side_pane: SidePane,
     pub sidebar_visible: bool,
     pub default_view: FolderView,
@@ -198,6 +201,8 @@ impl Default for Settings {
             check_copies: false,
             folder_sizes: false,
             search_index: true,
+            content_index: false,
+            content_folders: Vec::new(),
             side_pane: SidePane::None,
             sidebar_visible: true,
             default_view: FolderView::default(),
@@ -362,6 +367,7 @@ impl Settings {
         copy.recent_folders.retain(|p| p.to_str().is_some());
         copy.saved_searches
             .retain(|s| s.root.as_ref().is_none_or(|r| r.to_str().is_some()));
+        copy.content_folders.retain(|p| p.to_str().is_some());
         copy.last_session
             .retain(|l| serde_json::to_value(l).is_ok());
         copy.second_panes
