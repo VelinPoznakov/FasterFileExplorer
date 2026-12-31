@@ -83,7 +83,7 @@ fn mounts() -> Vec<libc::statfs> {
 }
 
 /// Also those that the Finder does not show.
-fn all_mounts() -> Vec<libc::statfs> {
+pub(super) fn all_mounts() -> Vec<libc::statfs> {
     let get = |list: *mut libc::statfs, room: usize| {
         let bytes = (room * size_of::<libc::statfs>()) as libc::c_int;
         // SAFETY: `list` has room for that many bytes; if it is null, the call only counts.

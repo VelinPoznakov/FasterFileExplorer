@@ -516,49 +516,72 @@ fn drives_can_be_ejected() {
     for kind in ["APFS", "ExFAT"] {
         let image = Image::new(kind, 40);
         write(&image.at("a.txt"), "a");
+        assert!(is_attached(&image));
         // Not while somebody uses it, and then nothing happens to it.
         let open = fs::File::open(image.at("a.txt")).unwrap();
         let error = eject(&image.mounted).unwrap_err();
-        assert!(!error.is_empty());
+        assert!(error.contains("still in use"), "{kind}: {error}");
         assert_eq!(text(&image.at("a.txt")), "a", "{kind}: {error}");
         drop(open);
-        // The system may still be looking at the new volume itself.
-        let mut results = Vec::new();
-        while results.len() < 10 && results.last() != Some(&Ok(())) && image.at("a.txt").exists() {
-            std::thread::sleep(std::time::Duration::from_secs(1));
-            results.push(eject(&image.mounted));
-        }
-        let told = |program: &str, args: &[&str]| {
-            let output = Command::new(program).args(args).output().unwrap();
-            let text = String::from_utf8_lossy(&output.stdout).into_owned();
-            format!("{text}{}", String::from_utf8_lossy(&output.stderr))
-        };
-        if results.last() != Some(&Ok(())) {
-            let start = std::time::Instant::now();
-            let list = || {
-                let all = told("/usr/sbin/diskutil", &["list"]);
-                let at = all
-                    .find("(disk image)")
-                    .map_or(all.len(), |at| at.saturating_sub(11));
-                all[at..].split_whitespace().collect::<Vec<_>>().join(" ")
-            };
-            let mut log = format!("0 s: {}", list());
-            for _ in 0..4 {
-                std::thread::sleep(std::time::Duration::from_secs(5));
-                log += &format!(" // {:?}: {}", start.elapsed(), list());
-            }
-            let images = told("/usr/bin/hdiutil", &["info"]);
-            let images: Vec<_> = images
-                .lines()
-                .filter(|l| l.starts_with("/dev/") || l.contains("path"))
-                .collect();
-            panic!("{kind}, first {error}, {results:?}, {log}, {images:?}");
-        }
+        assert_eq!(eject_patiently(&image.mounted), Ok(()), "{kind}");
         assert!(!image.at("a.txt").exists(), "{kind}");
-        // Nothing was lost.
+        // The whole device, and nothing was lost.
+        assert!(!is_attached(&image), "{kind}");
         image.attach(&[]);
         assert_eq!(text(&image.at("a.txt")), "a", "{kind}");
     }
+}
+
+fn is_attached(image: &Image) -> bool {
+    let all = hdiutil(&["info".as_ref()]);
+    String::from_utf8_lossy(&all.stdout).contains(image.file().to_str().unwrap())
+}
+
+/// The system itself may still be looking at a new volume.
+fn eject_patiently(root: &Path) -> Result<(), String> {
+    let mut result = crate::mac::launch::eject(root);
+    for _ in 0..15 {
+        if !matches!(&result, Err(e) if e.contains("still in use")) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        result = crate::mac::launch::eject(root);
+    }
+    result
+}
+
+#[test]
+fn other_volumes_of_the_device_stay_open() {
+    let image = Image::new("APFS", 60);
+    let (_t, d) = temp();
+    let second = d.join("second");
+    fs::create_dir(&second).unwrap();
+    let mounted = crate::mac::places::mount(&image.mounted).unwrap();
+    let source = crate::mac::places::source(&mounted);
+    let container = source.rsplit_once('s').unwrap().0;
+    let output = Command::new("/usr/sbin/diskutil")
+        .args([
+            "apfs",
+            "addVolume",
+            container,
+            "APFS",
+            "FXTEST2",
+            "-mountpoint",
+        ])
+        .arg(&second)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    write(&second.join("b.txt"), "b");
+    let first = eject_patiently(&image.mounted);
+    let content = fs::read_to_string(second.join("b.txt"));
+    let last = eject_patiently(&second);
+    assert!(
+        first.as_ref().is_err_and(|e| e.contains("do not unplug")),
+        "{first:?}"
+    );
+    assert_eq!(content.unwrap(), "b");
+    assert_eq!(last, Ok(()));
 }
 
 /// A volume that hangs in the Trash is not a part of it.
