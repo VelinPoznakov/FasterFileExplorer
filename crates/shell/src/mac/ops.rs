@@ -255,7 +255,7 @@ impl Engine {
                 self.shared.error(&zip, text);
             }
             OpRequest::Batch(steps) => {
-                for step in steps {
+                for step in self.with_successors_kept(steps) {
                     if self.shared.cancelled() {
                         break;
                     }

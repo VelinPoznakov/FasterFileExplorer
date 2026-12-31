@@ -51,7 +51,7 @@ pub struct Found {
 pub enum Newer {
     Left,
     Right,
-    /// The dates are the same, or one of them is not known.
+    /// The dates are the same, or it is not certain.
     Neither,
 }
 
@@ -105,8 +105,8 @@ pub fn is_part(name: &OsStr, exists: &dyn Fn(&OsStr) -> bool) -> bool {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Clock {
     tolerance: u64,
-    /// FAT stores the time on the clock on the wall, which jumps by an hour twice a year.
-    summer_time: bool,
+    /// FAT stores the time on the clock on the wall, which jumps by an hour twice a year and when somebody travels.
+    on_the_wall: bool,
 }
 
 impl Clock {
@@ -116,21 +116,37 @@ impl Clock {
             "fat" | "fat12" | "fat16" | "fat32" | "msdos" => (2 * SECOND, true),
             "exfat" => (2 * SECOND, false),
             "hfs" => (SECOND - 1, false),
+            // Not known, so it may be any of them. macOS does not tell what a server has.
+            "" | "smbfs" | "afpfs" | "nfs" | "webdav" => (2 * SECOND, true),
             _ => (0, false),
         };
         let (a, b) = (one(left), one(right));
         Self {
             tolerance: a.0.max(b.0),
-            summer_time: a.1 || b.1,
+            on_the_wall: a.1 || b.1,
         }
     }
 
-    pub fn newer(self, left: u64, right: u64) -> Newer {
-        const HOUR: u64 = 3600 * SECOND;
+    fn is_same(self, left: u64, right: u64) -> bool {
         let apart = left.abs_diff(right);
-        let is_same =
-            apart <= self.tolerance || (self.summer_time && apart.abs_diff(HOUR) <= self.tolerance);
-        if is_same || left == 0 || right == 0 {
+        apart <= self.tolerance || (self.on_the_wall && apart.abs_diff(HOUR) <= self.tolerance)
+    }
+
+    /// Whether the difference may only come from the clock, so that the older date may be that of the newer file.
+    fn is_uncertain(self, left: u64, right: u64) -> bool {
+        /// Time zones differ by a multiple of this.
+        const STEP: u64 = HOUR / 4;
+        let apart = left.abs_diff(right);
+        let from_step = (apart % STEP).min(STEP - apart % STEP);
+        apart <= self.tolerance
+            || self.on_the_wall
+                && (apart <= HOUR + self.tolerance
+                    || apart <= 14 * HOUR + self.tolerance && from_step <= self.tolerance)
+    }
+
+    /// `Neither` also if it is not certain.
+    pub fn newer(self, left: u64, right: u64) -> Newer {
+        if left == 0 || right == 0 || self.is_uncertain(left, right) {
             Newer::Neither
         } else if left > right {
             Newer::Left
@@ -149,9 +165,10 @@ impl Clock {
                 }
                 // A date that is not known says nothing about whether the files are the same.
                 let known = a.modified == b.modified || (a.modified != 0 && b.modified != 0);
-                match self.newer(a.modified, b.modified) {
-                    Newer::Neither if a.size == b.size && known => State::Same,
-                    newer => State::Different(newer),
+                if known && a.size == b.size && self.is_same(a.modified, b.modified) {
+                    State::Same
+                } else {
+                    State::Different(self.newer(a.modified, b.modified))
                 }
             }
             (Some(_), Some(_)) => State::Clash,
@@ -160,6 +177,8 @@ impl Clock {
         }
     }
 }
+
+const HOUR: u64 = 3600 * SECOND;
 
 /// Not in a folder of the comparison, but directly in the folders that are compared.
 pub const TOP: u32 = u32::MAX;
@@ -348,6 +367,8 @@ struct Tally {
     contents: Contents,
     /// Something in it could not be compared.
     partial: bool,
+    /// Something in it is only in the cloud.
+    online: bool,
 }
 
 /// A number of rows, and what they stand for.
@@ -414,6 +435,7 @@ impl Comparison {
             };
             let all = this.tallies.entry(item.parent).or_default();
             all.partial |= own.partial;
+            all.online |= own.online;
             all.contents.files += own.contents.files;
             all.contents.folders += own.contents.folders;
             all.contents.bytes = all.contents.bytes.saturating_add(own.contents.bytes);
@@ -482,6 +504,7 @@ impl Comparison {
         let item = self.get(n);
         let files = [item.left, item.right].into_iter().flatten();
         let files = files.filter(|f| f.kind == Kind::File);
+        let online = files.clone().any(|f| f.online);
         let contents = files.fold(Contents::default(), |all, f| Contents {
             files: 1,
             folders: 0,
@@ -491,6 +514,7 @@ impl Comparison {
         Tally {
             contents,
             partial: false,
+            online,
         }
     }
 
@@ -532,13 +556,16 @@ impl Comparison {
         let from = how.to.other();
         let mut plan = Plan {
             sync: SyncPlan {
-                keep_old: how.keep_old,
+                source: self.root(from).to_owned(),
+                target: self.root(how.to).to_owned(),
                 ..SyncPlan::default()
             },
             ..Plan::default()
         };
         // By folder on the side where things come from.
         let mut places: HashMap<u32, usize> = HashMap::new();
+        let mut surplus = Vec::new();
+        let (mut old_bytes, mut surplus_bytes) = (0u64, 0u64);
         for &n in &self.rows {
             let state = self.get(n).state;
             if !self.can_sync(n) {
@@ -552,27 +579,25 @@ impl Comparison {
                 self.copy(n, how.to, &mut places, &mut plan);
                 plan.copied.add(&self.contents(n));
             } else if state.is_only(how.to) {
-                if !how.mirror {
-                    continue;
+                let tally = self.tally(n);
+                if tally.online {
+                    plan.online += u64::from(how.mirror);
+                } else if tally.partial {
+                    plan.kept += u64::from(how.mirror);
+                } else {
+                    surplus_bytes = surplus_bytes.saturating_add(tally.contents.bytes);
+                    surplus.push(n);
                 }
-                if self.is_partial(n) {
-                    plan.kept += 1;
-                    continue;
-                }
-                plan.sync.recycle.push(Surplus {
-                    path: self.path(n, how.to),
-                    is_folder: self.get(n).is_folder(),
-                    contents: self.contents(n),
-                    missing: self.path(n, from),
-                });
-                plan.recycled.add(&self.contents(n));
-                plan.recycled_rows.push(n);
             } else if let State::Different(newer) = state {
-                let is_older = match how.to {
+                if self.get(n).on(how.to).is_some_and(|f| f.online) {
+                    plan.online += 1;
+                    continue;
+                }
+                let is_older = match from {
                     Side::Left => newer == Newer::Left,
                     Side::Right => newer == Newer::Right,
                 };
-                if is_older {
+                if !is_older {
                     plan.newer += 1;
                     if !how.newer {
                         continue;
@@ -584,12 +609,27 @@ impl Comparison {
                         bytes: source.size,
                         ..Contents::default()
                     });
+                    old_bytes = old_bytes.saturating_add(target.size);
                     plan.sync.replace.push(Replace {
                         source,
                         target,
                         dest_dir: self.folder_of(n, how.to),
                     });
                 }
+            }
+        }
+        plan.sync.keep_old = how.bin > 0 && old_bytes <= how.bin;
+        plan.can_mirror = plan.sync.keep_old && old_bytes.saturating_add(surplus_bytes) <= how.bin;
+        if how.mirror && plan.can_mirror {
+            for n in surplus {
+                plan.sync.recycle.push(Surplus {
+                    path: self.path(n, how.to),
+                    is_folder: self.get(n).is_folder(),
+                    contents: self.contents(n),
+                    missing: self.path(n, from),
+                });
+                plan.recycled.add(&self.contents(n));
+                plan.recycled_rows.push(n);
             }
         }
         plan.sync.bytes = plan.copied.bytes.saturating_add(plan.replaced.bytes);
@@ -624,12 +664,12 @@ impl Comparison {
 pub struct How {
     /// The side that is changed. The other one never is.
     pub to: Side,
-    /// Also replace files that are newer than what comes in their place.
+    /// Also replace files that are not certainly older than what comes in their place.
     pub newer: bool,
     /// Also move to the Recycle Bin what is only on that side.
     pub mirror: bool,
-    /// See `SyncPlan::keep_old`.
-    pub keep_old: bool,
+    /// How many bytes the Recycle Bin on that side takes without dropping anything. 0: there is none.
+    pub bin: u64,
 }
 
 /// What is going to happen.
@@ -640,8 +680,12 @@ pub struct Plan {
     pub replaced: Amount,
     pub recycled: Amount,
     pub recycled_rows: Vec<u32>,
-    /// Files that are newer than what is to come in their place, whether that happens or not.
+    /// Files that are newer than what is to come in their place, or maybe so, whether that happens or not.
     pub newer: u64,
+    /// Left alone because it is only in the cloud: it cannot be brought back from the Recycle Bin.
+    pub online: u64,
+    /// The Recycle Bin has room for the old versions of replaced files and for everything that is superfluous.
+    pub can_mirror: bool,
     /// Rows with which nothing can be done.
     pub not_compared: u64,
     /// Folders that stay although they are superfluous, because something in them could not be compared.

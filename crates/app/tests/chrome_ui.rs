@@ -1865,7 +1865,9 @@ fn different() -> tempfile::TempDir {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, text).unwrap();
         let file = std::fs::File::options().write(true).open(&path).unwrap();
-        let time = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        // Days, because the file system is not known here.
+        let time = 1_700_000_000 + 5_000_000 * u64::from(text == "changed");
+        let time = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(time);
         file.set_modified(time).unwrap();
     };
     write("alpha/inside.txt", "changed");
@@ -1883,7 +1885,7 @@ fn folders_are_compared_and_copied() {
     let (alpha, beta) = (dir.path().join("alpha"), dir.path().join("beta"));
     let mut ui = compared(&alpha, &beta);
     for row in [
-        "inside.txt, Different",
+        "inside.txt, Newer on the left",
         "new, Only on the left",
         "surplus.txt, Only on the right",
     ] {
@@ -1894,13 +1896,13 @@ fn folders_are_compared_and_copied() {
     assert!(ui.query_by_label("same.txt, The same").is_some());
 
     // Without what is not ticked.
-    click(&mut ui, "inside.txt, Different");
+    click(&mut ui, "inside.txt, Newer on the left");
     click(&mut ui, "Copy to the right");
     wait_page(&mut ui, "Copied:");
     assert!(ui.query_by_label("Replaced:").is_none());
     assert!(!beta.join("new").exists());
     click_enabled(&mut ui, "Back");
-    click(&mut ui, "inside.txt, Different");
+    click(&mut ui, "inside.txt, Newer on the left");
     click(&mut ui, "Copy to the right");
     wait_page(&mut ui, "Replaced:");
     click_enabled(&mut ui, "Copy");

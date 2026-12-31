@@ -66,10 +66,12 @@ pub enum OpRequest {
     Sync(Box<SyncPlan>),
 }
 
-/// Everything was agreed to by the user as it was when the folders were compared. What has changed since is not touched, or
-/// only after another question.
+/// Everything was agreed to by the user as it was when the folders were compared. What has changed since is not touched.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SyncPlan {
+    /// The folder that is copied from, and the one that is changed.
+    pub source: PathBuf,
+    pub target: PathBuf,
     /// To be created before anything else, outermost first. They may exist by now.
     pub folders: Vec<PathBuf>,
     /// Folders, and what is to be copied into each because it is missing there.

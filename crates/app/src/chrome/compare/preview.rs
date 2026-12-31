@@ -45,12 +45,12 @@ impl Preview {
     }
 
     /// Has the plan made for what is ticked now.
-    fn pump(&mut self, ctx: &egui::Context, shown: &Shown, has_bin: bool) {
+    fn pump(&mut self, ctx: &egui::Context, shown: &Shown, bin: u64) {
         let how = How {
             to: self.to,
             newer: self.newer,
-            mirror: self.mirror && has_bin,
-            keep_old: has_bin,
+            mirror: self.mirror,
+            bin,
         };
         if let Some((for_which, job)) = self.job.take() {
             let mut job = Some(job);
@@ -92,7 +92,7 @@ impl Preview {
             trf("Only \"{folder}\" is changed.", &[("folder", &to)]),
         );
         ui.add_space(8.0);
-        self.pump(ui.ctx(), shown, place.has_bin);
+        self.pump(ui.ctx(), shown, place.bin);
         // While another one is computed, the last one stays, but cannot be carried out.
         let Some((how, plan)) = &self.plan else {
             widgets::spinner(ui, t);
@@ -103,8 +103,9 @@ impl Preview {
                 false => Next::Stay,
             };
         };
-        let is_current = (how.newer, how.mirror) == (self.newer, self.mirror && place.has_bin);
-        summary(ui, t, plan, place.has_bin);
+        let is_current = (how.newer, how.mirror) == (self.newer, self.mirror);
+        let has_bin = place.bin > 0;
+        summary(ui, t, plan, has_bin);
         ui.add_space(6.0);
         if plan.newer > 0 {
             widgets::check(
@@ -113,14 +114,14 @@ impl Preview {
                 &mut self.newer,
                 &trn(
                     plan.newer,
-                    "Also replace {n} newer file with the older one",
-                    "Also replace {n} newer files with the older ones",
+                    "Also replace {n} file that is newer, or maybe newer",
+                    "Also replace {n} files that are newer, or maybe newer",
                     &[],
                 ),
             );
         }
         if self.surplus > 0 {
-            if place.has_bin {
+            if plan.can_mirror {
                 widgets::check(
                     ui,
                     t,
@@ -131,21 +132,26 @@ impl Preview {
                     ),
                 );
             } else {
-                widgets::dim(
-                    ui,
-                    t,
+                let folder = [("folder", &to as &dyn std::fmt::Display)];
+                let text = if has_bin {
+                    trf(
+                        "What is only in \"{folder}\" stays, because all of this may be too much for the Recycle Bin.",
+                        &folder,
+                    )
+                } else {
                     trf(
                         "What is only in \"{folder}\" stays, because this drive has no Recycle Bin.",
-                        &[("folder", &to)],
-                    ),
-                );
+                        &folder,
+                    )
+                };
+                widgets::dim(ui, t, text);
             }
         }
         recycled(ui, t, plan, shown, self.to);
         notes(ui, t, plan, place.free);
 
         let ready = is_current && !plan.is_empty();
-        let is_risky = plan.recycled.rows > 0 || (plan.replaced.rows > 0 && !place.has_bin);
+        let is_risky = plan.recycled.rows > 0 || (plan.replaced.rows > 0 && !plan.sync.keep_old);
         let (ok, back) = buttons(ui, |ui| {
             let back = plain_button(ui, tr("Back"), true);
             let ok = if plan.recycled.rows > 0 {
@@ -202,16 +208,22 @@ fn summary(ui: &mut Ui, t: &Theme, plan: &Plan, has_bin: bool) {
         return;
     }
     ui.add_space(4.0);
-    if has_bin {
+    if plan.sync.keep_old {
         widgets::dim(
             ui,
             t,
             tr("The old versions of replaced files go to the Recycle Bin."),
         );
     } else {
-        let text = tr(
-            "This drive has no Recycle Bin. The old versions of replaced files cannot be brought back.",
-        );
+        let text = if has_bin {
+            tr(
+                "This may be too much for the Recycle Bin. The old versions of replaced files cannot be brought back.",
+            )
+        } else {
+            tr(
+                "This drive has no Recycle Bin. The old versions of replaced files cannot be brought back.",
+            )
+        };
         ui.label(egui::RichText::new(text).color(t.danger));
     }
 }
@@ -246,6 +258,18 @@ fn notes(ui: &mut Ui, t: &Theme, plan: &Plan, free: Option<u64>) {
                 plan.not_compared,
                 "{n} item that cannot be compared is left alone.",
                 "{n} items that cannot be compared are left alone.",
+                &[],
+            ),
+        );
+    }
+    if plan.online > 0 {
+        widgets::dim(
+            ui,
+            t,
+            trn(
+                plan.online,
+                "{n} item is left alone, because it is only in the cloud.",
+                "{n} items are left alone, because they are only in the cloud.",
                 &[],
             ),
         );

@@ -100,3 +100,21 @@ tr: These go to the Trash
 
 msg: Not everything could be copied. So nothing superfluous was moved to the Recycle Bin.
 tr: Not everything could be copied. So nothing superfluous was moved to the Trash.
+
+en: What is only in "{folder}" stays, because all of this may be too much for the Recycle Bin.
+tr: What is only in "{folder}" stays, because all of this may be too much for the Trash.
+
+en: This may be too much for the Recycle Bin. The old versions of replaced files cannot be brought back.
+tr: This may be too much for the Trash. The old versions of replaced files cannot be brought back.
+
+msg: The old item is gone, but it has not arrived in the Recycle Bin.
+tr: The old item is gone, but it has not arrived in the Trash.
+
+msg: The old item could not be put back. It is in the Recycle Bin.
+tr: The old item could not be put back. It is in the Trash.
+
+msg: The old version is not in the Recycle Bin any more. So the new one was left where it is.
+tr: The old version is not in the Trash any more. So the new one was left where it is.
+
+msg: It is not certain that one of these folders is not inside the other one. So nothing was moved to the Recycle Bin.
+tr: It is not certain that one of these folders is not inside the other one. So nothing was moved to the Trash.

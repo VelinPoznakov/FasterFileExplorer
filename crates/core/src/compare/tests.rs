@@ -101,45 +101,71 @@ fn how(to: Side) -> How {
         to,
         newer: false,
         mirror: false,
-        keep_old: true,
+        bin: u64::MAX,
     }
 }
 
 #[test]
 fn dates_as_exact_as_the_drives_store_them() {
-    const HOUR: u64 = 3600 * SECOND;
     let base = 1000 * DAY;
-    for (left, right, apart, is_same) in [
-        ("NTFS", "NTFS", 0, true),
-        ("NTFS", "NTFS", 1, false),
-        ("NTFS", "NTFS", HOUR, false),
-        ("NTFS", "FAT32", 2 * SECOND, true),
-        ("NTFS", "FAT32", 2 * SECOND + 1, false),
-        ("FAT32", "NTFS", HOUR, true),
-        ("FAT", "NTFS", HOUR - 2 * SECOND, true),
-        ("msdos", "apfs", HOUR + 2 * SECOND, true),
-        ("FAT32", "NTFS", HOUR + 2 * SECOND + 1, false),
-        ("FAT32", "NTFS", 2 * HOUR, false),
-        ("exFAT", "NTFS", 2 * SECOND, true),
-        ("exFAT", "NTFS", HOUR, false),
-        ("hfs", "apfs", SECOND - 1, true),
-        ("hfs", "apfs", SECOND, false),
+    let (same, newer, uncertain) = ((true, false), (false, true), (false, false));
+    for (left, right, apart, expected) in [
+        ("NTFS", "NTFS", 0, same),
+        ("NTFS", "NTFS", 1, newer),
+        ("NTFS", "NTFS", HOUR, newer),
+        ("NTFS", "FAT32", 2 * SECOND, same),
+        ("NTFS", "FAT32", 2 * SECOND + 1, uncertain),
+        ("FAT32", "NTFS", HOUR, same),
+        ("FAT", "NTFS", HOUR - 2 * SECOND, same),
+        ("msdos", "apfs", HOUR + 2 * SECOND, same),
+        ("FAT32", "NTFS", HOUR + 2 * SECOND + 1, newer),
+        ("FAT32", "NTFS", 3 * HOUR, uncertain),
+        ("FAT32", "NTFS", 3 * HOUR - 3 * SECOND, newer),
+        ("FAT32", "NTFS", 15 * HOUR, newer),
+        ("exFAT", "NTFS", 2 * SECOND, same),
+        ("exFAT", "NTFS", HOUR, newer),
+        ("hfs", "apfs", SECOND - 1, same),
+        ("hfs", "apfs", SECOND, newer),
     ] {
         let clock = Clock::of(left, right);
-        let expected = |newer| if is_same { Newer::Neither } else { newer };
+        let (a, b) = (file(1, base + apart), file(1, base));
+        let state = |side| match expected {
+            (true, _) => State::Same,
+            (_, true) => State::Different(side),
+            _ => State::Different(Newer::Neither),
+        };
         let what = format!("{left} {right} {apart}");
         assert_eq!(
-            clock.newer(base + apart, base),
-            expected(Newer::Left),
+            clock.state(Some(&a), Some(&b)),
+            state(Newer::Left),
             "{what}"
         );
         assert_eq!(
-            clock.newer(base, base + apart),
-            expected(Newer::Right),
+            clock.state(Some(&b), Some(&a)),
+            state(Newer::Right),
             "{what}"
         );
     }
     assert_eq!(Clock::default().newer(0, base), Newer::Neither);
+}
+
+/// Changed on the stick half an hour after both were equal, but in between the clocks were changed.
+#[test]
+fn a_clock_on_the_wall_does_not_tell_which_one_is_newer() {
+    let base = 1000 * DAY;
+    for system in ["FAT32", "", "smbfs"] {
+        let clock = Clock::of("NTFS", system);
+        for apart in [HOUR / 2, HOUR - 3 * SECOND, 2 * HOUR, 5 * HOUR + HOUR / 2] {
+            let (a, b) = (file(1, base + apart), file(1, base));
+            let expected = State::Different(Newer::Neither);
+            assert_eq!(clock.state(Some(&a), Some(&b)), expected, "{apart}");
+            assert_eq!(clock.state(Some(&b), Some(&a)), expected, "{apart}");
+        }
+    }
+    assert_eq!(
+        Clock::of("NTFS", "exFAT").newer(base + HOUR / 2, base),
+        Newer::Left
+    );
 }
 
 #[test]
@@ -272,14 +298,15 @@ fn copying_leaves_out_what_was_not_compared() {
     );
     assert_eq!(plan.copied.files, 3);
     // The one on the right is newer.
-    assert_eq!((plan.replaced.rows, plan.newer), (2, 1));
+    // Of another one it is not known.
+    assert_eq!((plan.replaced.rows, plan.newer), (1, 2));
     let first = &plan.sync.replace[0];
     assert_eq!(first.source.path, path(r"C:\l\docs\a.txt"));
     assert_eq!(first.target.path, path(r"C:\r\Docs\A.txt"));
     assert_eq!(first.dest_dir, path(r"C:\r\Docs"));
     assert_eq!((first.source.size, first.target.size), (10, 11));
     assert!(plan.sync.recycle.is_empty() && plan.sync.keep_old);
-    assert_eq!(plan.sync.bytes, 307 + 15);
+    assert_eq!(plan.sync.bytes, 307 + 10);
     assert_eq!(plan.not_compared, 3);
 }
 
@@ -306,15 +333,68 @@ fn a_mirror_keeps_folders_with_something_unknown() {
     let plan = all.plan(how(Side::Left), |_| true);
     assert_eq!(plan.sync.folders, [path(r"C:\l\extra")]);
     assert_eq!(plan.sync.copies, [(path(r"C:\l"), vec![path(r"C:\r\old")])]);
-    assert_eq!((plan.replaced.rows, plan.newer), (2, 1));
+    assert_eq!((plan.replaced.rows, plan.newer), (1, 2));
 
     let nothing = all.plan(mirror, |_| false);
     assert!(
         nothing.is_empty()
             && nothing.sync
                 == SyncPlan {
+                    source: path(r"C:\l"),
+                    target: path(r"C:\r"),
                     keep_old: true,
                     ..SyncPlan::default()
                 }
     );
+}
+
+#[test]
+fn only_what_fits_goes_to_the_recycle_bin() {
+    let all = example();
+    // The file that is replaced has 11 bytes, what is superfluous 40.
+    for (bin, keep_old, can_mirror) in [
+        (0, false, false),
+        (10, false, false),
+        (11, true, false),
+        (50, true, false),
+        (51, true, true),
+    ] {
+        let how = How {
+            mirror: true,
+            bin,
+            ..how(Side::Right)
+        };
+        let plan = all.plan(how, |_| true);
+        assert_eq!(plan.replaced.rows, 1);
+        assert_eq!(
+            (plan.sync.keep_old, plan.can_mirror),
+            (keep_old, can_mirror)
+        );
+        assert_eq!(plan.sync.recycle.len(), usize::from(can_mirror), "{bin}");
+    }
+}
+
+/// Such files are not kept by the Recycle Bin.
+#[test]
+fn what_is_only_in_the_cloud_is_left_alone() {
+    let (one, folder) = (file(1, DAY), of(Kind::Folder));
+    let online = Found {
+        online: true,
+        ..one
+    };
+    let mut tree = Tree::default();
+    let there = &[("changed", online), ("folder", folder), ("gone", online)];
+    tree.add(TOP, paired(&[("changed", file(2, 2 * DAY))], there));
+    let inside = find(&tree, "folder");
+    tree.add(inside, paired(&[], &[("deep", online), ("here", one)]));
+    let all = Comparison::new(path(r"C:\l"), path(r"C:\r"), tree);
+    let mirror = How {
+        mirror: true,
+        ..how(Side::Right)
+    };
+    let plan = all.plan(mirror, |_| true);
+    assert!(plan.is_empty() && plan.sync.replace.is_empty() && plan.sync.recycle.is_empty());
+    assert_eq!((plan.online, plan.kept), (3, 0));
+    // It can still be copied from there.
+    assert_eq!(all.plan(how(Side::Left), |_| true).copied.files, 3);
 }

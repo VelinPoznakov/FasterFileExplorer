@@ -19,6 +19,7 @@ use fx_core::format;
 use fx_core::i18n::{tr, trf, trn};
 use fx_core::location::{is_same_or_inside, same_path};
 use fx_fs::compare::{Progress, Refusal, compare};
+use fx_shell::bin_limit::bin_limit;
 use fx_shell::places::{self, Drive, DriveKind};
 use preview::Preview;
 use result::Shown;
@@ -70,21 +71,37 @@ fn address(pane: &Pane) -> String {
 /// What the drive of a folder can do.
 #[derive(Clone, Copy, Debug, Default)]
 struct Place {
-    has_bin: bool,
+    /// How many bytes its Recycle Bin takes without dropping anything. 0: there is none.
+    bin: u64,
     free: Option<u64>,
 }
 
 impl Place {
-    fn of(drive: Option<&Drive>) -> Self {
+    fn of(folder: &Path, drive: Option<&Drive>) -> Self {
         let has_bin = |d: &Drive| {
             d.kind == DriveKind::Fixed
                 || (cfg!(target_os = "macos") && d.kind == DriveKind::Removable)
         };
+        let bin = if drive.is_some_and(has_bin) {
+            room(folder)
+        } else {
+            0
+        };
         Self {
-            has_bin: drive.is_some_and(has_bin),
+            bin,
             free: drive.filter(|d| d.total > 0).map(|d| d.free),
         }
     }
+}
+
+/// Once its limit is reached, the Recycle Bin silently drops what has been in it for the longest time. So only half of it is
+/// counted on.
+fn room(folder: &Path) -> u64 {
+    const UNKNOWN: u64 = 5 << 30;
+    if cfg!(target_os = "macos") {
+        return u64::MAX;
+    }
+    bin_limit(folder).map_or(UNKNOWN, |limit| limit / 2)
 }
 
 /// WORKER.
@@ -95,9 +112,15 @@ fn read(
     cancel: &fx_core::CancelToken,
 ) -> Result<Shown, String> {
     let drives = places::drives();
-    let drive_of = |path: &Path| {
+    let around = |path: &Path| {
         let around = drives.iter().filter(|d| is_same_or_inside(path, &d.root));
         around.max_by_key(|d| d.root.as_os_str().len())
+    };
+    // A link may lead to another drive.
+    let drive_of = |path: &Path| {
+        let real = std::fs::canonicalize(path).unwrap_or_default();
+        let real = real.to_string_lossy();
+        around(Path::new(real.trim_start_matches(r"\\?\"))).or_else(|| around(path))
     };
     let on = [drive_of(&left), drive_of(&right)];
     let system = |drive: Option<&Drive>| drive.map_or("", |d| d.file_system.as_str()).to_owned();
@@ -120,7 +143,8 @@ fn read(
             }
         }
     })?;
-    Ok(Shown::new(all, on.map(Place::of)))
+    let places = [Place::of(&left, on[0]), Place::of(&right, on[1])];
+    Ok(Shown::new(all, places))
 }
 
 fn not_found(text: impl std::fmt::Display) -> String {

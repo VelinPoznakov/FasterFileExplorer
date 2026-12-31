@@ -747,16 +747,27 @@ tr: Копиране от „{from}“ в „{to}“
 en: Only "{folder}" is changed.
 tr: Променя се само „{folder}“.
 
-en1: Also replace {n} newer file with the older one
-en: Also replace {n} newer files with the older ones
-tr1: Замяна и на {n} по-нов файл с по-стария
-tr: Замяна и на {n} по-нови файла с по-старите
+en1: Also replace {n} file that is newer, or maybe newer
+en: Also replace {n} files that are newer, or maybe newer
+tr1: Замяна и на {n} файл, който е по-нов или може би по-нов
+tr: Замяна и на {n} файла, които са по-нови или може би по-нови
 
 en: Also move to the Recycle Bin what is only in "{folder}" ({n})
 tr: Преместване в кошчето и на това, което е само в „{folder}“ ({n})
 
 en: What is only in "{folder}" stays, because this drive has no Recycle Bin.
 tr: Това, което е само в „{folder}“, остава, защото това устройство няма кошче.
+
+en: What is only in "{folder}" stays, because all of this may be too much for the Recycle Bin.
+tr: Това, което е само в „{folder}“, остава, защото всичко това може да е твърде много за кошчето.
+
+en: This may be too much for the Recycle Bin. The old versions of replaced files cannot be brought back.
+tr: Това може да е твърде много за кошчето. Старите версии на заменените файлове не могат да бъдат върнати.
+
+en1: {n} item is left alone, because it is only in the cloud.
+en: {n} items are left alone, because they are only in the cloud.
+tr1: {n} елемент остава непроменен, защото е само в облака.
+tr: {n} елемента остават непроменени, защото са само в облака.
 
 en: Copy and move to the Recycle Bin
 tr: Копиране и преместване в кошчето
@@ -803,6 +814,27 @@ tr: Мястото може да не стигне: нужни са {needed}, с
 
 msg: This item has changed since the folders were compared. It was left alone.
 tr: Този елемент се е променил след сравняването на папките. Той е оставен непроменен.
+
+msg: The old item is gone, but it has not arrived in the Recycle Bin.
+tr: Старият елемент вече го няма, но не е пристигнал в кошчето.
+
+msg: The old item could not be put back. It is in the Recycle Bin.
+tr: Старият елемент не можа да бъде върнат на мястото му. Той е в кошчето.
+
+msg: The old version is not in the Recycle Bin any more. So the new one was left where it is.
+tr: Старата версия вече не е в кошчето. Затова новата е оставена на мястото ѝ.
+
+msg: One of these folders is inside the other one. So nothing was changed.
+tr: Едната от тези папки е вътре в другата. Затова нищо не е променено.
+
+msg: It is not certain that one of these folders is not inside the other one. So nothing was moved to the Recycle Bin.
+tr: Не е сигурно, че едната от тези папки не е вътре в другата. Затова нищо не е преместено в кошчето.
+
+msg: Nothing can be created in this folder. So nothing was changed.
+tr: В тази папка не може да се създава нищо. Затова нищо не е променено.
+
+msg: There is not enough free space for all files. So nothing was changed.
+tr: Няма достатъчно свободно място за всички файлове. Затова нищо не е променено.
 
 msg: This item is not missing in the other folder any more. It was left alone.
 tr: Този елемент вече не липсва в другата папка. Той е оставен непроменен.

@@ -1,4 +1,5 @@
 //! What a running operation has in common with the UI: progress, pause, questions, and what happened to each item.
+use super::sync::CHANGED;
 use fx_core::ops::{
     Conflict, OpControl, OpError, OpOutcome, OpProgress, OpRecord, Replace, Resolution, Wake,
 };
@@ -111,26 +112,27 @@ impl Shared {
 
     /// Has the user decide about collisions. `None` = cancelled.
     pub fn ask(&self, conflicts: Vec<Conflict>) -> Option<Vec<Resolution>> {
-        let agreed = std::mem::take(&mut *self.agreed.lock());
-        let is_agreed: Vec<bool> = conflicts.iter().map(|c| c.is_agreed(&agreed)).collect();
-        *self.agreed.lock() = agreed;
-        let mut open = is_agreed.iter();
-        let conflicts = conflicts
-            .into_iter()
-            .filter(|_| open.next() == Some(&false));
-        let answers = self.control.ask(conflicts.collect(), &self.wake);
-        let answers = answers.map(|given| {
-            let mut given = given.into_iter();
-            let answer = |agreed: bool| match agreed {
-                true => Resolution::Replace,
-                false => given.next().unwrap_or(Resolution::Skip),
-            };
-            is_agreed.into_iter().map(answer).collect()
-        });
+        if self.whole.lock().is_some() {
+            return Some(self.as_agreed(&conflicts));
+        }
+        let answers = self.control.ask(conflicts, &self.wake);
         if answers.is_none() {
             self.state.lock().out.aborted = true;
         }
         answers
+    }
+
+    /// What nobody could have expected when it was agreed to is left alone.
+    fn as_agreed(&self, conflicts: &[Conflict]) -> Vec<Resolution> {
+        let agreed = self.agreed.lock();
+        let answer = |conflict: &Conflict| {
+            if conflict.is_agreed(&agreed) {
+                return Resolution::Replace;
+            }
+            self.error(&conflict.target.path, CHANGED);
+            Resolution::Skip
+        };
+        conflicts.iter().map(answer).collect()
     }
 
     /// These files may be replaced without another question, as long as nothing has changed.
@@ -139,7 +141,7 @@ impl Shared {
         self.agreed.lock().extend(files.iter().filter_map(place));
     }
 
-    /// Several copies follow that are to look like a single one.
+    /// Several copies follow that are to look like a single one, and about which there are no questions.
     pub fn begin_whole(&self, bytes: u64) {
         *self.whole.lock() = Some(Whole {
             total: bytes,

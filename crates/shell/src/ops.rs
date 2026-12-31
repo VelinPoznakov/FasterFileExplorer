@@ -226,7 +226,7 @@ impl Engine {
                     .error(&zip, "Archives are not handled by this engine.");
             }
             OpRequest::Batch(steps) => {
-                for step in steps {
+                for step in self.with_successors_kept(steps) {
                     if self.shared.cancelled() {
                         break;
                     }

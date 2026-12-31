@@ -2,14 +2,14 @@
 use super::tests::{PATIENCE, quiet, temp, write};
 use super::*;
 use fx_core::compare::{Clock, Found, How, Kind, Side, TOP, Tree, pair};
-use fx_core::ops::{Conflict, Resolution, SyncPlan};
+use fx_core::ops::SyncPlan;
 use fx_core::undo::invert;
 use std::fs;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-/// What the engine calls instead of recycling. An item called "refused..." cannot go there; "cancel..." waits until the
-/// operation is cancelled.
+/// What the engine calls instead of recycling. An item called "refused..." cannot go there; "vanish..." is deleted without
+/// a word; "cancel..." waits until the operation is cancelled.
 pub(super) fn recycle(shared: &Shared, paths: &[PathBuf], bin: &Path) {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     for path in paths {
@@ -21,6 +21,10 @@ pub(super) fn recycle(shared: &Shared, paths: &[PathBuf], bin: &Path) {
             shared.error(path, "The item cannot be moved to the Recycle Bin.");
             // As Windows does it.
             return;
+        }
+        if name.starts_with("vanish") {
+            fs::remove_file(path).unwrap();
+            continue;
         }
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
         let physical = bin.join(format!("{number} {name}"));
@@ -152,20 +156,18 @@ impl Two {
     }
 
     fn run(&self, plan: SyncPlan) -> OpOutcome {
-        self.answered(plan, |c| panic!("asked about {c:?}"))
-    }
-
-    fn answered(&self, plan: SyncPlan, answer: impl Fn(&Conflict) -> Resolution) -> OpOutcome {
         let handle = begin(OpRequest::Sync(Box::new(plan)), self.bin.clone());
         let start = Instant::now();
         loop {
             if let Ok(outcome) = handle.outcome.recv_timeout(Duration::from_millis(1)) {
+                // Nothing of the marks in the folders stays.
+                for folder in [&self.left, &self.right] {
+                    assert!(!all(folder).iter().any(|n| n.contains(".tmp")));
+                }
                 return outcome;
             }
-            if let Some(question) = handle.control.question() {
-                let answers = question.iter().map(&answer).collect();
-                handle.control.answer(answers);
-            }
+            let question = handle.control.question();
+            assert!(question.is_none(), "asked about {question:?}");
             if all(&self.bin).iter().any(|n| n.contains("cancel")) {
                 handle.control.cancel();
             }
@@ -210,7 +212,7 @@ const TO_RIGHT: How = How {
     to: Side::Right,
     newer: true,
     mirror: false,
-    keep_old: true,
+    bin: u64::MAX,
 };
 const MIRROR: How = How {
     mirror: true,
@@ -280,45 +282,38 @@ fn a_mirror_can_be_undone() {
 }
 
 #[test]
-fn what_changed_after_the_comparison_is_asked_about() {
-    for answer in [Resolution::Skip, Resolution::Replace] {
-        for keep_old in [true, false] {
-            let two = example();
-            two.file("other", Some("newer"), Some("old"));
-            let plan = two.plan(How {
-                keep_old,
-                ..TO_RIGHT
-            });
-            two.file("sub/changed", None, Some("hours of work"));
-            // And something that was missing is there now.
-            two.file("sub/added", None, Some("added by somebody else"));
-            let asked = std::cell::RefCell::new(Vec::new());
-            let outcome = two.answered(plan, |c| {
-                let name = c.target.path.file_name().unwrap();
-                asked.borrow_mut().push(name.to_str().unwrap().to_owned());
-                answer
-            });
-            assert!(outcome.errors.is_empty(), "{outcome:?}");
-            let mut asked = asked.into_inner();
-            asked.sort();
-            assert_eq!(asked, ["added", "changed"], "{keep_old}");
-            let is_new = answer == Resolution::Replace;
-            let expected = if is_new { "new one" } else { "hours of work" };
-            assert_eq!(read(two.right.join("sub/changed")), expected);
-            // This one was agreed to.
-            assert_eq!(read(two.right.join("other")), "newer");
-            assert_eq!(all(&two.bin).len(), usize::from(keep_old));
-        }
+fn what_changed_after_the_comparison_is_left_alone() {
+    for bin in [u64::MAX, 0] {
+        let two = example();
+        two.file("other", Some("newer"), Some("old"));
+        two.file("source", Some("newer"), Some("old"));
+        let plan = two.plan(How { bin, ..TO_RIGHT });
+        two.file("sub/changed", None, Some("hours of work"));
+        two.file("source", Some("half written"), None);
+        // And something that was missing is there now.
+        two.file("sub/added", None, Some("added by somebody else"));
+        let outcome = two.run(plan);
+        let errors = outcome.errors.iter();
+        let mut errors: Vec<_> = errors
+            .map(|e| (e.path.file_name().unwrap().to_owned(), &*e.message))
+            .collect();
+        errors.sort();
+        assert_eq!(
+            errors,
+            ["added", "changed", "source"].map(|n| (n.into(), sync::CHANGED))
+        );
+        assert_eq!(read(two.right.join("sub/changed")), "hours of work");
+        assert_eq!(read(two.right.join("sub/added")), "added by somebody else");
+        assert_eq!(read(two.right.join("source")), "old");
+        assert_eq!(read(two.right.join("other")), "newer");
+        assert_eq!(all(&two.bin).len(), usize::from(bin > 0));
     }
 }
 
 #[test]
 fn without_a_recycle_bin_files_are_replaced_directly() {
     let two = example();
-    let outcome = two.run(two.plan(How {
-        keep_old: false,
-        ..TO_RIGHT
-    }));
+    let outcome = two.run(two.plan(How { bin: 0, ..TO_RIGHT }));
     assert!(outcome.errors.is_empty(), "{outcome:?}");
     assert_eq!(read(two.right.join("sub/changed")), "new one");
     assert!(all(&two.bin).is_empty());
@@ -446,6 +441,157 @@ fn many_files_in_several_rounds() {
     assert_eq!(all(&two.right), all(&two.left));
     assert_eq!(all(&two.bin).len(), count);
     two.undo(&outcome);
+    assert_eq!(all(&two.right), before);
+}
+
+#[test]
+fn nothing_more_is_replaced_when_something_disappears() {
+    let two = Two::new();
+    two.file("vanish", Some("new one"), Some("old"));
+    let many = sync::ROUND_FILES + 50;
+    for n in 0..many {
+        two.file(&format!("z{n}"), Some("new one"), Some("old"));
+    }
+    two.file("surplus", None, Some("surplus"));
+    let plan = two.plan(MIRROR);
+    let outcome = two.run(plan);
+    let gone = outcome.errors.iter().find(|e| e.path.ends_with("vanish"));
+    assert!(gone.unwrap().message.contains("is gone"), "{outcome:?}");
+    // The new one is there at least.
+    assert_eq!(read(two.right.join("vanish")), "new one");
+    let kept = (0..many).filter(|n| read(two.right.join(format!("z{n}"))) == "old");
+    assert_eq!(kept.count(), many - (sync::ROUND_FILES - 1));
+    assert_eq!(read(two.right.join("surplus")), "surplus");
+}
+
+/// Windows deletes the oldest items without a word when the Recycle Bin is full.
+#[test]
+fn undoing_keeps_the_new_file_when_the_old_one_is_gone() {
+    let two = Two::new();
+    two.file("one", Some("new one"), Some("old"));
+    two.file("two", Some("new one"), Some("old"));
+    let outcome = two.run(two.plan(TO_RIGHT));
+    let recycled = outcome.records.iter().find_map(|r| match r {
+        OpRecord::Recycled { original, physical } if original.ends_with("one") => Some(physical),
+        _ => None,
+    });
+    fs::remove_file(recycled.unwrap()).unwrap();
+    let handle = begin(invert(&outcome).unwrap(), two.bin.clone());
+    let undone = handle.outcome.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(undone.errors.len(), 1, "{undone:?}");
+    assert_eq!(all(&two.right), ["one=new one", "two=old"]);
+}
+
+fn link(at: &Path, target: &Path) {
+    #[cfg(windows)]
+    super::safety_tests::junction(at, target);
+    #[cfg(not(windows))]
+    std::os::unix::fs::symlink(target, at).unwrap();
+}
+
+/// Paths that do not show it, as with a share of this computer.
+#[test]
+fn folders_that_overlap_are_noticed() {
+    for (source, target) in [
+        ("right/inner", "right"),
+        ("right", "right"),
+        ("right", "right/inner"),
+        ("right/inner/same", "right/inner"),
+    ] {
+        let two = Two::new();
+        two.file("inner/same/file", None, Some("1"));
+        two.file("surplus", None, Some("1"));
+        let place = two.left.join("link");
+        link(&place, &two.left.parent().unwrap().join(source));
+        let target = two.left.parent().unwrap().join(target);
+        let surplus = |path: PathBuf, contents| fx_core::ops::Surplus {
+            missing: place.join("not there"),
+            is_folder: path.is_dir(),
+            path,
+            contents,
+        };
+        let one = fx_core::ops::Contents {
+            files: 1,
+            folders: 0,
+            bytes: 1,
+            newest: 133_444_736_000_000_000,
+        };
+        let folder = fx_core::ops::Contents { folders: 2, ..one };
+        let plan = SyncPlan {
+            source: place.clone(),
+            target,
+            keep_old: true,
+            recycle: vec![
+                surplus(two.right.join("surplus"), one),
+                surplus(two.right.join("inner"), folder),
+            ],
+            ..SyncPlan::default()
+        };
+        let before = all(&two.right);
+        let outcome = two.run(plan);
+        assert_eq!(outcome.errors.len(), 1, "{outcome:?}");
+        assert!(
+            outcome.errors[0].message.contains("is inside"),
+            "{outcome:?}"
+        );
+        assert_eq!(all(&two.right), before, "{source}");
+    }
+}
+
+/// Further down in something that is superfluous.
+#[test]
+fn a_folder_that_contains_the_source_is_not_recycled() {
+    let two = Two::new();
+    two.file("surplus/deep/source/file", None, Some("1"));
+    let mut plan = two.plan(MIRROR);
+    // On a server, only the mark tells it.
+    let surplus = &plan.recycle[0];
+    let mark = sync::Mark::in_folder(&two.right.join("surplus/deep/source")).unwrap();
+    assert!(!sync::is_as_before(surplus, Some(&mark)));
+    drop(mark);
+    assert!(sync::is_as_before(surplus, None));
+
+    let place = two.left.join("link");
+    link(&place, &two.right.join("surplus/deep/source"));
+    plan.source = place;
+    let before = all(&two.right);
+    let outcome = two.run(plan);
+    assert_eq!(outcome.errors.len(), 1, "{outcome:?}");
+    assert!(outcome.errors[0].message.contains("is inside"));
+    assert_eq!(all(&two.right), before);
+}
+
+/// Nothing can be created in the source, so only what is copied shows it.
+#[test]
+fn a_folder_that_contains_the_target_is_not_copied() {
+    let two = Two::new();
+    two.file("whole/deep/target/file", None, Some("1"));
+    two.file("other/file", None, Some("1"));
+    let target = two.right.join("whole/deep/target");
+    let plan = SyncPlan {
+        source: two.left.join("not there"),
+        copies: vec![(
+            target.clone(),
+            vec![two.right.join("whole"), two.right.join("other")],
+        )],
+        target: target.clone(),
+        ..SyncPlan::default()
+    };
+    let outcome = two.run(plan);
+    assert_eq!(outcome.errors.len(), 1, "{outcome:?}");
+    assert_eq!(outcome.errors[0].message, sync::CHANGED);
+    assert_eq!(all(&target), ["file=1", "other/", "other/file=1"]);
+}
+
+#[test]
+fn nothing_is_begun_without_enough_space() {
+    let two = example();
+    let mut plan = two.plan(MIRROR);
+    plan.bytes = 1 << 60;
+    let before = all(&two.right);
+    let outcome = two.run(plan);
+    assert_eq!(outcome.errors.len(), 1, "{outcome:?}");
+    assert!(outcome.errors[0].message.contains("free space"));
     assert_eq!(all(&two.right), before);
 }
 
