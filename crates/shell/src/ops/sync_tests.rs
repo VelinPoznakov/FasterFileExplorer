@@ -1,5 +1,5 @@
 //! A folder takes the place of the Recycle Bin here, except in the one test that is only run on request.
-use super::tests::{PATIENCE, quiet, read, temp, write};
+use super::tests::{PATIENCE, quiet, temp, write};
 use super::*;
 use fx_core::compare::{Clock, Found, How, Kind, Side, TOP, Tree, pair};
 use fx_core::ops::{Conflict, Resolution, SyncPlan};
@@ -65,6 +65,10 @@ fn begin(request: OpRequest, bin: PathBuf) -> OpHandle {
     start_with(request, quiet(), knobs)
 }
 
+fn read(path: impl AsRef<Path>) -> String {
+    fs::read_to_string(path).unwrap()
+}
+
 struct Two {
     _dir: tempfile::TempDir,
     left: PathBuf,
@@ -91,7 +95,8 @@ impl Two {
     fn file(&self, name: &str, left: Option<&str>, right: Option<&str>) {
         for (root, text) in [(&self.left, left), (&self.right, right)] {
             if let Some(text) = text {
-                let path = write(&root.join(name), text);
+                let path = root.join(name);
+                write(&path, text);
                 let file = fs::OpenOptions::new().write(true).open(path).unwrap();
                 let time = std::time::SystemTime::UNIX_EPOCH;
                 file.set_modified(time + Duration::from_secs(1_700_000_000))
@@ -350,7 +355,7 @@ fn block(path: &Path) -> Box<dyn std::any::Any> {
     #[cfg(not(windows))]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
         struct Closed(PathBuf);
         impl Drop for Closed {
             fn drop(&mut self) {
