@@ -165,6 +165,10 @@ fn check(request: &OpRequest) {
                 .chain(recycled)
                 .all(inside)
         }
+        OpRequest::RecycleCopies(groups) => {
+            let mut copies = groups.iter().flat_map(|g| &g.remove);
+            copies.all(|f| inside(&f.path))
+        }
         // The stand-in does nothing about these.
         OpRequest::EmptyTrash { items, .. } => items.iter().all(|i| is_recycled(&i.path)),
         OpRequest::EmptyRecycleBin | OpRequest::Compress { .. } | OpRequest::Extract { .. } => true,

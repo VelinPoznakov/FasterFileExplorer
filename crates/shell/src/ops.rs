@@ -7,6 +7,9 @@ mod change_tests;
 #[cfg(test)]
 mod check_tests;
 mod clock;
+mod copies;
+#[cfg(test)]
+mod copies_tests;
 mod copying;
 mod crew;
 mod disk;
@@ -81,6 +84,11 @@ const INTO_ITSELF: &str = "The destination folder is inside the folder being cop
 /// Only macOS needs it: Windows tells what is in the Recycle Bin (`places::recycle_bin_info`) and empties it.
 pub fn list_trash(_: &fx_core::CancelToken) -> Result<Trash, String> {
     Err("Only macOS has a Trash.".into())
+}
+
+/// Whether the drive with this folder becomes slow when several large files are read at the same time.
+pub fn is_slow_in_parallel(folder: &Path) -> bool {
+    disk::one_by_one(folder)
 }
 
 /// Run a file operation on its own thread. Name collisions are put to the UI through `OpControl::ask`, all at once and
@@ -247,6 +255,7 @@ impl Engine {
                 self.shared.error(Path::new(""), "Only macOS has a Trash.");
             }
             OpRequest::Sync(plan) => self.sync(*plan),
+            OpRequest::RecycleCopies(groups) => self.recycle_copies(&groups),
             OpRequest::Compress { zip, .. } | OpRequest::Extract { zip, .. } => {
                 self.shared
                     .error(&zip, "Archives are not handled by this engine.");
@@ -571,7 +580,12 @@ impl Engine {
     fn delete(&self, paths: &[PathBuf], permanent: bool) {
         #[cfg(test)]
         if let Some(bin) = self.bin.as_ref().filter(|_| !permanent) {
-            return sync_tests::recycle(&self.shared, paths, bin);
+            // Each of the two has other things happen to its items.
+            return if self.shared.expected.is_set() {
+                copies_tests::recycle(&self.shared, paths, bin)
+            } else {
+                sync_tests::recycle(&self.shared, paths, bin)
+            };
         }
         let mut wanted = Vec::new();
         for path in without_nested(paths) {

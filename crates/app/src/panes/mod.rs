@@ -43,7 +43,7 @@ pub(crate) use fake_files::runner as stand_in;
 mod races;
 
 pub use entry::{menu_entry, set_menu_entry};
-pub use ops::{Engine, OpInner};
+pub use ops::{Engine, OpInner, Report, cancel, is_pending, progress, recycle_copies};
 pub(crate) use paint::thumbnail;
 pub use sync::First;
 pub(crate) use sync::set_tags;

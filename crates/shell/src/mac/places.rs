@@ -41,6 +41,42 @@ pub fn known_folders() -> Vec<Place> {
     paths.filter(|p| p.is_dir()).map(place).collect()
 }
 
+/// Folders of the system and of programs, which need every file in them. Also those with the same names on the volume of
+/// `folder`: a second system, or programs installed there. Some may not exist.
+pub fn system_folders(folder: &Path) -> Vec<PathBuf> {
+    const FOLDERS: [&str; 12] = [
+        "/Applications",
+        "/Library",
+        "/Network",
+        "/System",
+        "/bin",
+        "/cores",
+        "/dev",
+        "/nix",
+        "/opt",
+        "/private",
+        "/sbin",
+        "/usr",
+    ];
+    let home = home();
+    let user = home
+        .iter()
+        .flat_map(|h| ["Library", "Applications"].map(|n| h.join(n)));
+    let mut all: Vec<PathBuf> = FOLDERS.iter().map(PathBuf::from).chain(user).collect();
+    if let Ok(below) = folder.strip_prefix("/Volumes")
+        && let Some(name) = below.iter().next()
+    {
+        let volume = Path::new("/Volumes").join(name);
+        all.extend(FOLDERS.iter().map(|f| volume.join(&f[1..])));
+    }
+    all
+}
+
+/// The path without links and short names, or the same one if it cannot be found out. WORKER.
+pub fn real_path(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.into())
+}
+
 fn place(path: PathBuf) -> Place {
     Place {
         name: display_name(&path),
@@ -270,6 +306,20 @@ mod tests {
         assert!(all.iter().all(|p| p.path.is_dir() && !p.name.is_empty()));
         assert!(all.iter().any(|p| p.path.ends_with("Documents")));
         assert!(cloud_folders().iter().all(|p| p.path.is_dir()));
+    }
+
+    #[test]
+    fn folders_of_a_second_system() {
+        let all = system_folders(Path::new("/Volumes/Old disk/some/folder"));
+        for folder in [
+            "/System",
+            "/Volumes/Old disk/System",
+            "/Volumes/Old disk/Library",
+        ] {
+            assert!(all.contains(&folder.into()), "{all:?}");
+        }
+        let all = system_folders(Path::new("/some/folder"));
+        assert!(all.iter().all(|f| !f.starts_with("/Volumes")));
     }
 
     #[test]
