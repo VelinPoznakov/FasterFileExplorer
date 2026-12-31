@@ -69,6 +69,11 @@ pub fn system_folders(folder: &Path) -> Vec<PathBuf> {
     all
 }
 
+/// The path without links and short names, or the same one if it cannot be found out. WORKER.
+pub fn real_path(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.into())
+}
+
 fn place(path: PathBuf) -> Place {
     Place {
         name: display_name(&path),

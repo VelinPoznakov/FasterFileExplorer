@@ -111,6 +111,12 @@ pub fn system_folders(folder: &Path) -> Vec<PathBuf> {
     all
 }
 
+/// The path without links and short names, or the same one if it cannot be found out. WORKER.
+pub fn real_path(path: &Path) -> PathBuf {
+    path.canonicalize()
+        .map_or_else(|_| path.into(), |real| crate::util::plain(&real))
+}
+
 /// Case-insensitive key for removing duplicates.
 fn path_key(path: &Path) -> String {
     path.to_string_lossy().trim_end_matches('\\').to_lowercase()

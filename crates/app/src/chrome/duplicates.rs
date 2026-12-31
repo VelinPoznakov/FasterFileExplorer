@@ -18,7 +18,7 @@ use fx_core::ops::{EqualFiles, OpError, OpOutcome, OpRecord};
 use fx_fs::duplicates::{self as engine, Found, Options, Progress};
 #[cfg(not(test))]
 use fx_shell::bin_limit::bin_limit;
-use fx_shell::places::DriveKind;
+use fx_shell::places::{DriveKind, real_path, system_folders};
 use list::List;
 use marks::{Keep, Marks};
 use std::collections::HashSet;
@@ -139,10 +139,14 @@ impl Tool for Duplicates {
 
 /// WORKER.
 fn search(root: &Path, cloud: &[PathBuf], mut options: Options, job: SearchJob) -> Outcome {
-    options.skip = closed_folders(root);
-    let inside = |folders: &[PathBuf]| folders.iter().any(|f| is_same_or_inside(root, f));
-    let left_out = root.iter().any(engine::is_always_left_out);
-    if left_out || inside(&options.skip) && !inside(cloud) {
+    let real = real_path(root);
+    options.skip = closed_folders(root, &real);
+    let inside = |folders: &[PathBuf]| {
+        let holds = |f: &PathBuf| is_same_or_inside(root, f) || is_same_or_inside(&real, f);
+        folders.iter().any(holds)
+    };
+    let left_out = |path: &Path| path.iter().any(engine::is_always_left_out);
+    if left_out(root) || left_out(&real) || inside(&options.skip) && !inside(cloud) {
         return Outcome::Refused;
     }
     options.one_by_one = fx_shell::ops::is_slow_in_parallel(root);
@@ -152,14 +156,24 @@ fn search(root: &Path, cloud: &[PathBuf], mut options: Options, job: SearchJob) 
     }
 }
 
-fn closed_folders(root: &Path) -> Vec<PathBuf> {
-    let all = fx_shell::places::system_folders(root);
+fn closed_folders(root: &Path, real: &Path) -> Vec<PathBuf> {
+    let mut all = system_folders(root);
+    all.extend(system_folders(real));
     // The folders of the tests are in one of these.
     #[cfg(test)]
-    let all = (all.into_iter())
-        .filter(|f| !std::env::temp_dir().starts_with(f))
-        .collect();
-    all
+    all.retain(|f| !real_path(&std::env::temp_dir()).starts_with(f));
+    by_all_names(all, root, real)
+}
+
+/// `real` is where `root` leads to. The search meets what is in there under the name of `root`.
+fn by_all_names(mut folders: Vec<PathBuf>, root: &Path, real: &Path) -> Vec<PathBuf> {
+    folders.extend(folders.iter().map(|f| real_path(f)).collect::<Vec<_>>());
+    let below = |f: &PathBuf| {
+        let rest = f.iter().skip(real.iter().count());
+        is_same_or_inside(f, real).then(|| root.join(rest.collect::<PathBuf>()))
+    };
+    folders.extend(folders.iter().filter_map(below).collect::<Vec<_>>());
+    folders
 }
 
 /// The one of a test is described by a file.

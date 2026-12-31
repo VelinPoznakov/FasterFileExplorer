@@ -473,3 +473,31 @@ fn folders_of_the_system_are_refused() {
     assert!(matches!(outcome, Outcome::Found(..)));
     assert_eq!(progress.files.load(Relaxed), 0);
 }
+
+#[test]
+fn a_link_does_not_get_around_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = real_path(dir.path()).join(".Trash");
+    std::fs::create_dir_all(real.join("system")).unwrap();
+    let link = dir.path().join("link");
+    #[cfg(windows)]
+    {
+        let run = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([&link, &real])
+            .output();
+        assert!(run.unwrap().status.success());
+    }
+    #[cfg(not(windows))]
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+
+    assert_eq!(real_path(&link), real);
+    let names = by_all_names(vec![real.join("system")], &link, &real);
+    assert!(names.contains(&link.join("system")), "{names:?}");
+    let job = SearchJob {
+        cancel: &fx_core::CancelToken::new(),
+        progress: &Progress::default(),
+    };
+    let outcome = search(&link, &[], Options::default(), job);
+    assert!(matches!(outcome, Outcome::Refused));
+}
