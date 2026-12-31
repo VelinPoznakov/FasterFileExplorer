@@ -76,8 +76,13 @@ pub fn run(engine: &Engine, paths: Vec<PathBuf>) {
         return;
     }
     let Some(first) = roots.first() else { return };
-    let threads = first.1.parent().map_or(1, disk::threads);
-
+    // More of them only cost time when there is little to do (200 files: 0.13 s with six, 0.15 with twelve).
+    let most = if tree.leaves.len() < 1000 {
+        6
+    } else {
+        usize::MAX
+    };
+    let threads = first.1.parent().map_or(1, disk::threads).min(most);
     let crew = Crew::new(
         shared,
         (tree.leaves.len() + tree.folders.len()) as u64,
