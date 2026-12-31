@@ -89,8 +89,9 @@
     <div class="lap"><h3>Copy one 5 GB file</h3><p class="us"><i style="width:76%"></i><b>1.3 s</b></p><p><i style="width:100%"></i><span>Explorer 1.7 s</span></p></div>
     <div class="lap"><h3>Copy 380 MB to a USB stick</h3><p class="us"><i style="width:74%"></i><b>28 s</b></p><p><i style="width:100%"></i><span>Explorer 38 s</span></p></div>
   </div>
-  <p><b>New in version 0.4:</b> searching a whole drive takes about 0.1 seconds instead of 5 to 7, with a million visible files and folders on it. For this the app keeps a list of your files on your PC.</p>
-  <p class="fine">Measured with version 0.3 for Windows, whose way of copying large files is the same in 0.4, on 30 December 2026 on one laptop (Ryzen 7 8845HS, 28 GB of memory, NVMe SSD, Windows 11 Pro, Microsoft Defender on, mains power) in everyday use with other programs open, files already in the system cache. Middle values of five runs each; three for the tests with 20,000 files, the text search and the USB stick (exFAT). The drive rested for six seconds before every copy, zip and unzip on it. Without these rests, large copies one after the other can take several times as long, with either program. After every copy, move and unzip the number and total size of the files were compared. File operations used the copy engine behind File Explorer without its progress window. For opening folders our app started from nothing while File Explorer was already running. File Explorer's search times include opening its window; ours are for the search alone, without the list of files that is new in 0.4. The search of a whole drive was measured with version 0.4 on battery power, against the same search without that list and not against File Explorer. With the 5 GB file the drive sets the pace: our times were between 1.1 and 2.7 seconds, File Explorer's between 1.7 and 1.8.</p>
+  <p><b>Since version 0.4,</b> searching a whole drive takes about 0.1 seconds instead of 5 to 7, with a million visible files and folders on it. For this the app keeps a list of your files on your PC.</p>
+  <p><b>New in version 0.5:</b> copying a single small file takes less than half the time, 200 photos about a quarter less, and zipping one file of 500 MB 0.9 seconds instead of 8.5, each compared with version 0.4.</p>
+  <p class="fine">Measured with version 0.3 for Windows, not again since then, on 30 December 2026 on one laptop (Ryzen 7 8845HS, 28 GB of memory, NVMe SSD, Windows 11 Pro, Microsoft Defender on, mains power) in everyday use with other programs open, files already in the system cache. Middle values of five runs each; three for the tests with 20,000 files, the text search and the USB stick (exFAT). The drive rested for six seconds before every copy, zip and unzip on it. Without these rests, large copies one after the other can take several times as long, with either program. After every copy, move and unzip the number and total size of the files were compared. File operations used the copy engine behind File Explorer without its progress window. For opening folders our app started from nothing while File Explorer was already running. File Explorer's search times include opening its window; ours are for the search alone, without the list of files that came with 0.4. The search of a whole drive was measured with version 0.4 on battery power, against the same search without that list and not against File Explorer. The numbers for version 0.5 were measured on the same laptop on 31 December 2026, also not against File Explorer. With the 5 GB file the drive sets the pace: our times were between 1.1 and 2.7 seconds, File Explorer's between 1.7 and 1.8.</p>
 </section>
 
 <section id="features">
@@ -98,7 +99,11 @@
   <div class="grid">
     <div><h3>Tabs and two panes</h3><p>Keep folders open in tabs, or split a tab in two and drag files across.</p></div>
     <div><h3>Search that understands you</h3><p>Combine names with <code>kind:</code>, <code>ext:</code>, <code>size:</code>, <code>date:</code> and <code>content:</code>.</p></div>
-    <div><h3>Zip files open like folders</h3><p>Look inside, take out what you need, or pack a selection into a new zip.</p></div>
+    <div><h3>See what takes up the space</h3><p>A map of a folder or a whole drive shows the largest folders and files.</p></div>
+    <div><h3>Find duplicate files</h3><p>Files with the same content, whatever they are called. One copy always stays.</p></div>
+    <div><h3>Compare two folders</h3><p>See what differs and bring one up to date with the other. You can undo it.</p></div>
+    <div><h3>Tags and saved searches</h3><p>Mark files and folders with colours, and keep the searches you need often in the sidebar.</p></div>
+    <div><h3>Archives open like folders</h3><p>Look inside zip and 7z files, take out what you need, or pack a selection into a new zip.</p></div>
     <div><h3>Copy without the chatter</h3><p>Name clashes are collected and asked about once. Pause or cancel at any time.</p></div>
     <div><h3>Undo for real</h3><p>Take back renames, moves, copies and anything sent to the Recycle Bin.</p></div>
     <div><h3>Rename hundreds at once</h3><p>Number, replace, use patterns or change case, with a preview before anything happens.</p></div>
@@ -148,9 +153,9 @@
     <li><strong>Allow the first start.</strong> The app is not registered with Apple, so macOS blocks it at first. If you want to run it anyway, try to open it once, then open System Settings, Privacy &amp; Security, scroll down and click “Open Anyway”.</li>
     <li><strong>To remove it,</strong> move the app to the Trash, and the folder <code>~/Library/Application Support/FasterFileExplorer</code> too.</li>
   </ol>
-  <p>This is the first version for Macs. It has been tested by programs on Macs at GitHub, not yet by people in everyday use, so please try it with files of which you have a backup.</p>
+  <p>The version for Macs has been tested by programs on Macs at GitHub, not yet by people in everyday use, so please try it with files of which you have a backup.</p>
   <h3>This is a beta</h3>
-  <p>Keep backups of important files. Copying, moving and deleting are tested thousands of times over, also on an exFAT USB stick, but not yet on network drives and on many different computers. Please <a href="https://github.com/VelinPoznakov/FasterFileExplorer/issues">report anything odd</a>.</p>
+  <p>Keep backups of important files. Copying, moving and deleting are tested thousands of times over, also on an exFAT USB stick and over a network share, but not yet with real servers and on many different computers. Please <a href="https://github.com/VelinPoznakov/FasterFileExplorer/issues">report anything odd</a>.</p>
   <h3>Updates</h3>
   <p>On Windows, from version 0.2 on, the app downloads new versions by itself, checks their digital signature and installs them at the next start. If a new version does not work properly, the previous one comes back. You can switch this off in the settings. On a Mac, please download new versions here.</p>
   <p><strong>Still using version 0.1?</strong> It cannot update itself. Please download the new version here once and replace the old .exe with it.</p>

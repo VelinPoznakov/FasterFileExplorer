@@ -2,7 +2,7 @@
 
 A fast, native desktop file explorer for Windows 11 and macOS, written in Rust. One executable, no browser engine.
 
-> Status: public beta, on macOS the first version. Keep backups of important files, as with any new file manager.
+> Status: public beta, on macOS not yet tried by people in everyday use. Keep backups of important files, as with any new file manager.
 
 ![Faster File Explorer in dark and light mode](site/showcase.webp)
 
