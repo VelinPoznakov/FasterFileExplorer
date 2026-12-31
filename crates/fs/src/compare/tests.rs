@@ -221,7 +221,7 @@ fn a_locked_file_is_not_a_different_one() {
     #[cfg(not(windows))]
     {
         use std::os::unix::fs::PermissionsExt;
-        let none = fs::Permissions::from_mode(0);
+        let none = fs::Permissions::from_mode(0o000);
         fs::set_permissions(two.left.join("file"), none).unwrap();
     }
     assert_eq!(rows(&two.compare(true)), ["file: Unknown(Unreadable)"]);
