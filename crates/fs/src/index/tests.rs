@@ -133,7 +133,7 @@ fn a_tree_of_sizes_is_the_same_with_and_without_the_index() {
     let cancel = CancelToken::new();
     let mut from_index = 0;
     let known = |roots: &[PathBuf]| {
-        let (known, places) = Known::below_with(&f.store, roots, true);
+        let (known, places) = Known::below_with(Some(&f.store), roots, true);
         from_index = f.walk(&known, places[0]).1;
         (known, places)
     };
