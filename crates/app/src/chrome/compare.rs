@@ -19,7 +19,6 @@ use fx_core::format;
 use fx_core::i18n::{tr, trf, trn};
 use fx_core::location::{is_same_or_inside, same_path};
 use fx_fs::compare::{Progress, Refusal, compare};
-use fx_shell::bin_limit::bin_limit;
 use fx_shell::places::{self, Drive, DriveKind};
 use preview::Preview;
 use result::Shown;
@@ -94,14 +93,14 @@ impl Place {
     }
 }
 
-/// Once its limit is reached, the Recycle Bin silently drops what has been in it for the longest time. So only half of it is
-/// counted on.
+/// Once its limit is reached, the Recycle Bin silently drops what has been in it for the longest time.
 fn room(folder: &Path) -> u64 {
-    const UNKNOWN: u64 = 5 << 30;
-    if cfg!(target_os = "macos") {
-        return u64::MAX;
+    // Tests leave the Recycle Bin of the user alone.
+    if cfg!(test) {
+        5 << 30
+    } else {
+        fx_shell::bin_limit::room(folder).unwrap_or(u64::MAX)
     }
-    bin_limit(folder).map_or(UNKNOWN, |limit| limit / 2)
 }
 
 /// WORKER.

@@ -1,4 +1,5 @@
 //! Feedback from the copy engine: progress, cancel, pause and what happened to each item.
+use super::copies::Expected;
 use super::names::{exact, key, leaf};
 use super::sync::CHANGED;
 use crate::places::attributes;
@@ -86,6 +87,7 @@ pub struct Shared {
     /// By the place where they are.
     agreed: Mutex<HashMap<PathBuf, Replace>>,
     whole: Mutex<Option<Whole>>,
+    pub expected: Expected,
     /// Nothing may be deleted that the Recycle Bin does not take, whoever agrees to it.
     only_recycle: AtomicBool,
 }
@@ -111,6 +113,13 @@ struct State {
     filed: HashSet<String>,
     loose: Vec<String>,
     last_wake: Instant,
+}
+
+impl State {
+    /// How the item that the shell reports under this path was called in the request.
+    fn requested(&self, path: &Path) -> Option<PathBuf> {
+        self.job.items.get(&self.job.id(path)).cloned()
+    }
 }
 
 enum Fate {
@@ -175,6 +184,7 @@ impl Shared {
             agreed: Mutex::default(),
             whole: Mutex::default(),
             only_recycle: AtomicBool::new(false),
+            expected: Expected::default(),
         }
     }
 
@@ -262,6 +272,28 @@ impl Shared {
     }
     pub fn error_count(&self) -> usize {
         self.state.lock().out.errors.len()
+    }
+
+    /// Items for which an error has been reported after the first `count`.
+    pub fn failed_since(&self, count: usize) -> HashSet<PathBuf> {
+        let errors = &self.state.lock().out.errors;
+        errors.iter().skip(count).map(|e| e.path.clone()).collect()
+    }
+
+    /// Whether this item is one of those that are to go, and still what it was. If not, that is reported.
+    fn is_expected(&self, item: Option<&IShellItem>) -> bool {
+        if !self.expected.is_set() {
+            return true;
+        }
+        let path = item.and_then(item_path);
+        let requested = path.as_ref().and_then(|p| self.state.lock().requested(p));
+        match self.expected.allows(requested.as_deref()) {
+            Ok(()) => true,
+            Err(why) => {
+                self.error(&requested.or(path).unwrap_or_default(), why);
+                false
+            }
+        }
     }
 
     /// Has the user decide about collisions. `None` = cancelled.
@@ -458,6 +490,14 @@ impl Shared {
             Fate::Later | Fate::Skipped => {}
             Fate::Cancelled => state.out.aborted = true,
             Fate::Failed => {
+                // The refusal of `is_expected` comes back in other words.
+                let last = state.out.errors.last().map(|e| &e.path);
+                if self.expected.is_set()
+                    && last.is_some()
+                    && last == state.requested(&path).as_ref()
+                {
+                    return;
+                }
                 let message = engine_message(hr).unwrap_or_else(|| hresult_message(hr));
                 state.out.errors.push(OpError { path, message });
             }
@@ -614,7 +654,13 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         {
             return Err(COPYENGINE_E_RECYCLE_BIN_NOT_FOUND.into());
         }
-        self.shared.before(item, None, &PCWSTR::null())
+        let file = item.cloned();
+        // Waits as long as the operation is paused.
+        self.shared.before(item, None, &PCWSTR::null())?;
+        if !self.shared.is_expected(file.as_ref()) {
+            return Err(COPYENGINE_E_PATH_NOT_FOUND_SRC.into());
+        }
+        Ok(())
     }
     fn PostDeleteItem(
         &self,
@@ -675,7 +721,7 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         Ok(())
     }
     fn UpdateProgress(&self, total: u32, done: u32) -> Result<()> {
-        if self.shared.whole.lock().is_none() {
+        if self.shared.whole.lock().is_none() && !self.shared.expected.is_set() {
             let mut progress = self.shared.progress.lock();
             progress.in_bytes = false;
             (progress.total, progress.done) = (u64::from(total), u64::from(done.min(total)));

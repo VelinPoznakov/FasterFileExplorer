@@ -145,3 +145,31 @@ tr: The old version is not in the Trash any more. So the new one was left where 
 
 msg: It is not certain that one of these folders is not inside the other one. So nothing was moved to the Recycle Bin.
 tr: It is not certain that one of these folders is not inside the other one. So nothing was moved to the Trash.
+
+en1: {n} file has been moved to the Recycle Bin.
+en: {n} files have been moved to the Recycle Bin.
+tr1: {n} file has been moved to the Trash.
+tr: {n} files have been moved to the Trash.
+
+en: {size} selected, but only {room} may go to the Recycle Bin now, so that it does not push out older files. Select fewer.
+tr: {size} selected, but only {room} may go to the Trash now. Select fewer.
+
+en: This drive has no Recycle Bin, so files removed here would be gone for good. That is why this tool only shows them. Use the button at the end of a line to show the file in the file list.
+tr: This drive has no Trash, so files removed here would be gone for good. That is why this tool only shows them. Use the button at the end of a line to show the file in the file list.
+
+msg: It does not fit into the Recycle Bin, or its drive has none.
+tr: It does not fit into the Trash, or its drive has none.
+
+msg: It is gone, but it has not arrived in the Recycle Bin.
+tr: It is gone, but it has not arrived in the Trash.
+
+msg: It was deleted for good instead of being moved to the Recycle Bin.
+tr: It was deleted for good instead of being moved to the Trash.
+
+en1: Move {n} file to the Recycle Bin?
+en: Move {n} files to the Recycle Bin?
+tr1: Move {n} file to the Trash?
+tr: Move {n} files to the Trash?
+
+en: Up to {size} will be free once the Recycle Bin is emptied.
+tr: Up to {size} will be free once the Trash is emptied.

@@ -9,12 +9,20 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 /// What the engine calls instead of recycling. An item called "refused..." cannot go there; "vanish..." is deleted without
-/// a word; "cancel..." waits until the operation is cancelled.
+/// a word; "cancel..." waits until the operation is cancelled, and so does a file with this text.
 pub(super) fn recycle(shared: &Shared, paths: &[PathBuf], bin: &Path) {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     for path in paths {
         if !shared.step(path) {
             return;
+        }
+        // It goes along with the folder.
+        if path
+            .ancestors()
+            .skip(1)
+            .any(|a| paths.iter().any(|p| p == a))
+        {
+            continue;
         }
         let name = path.file_name().unwrap().to_str().unwrap();
         if name.starts_with("refused") {
@@ -27,7 +35,8 @@ pub(super) fn recycle(shared: &Shared, paths: &[PathBuf], bin: &Path) {
             continue;
         }
         // Windows deletes the oldest item for good when there is no more room.
-        if fs::read_to_string(path).is_ok_and(|text| text == "too much") {
+        let text = fs::read_to_string(path).unwrap_or_default();
+        if text == "too much" {
             let entries = fs::read_dir(bin).unwrap().map(|e| e.unwrap().path());
             let number = |p: &PathBuf| -> Option<u32> {
                 p.file_name()?.to_str()?.split(' ').next()?.parse().ok()
@@ -38,13 +47,16 @@ pub(super) fn recycle(shared: &Shared, paths: &[PathBuf], bin: &Path) {
         }
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
         let physical = bin.join(format!("{number} {name}"));
-        fs::rename(path, &physical).unwrap();
+        if let Err(e) = fs::rename(path, &physical) {
+            shared.error(path, &e.to_string());
+            continue;
+        }
         shared.record(OpRecord::Recycled {
             original: path.clone(),
             physical,
         });
         let start = Instant::now();
-        while name.starts_with("cancel") && shared.checkpoint() {
+        while (name.starts_with("cancel") || text == "cancel") && shared.checkpoint() {
             assert!(start.elapsed() < PATIENCE, "not cancelled");
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -525,6 +537,122 @@ fn a_new_version_comes_back_when_the_old_one_is_dropped() {
     assert_eq!(all(&two.right), ["a=too much", "b=old"]);
 }
 
+/// Carries out `invert` of an outcome, and cancels it as soon as this is true.
+fn undo_until(two: &Two, outcome: &OpOutcome, is_enough: impl Fn() -> bool) -> OpOutcome {
+    let handle = begin(invert(outcome).unwrap(), two.bin.clone());
+    let start = Instant::now();
+    loop {
+        if let Ok(outcome) = handle.outcome.recv_timeout(Duration::from_millis(1)) {
+            return outcome;
+        }
+        if is_enough() {
+            handle.control.cancel();
+        }
+        assert!(start.elapsed() < PATIENCE, "hangs");
+    }
+}
+
+#[test]
+fn cancelling_an_undo_leaves_no_gap() {
+    let two = Two::new();
+    two.file("a", Some("new one"), Some("old"));
+    two.file("b", Some("cancel"), Some("old"));
+    two.file("c", Some("new one"), Some("old"));
+    let outcome = two.run(two.plan(TO_RIGHT));
+    let b = two.right.join("b");
+    // The new versions of c and b are in the Recycle Bin then.
+    let undone = undo_until(&two, &outcome, || !b.exists());
+    assert!(undone.aborted && undone.errors.is_empty(), "{undone:?}");
+    assert_eq!(all(&two.right), ["a=new one", "b=old", "c=old"]);
+    // What was undone can be done again.
+    let redone = undo_until(&two, &undone, || false);
+    assert!(redone.errors.is_empty(), "{redone:?}");
+    assert_eq!(all(&two.right), ["a=new one", "b=cancel", "c=new one"]);
+}
+
+#[test]
+fn cancelling_while_old_versions_come_back_leaves_no_gap() {
+    let two = Two::new();
+    let names: Vec<String> = (0..sync::ROUND_FILES).map(|n| format!("a{n}")).collect();
+    for name in &names {
+        two.file(name, Some("new one"), Some("old"));
+    }
+    let outcome = two.run(two.plan(TO_RIGHT));
+    let is_old = |n: &String| fs::read_to_string(two.right.join(n)).is_ok_and(|t| t == "old");
+    let undone = undo_until(&two, &outcome, || names.iter().any(is_old));
+    assert!(undone.errors.is_empty(), "{undone:?}");
+    assert!(names.iter().all(is_old));
+}
+
+#[cfg(windows)]
+fn in_use(path: &Path) -> fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+    let mut options = fs::OpenOptions::new();
+    options.read(true).share_mode(FILE_SHARE_READ);
+    options.open(path).unwrap()
+}
+
+#[cfg(windows)]
+#[test]
+fn the_new_version_comes_back_when_the_old_one_cannot() {
+    let two = Two::new();
+    two.file("a", Some("new one"), Some("old"));
+    two.file("b", Some("new one"), Some("old"));
+    let outcome = two.run(two.plan(TO_RIGHT));
+    let physical = outcome.records.iter().find_map(|r| match r {
+        OpRecord::Recycled { original, physical } if original.ends_with("a") => Some(physical),
+        _ => None,
+    });
+    let file = in_use(physical.unwrap());
+    let undone = undo_until(&two, &outcome, || false);
+    drop(file);
+    assert_eq!(undone.errors.len(), 1, "{undone:?}");
+    assert_eq!(all(&two.right), ["a=new one", "b=old"]);
+    let recycled = undone.records.iter();
+    let recycled = recycled.filter(|r| matches!(r, OpRecord::Recycled { .. }));
+    assert_eq!(recycled.count(), 1, "{undone:?}");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_new_version_in_use_stays_alone() {
+    let two = Two::new();
+    two.file("a", Some("new one"), Some("old"));
+    two.file("b", Some("new one"), Some("old"));
+    let outcome = two.run(two.plan(TO_RIGHT));
+    let file = in_use(&two.right.join("b"));
+    let undone = undo_until(&two, &outcome, || false);
+    drop(file);
+    assert_eq!(undone.errors.len(), 1, "{undone:?}");
+    // The old one stays in the Recycle Bin.
+    assert_eq!(all(&two.right), ["a=old", "b=new one"]);
+    assert_eq!(all(&two.bin).len(), 2);
+}
+
+#[test]
+fn what_goes_along_with_its_folder_is_not_missing() {
+    let two = Two::new();
+    two.file("folder/file", None, Some("new one"));
+    two.file("a", None, Some("new one"));
+    let old = two.bin.join("0 a");
+    write(&old, "old");
+    let paths = ["a", "folder/file", "folder"].map(|n| two.right.join(n));
+    let steps = vec![
+        OpRequest::Delete {
+            paths: paths.to_vec(),
+            permanent: false,
+        },
+        OpRequest::Restore {
+            items: vec![(old, two.right.join("a"))],
+        },
+    ];
+    let handle = begin(OpRequest::Batch(steps), two.bin.clone());
+    let outcome = handle.outcome.recv_timeout(PATIENCE).unwrap();
+    assert!(outcome.errors.is_empty(), "{outcome:?}");
+    assert_eq!(all(&two.right), ["a=old"]);
+}
+
 #[test]
 fn other_spellings_of_a_name_are_the_same_file() {
     let two = Two::new();
@@ -665,6 +793,11 @@ fn nothing_is_begun_without_enough_space() {
     let two = example();
     let mut plan = two.plan(MIRROR);
     plan.bytes = 1 << 60;
+    // On another volume: copies within an APFS volume take no space.
+    #[cfg(not(windows))]
+    {
+        plan.source = "/dev".into();
+    }
     let before = all(&two.right);
     let outcome = two.run(plan);
     assert_eq!(outcome.errors.len(), 1, "{outcome:?}");

@@ -68,6 +68,11 @@ pub(super) fn key(name: &str) -> String {
     name_key(name)
 }
 
+/// "." or "./": the folder that was packed, as "tar -C folder ." writes it. It says nothing that is needed.
+fn is_top(item: &Item) -> bool {
+    item.is_dir && !item.is_symlink && item.path.is_empty() && item.name.starts_with('.')
+}
+
 /// Why this item must not be extracted, if so. Checks the complete decoded name.
 fn refuse(item: &Item) -> Option<String> {
     if item.is_symlink {
@@ -265,6 +270,9 @@ impl Planner<'_> {
 
     fn add(&mut self, selection: usize, index: usize, items: &[Item], skip: usize) {
         let item = &items[index];
+        if is_top(item) {
+            return;
+        }
         if let Some(reason) = refuse(item) {
             self.plan.errors.push((item.name.clone(), reason));
             return;
@@ -387,6 +395,10 @@ mod tests {
     fn plain_tree() {
         let (out, errors) = run(&["a/", "a/x.txt", "b\\c/y", "z//./w"], None, &[]);
         assert_eq!(out, ["a/", "b/", "b/c/", "z/", "a/x.txt", "b/c/y", "z/w"]);
+        assert!(errors.is_empty());
+        // The folder itself has been packed, too.
+        let (out, errors) = run(&["./", ".//./", "./x", "./a/"], None, &[]);
+        assert_eq!(out, ["a/", "x"]);
         assert!(errors.is_empty());
     }
 

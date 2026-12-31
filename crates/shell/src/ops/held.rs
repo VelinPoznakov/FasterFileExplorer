@@ -55,6 +55,9 @@ impl Id {
     pub fn is_known(&self) -> bool {
         self.item != [0; 16] && self.item != [0xFF; 16]
     }
+    pub fn number(&self) -> u128 {
+        u128::from_le_bytes(self.item)
+    }
     /// Certainly the same item.
     pub fn is_same(&self, other: &Self) -> bool {
         self.is_known() && self == other

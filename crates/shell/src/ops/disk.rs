@@ -894,7 +894,7 @@ pub fn threads(path: &Path) -> usize {
 
 /// USB sticks and memory cards become much slower when they have to change between a large file and others, and mechanical
 /// disks have to move their head each time. Small files alone are faster two at a time even there.
-fn one_by_one(path: &Path) -> bool {
+pub fn one_by_one(path: &Path) -> bool {
     root_of(path).is_some_and(|volume| {
         // SAFETY: valid string.
         let kind = unsafe { GetDriveTypeW(&volume) };

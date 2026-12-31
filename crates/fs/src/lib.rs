@@ -3,6 +3,7 @@ pub mod archive;
 mod checksum;
 pub mod compare;
 pub mod content_index;
+pub mod duplicates;
 #[cfg_attr(not(windows), path = "index/none.rs")]
 pub mod index;
 pub mod list;

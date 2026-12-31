@@ -1,4 +1,5 @@
 //! What a running operation has in common with the UI: progress, pause, questions, and what happened to each item.
+use super::copies::Expected;
 use super::sync::CHANGED;
 use fx_core::ops::{
     Conflict, OpControl, OpError, OpOutcome, OpProgress, OpRecord, Replace, Resolution, Wake,
@@ -18,6 +19,7 @@ pub struct Shared {
     /// By the place where they are.
     agreed: Mutex<HashMap<PathBuf, Replace>>,
     whole: Mutex<Option<Whole>>,
+    pub expected: Expected,
 }
 
 /// Progress of several copies together.
@@ -47,6 +49,7 @@ impl Shared {
             state: Mutex::new(state),
             agreed: Mutex::default(),
             whole: Mutex::default(),
+            expected: Expected::default(),
         }
     }
 
@@ -68,8 +71,17 @@ impl Shared {
         let errors = &self.state.lock().out.errors;
         errors.iter().map(|e| e.path.clone()).collect()
     }
+    #[cfg(test)]
+    pub fn control(&self) -> &OpControl {
+        &self.control
+    }
     pub fn error_count(&self) -> usize {
         self.state.lock().out.errors.len()
+    }
+    /// Items for which an error has been reported after the first `count`.
+    pub fn failed_since(&self, count: usize) -> HashSet<PathBuf> {
+        let errors = &self.state.lock().out.errors;
+        errors.iter().skip(count).map(|e| e.path.clone()).collect()
     }
     pub fn record(&self, record: OpRecord) {
         self.state.lock().out.records.push(record);
@@ -167,6 +179,8 @@ impl Shared {
                     (progress.done, progress.total, progress.in_bytes) = (whole.reached, all, true);
                 }
                 Some(_) => {}
+                // Those who compare first have a progress of their own.
+                None if !in_bytes && self.expected.is_set() => {}
                 None => {
                     (progress.done, progress.total, progress.in_bytes) =
                         (done.min(total), total, in_bytes);

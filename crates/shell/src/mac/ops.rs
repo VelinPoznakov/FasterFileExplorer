@@ -4,6 +4,8 @@
 //! The rules behind all of it: nothing is replaced that the user has not agreed to lose, and only as it was when they were
 //! asked. An original is deleted only if its copy is complete and certain to be on the disk. In doubt, both stay.
 pub(super) mod attributes;
+#[path = "../ops/copies.rs"]
+mod copies;
 mod copying;
 mod disk;
 mod emptying;
@@ -18,6 +20,9 @@ mod transfer;
 mod trash;
 mod tree;
 
+#[cfg(test)]
+#[path = "../ops/copies_tests.rs"]
+mod copies_tests;
 #[cfg(test)]
 mod emptying_tests;
 #[cfg(test)]
@@ -60,6 +65,12 @@ use transfer::{Mode, Taken};
 
 const INTO_ITSELF: &str = "The destination folder is inside the folder being copied or moved.";
 const WHOLE_DRIVE: &str = "A whole drive cannot be deleted or moved.";
+
+/// Whether the drive with this folder becomes slow when several large files are read at the same time. The one in the
+/// computer never does; others may be of any kind.
+pub fn is_slow_in_parallel(folder: &Path) -> bool {
+    folder.starts_with("/Volumes")
+}
 
 /// Runs a file operation on its own thread. Name collisions are put to the UI through `OpControl::ask`, all at once and
 /// before anything is changed. Supports every request except Compress and Extract (reports an error for those). Batch steps
@@ -256,6 +267,7 @@ impl Engine {
             OpRequest::MoveExact { pairs } => self.move_exact(&pairs),
             OpRequest::EmptyTrash { items, seen } => emptying::run(self, &items, &seen),
             OpRequest::Sync(plan) => self.sync(*plan),
+            OpRequest::RecycleCopies(groups) => self.recycle_copies(&groups),
             // Nobody has said what would be lost.
             OpRequest::EmptyRecycleBin => self.shared.error(
                 Path::new(""),
@@ -652,7 +664,12 @@ impl Engine {
     fn delete(&self, paths: &[PathBuf], permanent: bool) {
         #[cfg(test)]
         if let Some(bin) = self.knobs.bin.as_ref().filter(|_| !permanent) {
-            return sync_tests::recycle(&self.shared, paths, bin);
+            // Each of the two has other things happen to its items.
+            return if self.shared.expected.is_set() {
+                copies_tests::recycle(&self.shared, paths, bin)
+            } else {
+                sync_tests::recycle(&self.shared, paths, bin)
+            };
         }
         let mut items = self.select(paths, true, WHOLE_DRIVE);
         items.retain(|item| match self.refusal(item) {

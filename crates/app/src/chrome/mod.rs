@@ -110,6 +110,10 @@ pub struct ChromeState {
     side: sidepane::SideState,
     menus: menu::Menus,
     dialogs: dialogs::Dialogs,
+    /// Results of the search for equal files, put aside to look at one of them.
+    duplicates: Option<Box<duplicates::Duplicates>>,
+    /// What that tool has moved to the Recycle Bin since the start, in bytes, by drive.
+    recycled: std::collections::HashMap<u64, u64>,
     palette: Option<palette::Palette>,
     toasts: toasts::Toasts,
     ops_panel: ops_panel::OpsPanel,
@@ -173,6 +177,8 @@ impl ChromeState {
             side: Default::default(),
             menus: Default::default(),
             dialogs: Default::default(),
+            duplicates: None,
+            recycled: Default::default(),
             palette: None,
             toasts: Default::default(),
             ops_panel: Default::default(),

@@ -49,6 +49,8 @@ pub enum OpRequest {
     MoveExact {
         pairs: Vec<(PathBuf, PathBuf)>,
     },
+    /// Copies of files that stay. The engine compares them once more; in doubt they stay as well.
+    RecycleCopies(Vec<EqualFiles>),
     EmptyRecycleBin,
     /// macOS: deletes these items of the Trash for good. What is not in `seen`, or was changed since, stays.
     EmptyTrash {
@@ -138,6 +140,27 @@ pub struct TrashItem {
     pub path: PathBuf,
     /// Of the file. Another item with the same name has another one.
     pub number: u64,
+}
+
+/// A file as it was when its content was compared.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Compared {
+    pub path: PathBuf,
+    pub size: u64,
+    /// FILETIME ticks.
+    pub modified: u64,
+    /// Last change of anything. Unlike the date, no program can set it. 0 where the file system does not have it.
+    pub changed: u64,
+    pub volume: u64,
+    pub id: u128,
+}
+
+/// Files with the same content.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EqualFiles {
+    /// At least one of these must still be there, and unchanged.
+    pub keep: Vec<Compared>,
+    pub remove: Vec<Compared>,
 }
 
 /// What actually happened, item by item; the input for undo.

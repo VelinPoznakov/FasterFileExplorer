@@ -268,3 +268,67 @@ fn bench_usage() {
         });
     }
 }
+
+/// 20,000 files with 2.3 GB, every fifth a copy of another one.
+#[test]
+#[ignore = "benchmark"]
+fn bench_duplicates() {
+    use crate::duplicates::{Options, Progress, find};
+    const COUNT: u64 = 20_000;
+    let t = tempfile::tempdir().unwrap();
+    // Similar files, as copies with changes are: only the middle tells most of them apart.
+    let write = |path: &Path, number: u64, size: usize| {
+        let mut content = vec![number as u8; size];
+        for (n, chunk) in content.chunks_mut(8).enumerate() {
+            let value = (n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            chunk.copy_from_slice(&value.to_le_bytes()[..chunk.len()]);
+        }
+        let middle = size / 2;
+        content[middle..middle + 8].copy_from_slice(&number.to_le_bytes());
+        fs::write(path, content).unwrap();
+    };
+    let (mut bytes, mut copies) = (0, 0);
+    for i in 0..COUNT {
+        let folder = t.path().join(format!("folder {}", i % 400));
+        fs::create_dir_all(&folder).unwrap();
+        // Every fifth file repeats the one before it.
+        let number = if i % 5 == 4 { i - 1 } else { i };
+        copies += u64::from(number != i);
+        let size = match number % 1000 {
+            3 => 24 << 20,
+            n => 2048 + (n as usize % 50) * 2500,
+        };
+        write(&folder.join(format!("file {i}.bin")), number, size);
+        bytes += size as u64;
+    }
+    let megabytes = bytes as f64 / 1e6;
+    println!("{COUNT} files, {megabytes:.0} MB, {copies} copies");
+    let cancel = CancelToken::new();
+    let look = |one_by_one: bool| {
+        let options = Options {
+            one_by_one,
+            ..Options::default()
+        };
+        find(t.path(), &options, &cancel, &Progress::default()).unwrap()
+    };
+    let speed = |time: Duration| {
+        let seconds = time.as_secs_f64();
+        let files = COUNT as f64 / seconds;
+        println!("  {:.0} MB/s, {files:.0} files/s", megabytes / seconds);
+    };
+    speed(best("read everything once, one thread", || {
+        let mut all = 0;
+        for folder in fs::read_dir(t.path()).unwrap().flatten() {
+            for file in fs::read_dir(folder.path()).unwrap().flatten() {
+                all += fs::read(file.path()).unwrap().len();
+            }
+        }
+        assert_eq!(all as u64, bytes);
+    }));
+    speed(best("find duplicates", || {
+        assert_eq!(look(false).groups.len() as u64, copies);
+    }));
+    speed(best("find duplicates, slow drive", || {
+        assert_eq!(look(true).groups.len() as u64, copies);
+    }));
+}
