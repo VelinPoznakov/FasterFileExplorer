@@ -866,7 +866,7 @@ fn system_of(folder: &Path) -> Option<(OsString, u32)> {
         )
     }
     .ok()?;
-    Some((from_buf(&name).into(), flags))
+    Some((from_buf(&name), flags))
 }
 
 fn root_of(path: &Path) -> Option<HSTRING> {
@@ -1166,7 +1166,7 @@ mod tests {
             )
         }
         .unwrap();
-        assert_eq!((name, flags), (from_buf(&theirs.1).into(), theirs.0));
+        assert_eq!((name, flags), (from_buf(&theirs.1), theirs.0));
         assert!(system_of(&dir.join("missing")).is_none());
     }
 }

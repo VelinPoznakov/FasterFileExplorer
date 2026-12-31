@@ -698,6 +698,10 @@ fn rename(file: &File, to: &Path, replace: bool) -> windows::core::Result<()> {
 /// look for the folder and open it, and nothing but the name can change. Any trouble is only reported as false.
 pub fn rename_here(item: &File, name: &OsStr) -> bool {
     let name: Vec<u16> = name.encode_wide().collect();
+    // Would mean another place, or one of several streams.
+    if name.is_empty() || name.iter().any(|c| br"\/:".map(u16::from).contains(c)) {
+        return false;
+    }
     let size = std::mem::offset_of!(FILE_RENAME_INFORMATION, FileName) + name.len() * 2;
     let size = size.max(size_of::<FILE_RENAME_INFORMATION>());
     let mut buf = vec![0u64; size.div_ceil(8)];

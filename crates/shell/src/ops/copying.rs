@@ -164,6 +164,8 @@ pub struct Copying<'a> {
     /// Compare each copy with its original.
     check: bool,
     volume: Volume,
+    /// Its number. A folder that is merged can be a link to another one, of which `volume` says nothing.
+    volume_id: u64,
     threads: usize,
     roots: Vec<Root>,
     folders: Vec<Folder>,
@@ -204,6 +206,7 @@ impl<'a> Copying<'a> {
             check: engine.check,
             threads: volume.threads,
             volume,
+            volume_id: dest_id.volume,
             roots: Vec::new(),
             folders: Vec::new(),
             files: Vec::new(),
@@ -1184,11 +1187,14 @@ impl<'a> Copying<'a> {
             && lent.is_none()
             && !self.moving
             && !self.check
-            && self.volume.in_order)
-            .then(|| Early {
-                name: file.target_name(),
-                id: None,
-            });
+            && self.volume.in_order
+            && folder
+                .target_id
+                .is_some_and(|id| id.volume == self.volume_id))
+        .then(|| Early {
+            name: file.target_name(),
+            id: None,
+        });
         let copied = match lent {
             Some(lent) => self
                 .copy_lent(file, &from, &temporary, lent, crew)
@@ -1966,7 +1972,7 @@ mod tests {
     fn names_given_early() {
         use crate::ops::fidelity::{sddl, set_attrs, set_times, streams};
         use std::fs;
-        use std::os::windows::fs::MetadataExt;
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
         let (_t, d) = crate::ops::tests::temp();
         if !Volume::of(&d).in_order {
             return;
@@ -2042,6 +2048,20 @@ mod tests {
                 fs::remove_file(path).unwrap();
             }
         }
+        // Only plain names, which none of these is.
+        let path = d.join("one");
+        fs::write(&path, "x").unwrap();
+        let file = fs::OpenOptions::new()
+            .access_mode(0x0001_0000)
+            .open(&path)
+            .unwrap();
+        for name in ["", "a:b", ":b", "a/b", r"a\b", r"..\b"] {
+            assert!(!held::rename_here(&file, name.as_ref()), "{name}");
+        }
+        assert_eq!(streams(&path).len(), 1);
+        assert!(held::rename_here(&file, "two".as_ref()));
+        drop(file);
+        fs::remove_file(d.join("two")).unwrap();
         // Cancelled when it has its final name: the system removes it, and has everything else stopped as well.
         let from = crate::util::literal(&d.join("from")).unwrap();
         fs::write(&from, &data).unwrap();
