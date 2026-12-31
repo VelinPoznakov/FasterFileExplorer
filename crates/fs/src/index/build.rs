@@ -31,7 +31,8 @@ impl Quiet {
     pub fn new() -> Option<Self> {
         // SAFETY: the pseudo handle of the current thread is always valid.
         let begun = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
-        begun.is_ok().then_some(Self)
+        // Not `then_some`: what it does not return is dropped, which ends it.
+        begun.is_ok().then(|| Self)
     }
 }
 
@@ -50,7 +51,8 @@ impl Loud {
     pub fn new() -> Option<Self> {
         // SAFETY: as above.
         let ended = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END) };
-        ended.is_ok().then_some(Self)
+        // As above.
+        ended.is_ok().then(|| Self)
     }
 }
 
