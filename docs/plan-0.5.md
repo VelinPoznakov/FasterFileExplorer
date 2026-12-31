@@ -1,7 +1,7 @@
 # Plan for version 0.5
 
 Goal: take over what other file managers do better, where a measurement shows a gain. Nothing with a known way to lose data goes in. State of
-2026-12-31, released as 0.5.0 beta on the same day.
+2026-12-31, released as 0.5.1 beta on the same day. (0.5.0 has a tag but was never published: a test on macOS had failed.)
 
 ## 1. Speed
 
