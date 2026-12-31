@@ -185,12 +185,6 @@ impl Usage {
         }
     }
 
-    /// Whether `folder` is `of` or somewhere below it.
-    pub fn is_same_or_inside(&self, folder: u32, of: u32) -> bool {
-        let mut up = std::iter::successors(Some(folder), |&f| self.parent(Item::Folder(f)));
-        up.any(|f| f == of)
-    }
-
     /// Empty for the root and for `Item::Others`.
     pub fn name(&self, item: Item) -> &OsStr {
         let name = match item {
