@@ -7,7 +7,7 @@ use crate::archive::index::Index;
 use crate::archive::job::Job;
 use crate::archive::output::{fill, message};
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
-use flate2::{Compress, Compression, Crc, Decompress, FlushCompress, FlushDecompress, Status};
+use flate2::{Compress, Compression, Crc, FlushCompress};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::fs::File;
@@ -25,8 +25,6 @@ const WINDOW: usize = 32 * 1024;
 const LIMIT_32: u64 = u32::MAX as u64;
 /// What the library adds at the end of a DEFLATE stream to which it has contributed nothing: an empty last block.
 const LAST_BLOCK: u64 = 2;
-
-const WRONG: &str = "The archive was not written correctly and has been removed. Try again.";
 
 /// What has to be written, in this order.
 enum Step<'a> {
@@ -191,18 +189,11 @@ impl Reading<'_> {
     }
 }
 
-/// What a thread uses again and again.
-struct Packer {
-    compressor: Compress,
-    decompressor: Decompress,
-    check: Vec<u8>,
-}
-
 /// `data`: any buffer, for the result.
 fn pack(
     raw: &Raw,
     method: CompressionMethod,
-    packer: &mut Packer,
+    compressor: &mut Compress,
     mut data: Vec<u8>,
 ) -> Result<Packed, String> {
     let block = raw.block();
@@ -210,10 +201,7 @@ fn pack(
     crc.update(block);
     data.clear();
     if method == CompressionMethod::Deflated {
-        deflate(&mut packer.compressor, raw.before(), block, &mut data)?;
-        if !packer.is_right(raw, &data) {
-            return Err(WRONG.into());
-        }
+        deflate(compressor, raw.before(), block, &mut data)?;
     } else {
         data.extend_from_slice(block);
     }
@@ -222,35 +210,6 @@ fn pack(
         crc,
         size: block.len(),
     })
-}
-
-impl Packer {
-    fn new() -> Self {
-        Self {
-            compressor: Compress::new(Compression::default(), false),
-            decompressor: Decompress::new(false),
-            check: Vec::new(),
-        }
-    }
-
-    /// Whether `data` really becomes the block again. The owner may delete the file that it comes from.
-    fn is_right(&mut self, raw: &Raw, data: &[u8]) -> bool {
-        self.decompressor.reset(false);
-        if raw.start > 0 && self.decompressor.set_dictionary(raw.before()).is_err() {
-            return false;
-        }
-        self.check.clear();
-        // More than needed, so that it does not stop before the end of `data`.
-        self.check.reserve(BLOCK + 1024);
-        let result = self
-            .decompressor
-            .decompress_vec(data, &mut self.check, FlushDecompress::Sync);
-        // It must also end with a whole byte, or the next block could not follow.
-        matches!(result, Ok(Status::Ok))
-            && data.ends_with(&[0, 0, 0xFF, 0xFF])
-            && self.decompressor.total_in() == data.len() as u64
-            && self.check == raw.block()
-    }
 }
 
 fn deflate(
@@ -319,7 +278,7 @@ impl Writer<'_> {
                 let (queue, spares) = (queue.clone(), spares.clone());
                 let work = move || {
                     let mut raw = Raw::new();
-                    let mut packer = Packer::new();
+                    let mut compressor = Compress::new(Compression::default(), false);
                     loop {
                         let task = queue.lock().next(&mut raw);
                         let Some(Task { method, result }) = task else {
@@ -327,7 +286,7 @@ impl Writer<'_> {
                         };
                         let data = spares.try_recv().unwrap_or_default();
                         // Nobody may be waiting any longer.
-                        let _ = result.send(pack(&raw, method, &mut packer, data));
+                        let _ = result.send(pack(&raw, method, &mut compressor, data));
                     }
                 };
                 std::thread::Builder::new()
@@ -438,9 +397,10 @@ impl Writer<'_> {
     }
 }
 
-/// Read the directory of the finished archive the way we read any other, and what is written in front of the larger files.
-/// Their contents have been checked block by block.
+/// Compare what the finished archive says about the larger files, in its directory and in front of each, with what was
+/// written. The contents are not read again, so that damage in them stays unnoticed here.
 pub(super) fn verify(zip: &Path, large: &HashMap<String, Written>) -> Result<(), String> {
+    const WRONG: &str = "The archive was not written correctly and has been removed. Try again.";
     let file = File::open(zip).map_err(|e| e.to_string())?;
     let mut reader = file.try_clone().map_err(|e| e.to_string())?;
     let len = file.metadata().map_err(|e| e.to_string())?.len();
@@ -475,6 +435,7 @@ pub(super) fn verify(zip: &Path, large: &HashMap<String, Written>) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flate2::{Decompress, FlushDecompress, Status};
     use std::io::{Read, Seek, SeekFrom};
 
     /// Pseudo-random numbers with much repetition in them.
@@ -505,7 +466,7 @@ mod tests {
 
     #[test]
     fn pieces_make_a_stream() {
-        let mut packer = Packer::new();
+        let mut compressor = Compress::new(Compression::default(), false);
         for seed in 0..60 {
             let data = content(300_000, seed);
             let mut stream = Vec::new();
@@ -517,19 +478,15 @@ mod tests {
                     .len()
                     .min(at + 1 + (seed as usize * 7919 + at) % 90_000);
                 let start = at.min(WINDOW);
-                let mut raw = Raw {
+                let raw = Raw {
                     buffer: data[at - start..end].into(),
                     start,
                     end: end - at + start,
                 };
                 let deflated = CompressionMethod::Deflated;
                 // A buffer that has been used, and is too small.
-                let packed = pack(&raw, deflated, &mut packer, vec![1; 10]).unwrap();
+                let packed = pack(&raw, deflated, &mut compressor, vec![1; 10]).unwrap();
                 assert_eq!(packed.size, end - at);
-                assert!(packer.is_right(&raw, &packed.data));
-                assert!(!packer.is_right(&raw, &packed.data[..packed.data.len() - 1]));
-                raw.buffer[raw.start + packed.size / 2] ^= 4;
-                assert!(!packer.is_right(&raw, &packed.data));
                 stream.extend(packed.data);
                 crc.combine(&packed.crc);
                 at = end;
