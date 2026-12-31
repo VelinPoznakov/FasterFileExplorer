@@ -89,9 +89,9 @@ impl Fixture {
     /// Compare with the drive. Returns how many folders came from the index.
     fn check(&self) -> usize {
         let roots = [self.root.clone()];
-        let (known, places) = Known::below_with(&self.store, &roots, true);
+        let (known, places) = Known::below_with(Some(&self.store), &roots, true);
         let (seen, from_index) = self.walk(&known, places[0]);
-        let (truth, none) = self.walk(&Known(Vec::new()), None);
+        let (truth, none) = self.walk(&Known::default(), None);
         assert_eq!(seen, truth);
         assert_eq!(none, 0);
         from_index
@@ -110,14 +110,48 @@ fn unchanged_folders_come_from_the_index() {
     assert_eq!(f.check(), 4);
     // Another program finds it as well.
     let other = Arc::new(Store::new(f.store.dir.clone()));
-    let (known, places) = Known::below_with(&other, &[f.root.join("a")], true);
+    let (known, places) = Known::below_with(Some(&other), &[f.root.join("a")], true);
     assert!(
-        known.0[0]
+        known.snapshots[0]
             .get()
             .unwrap()
             .listing(places[0].unwrap().folder, &mut Vec::new())
             .is_some()
     );
+}
+
+#[test]
+fn a_tree_of_sizes_is_the_same_with_and_without_the_index() {
+    use crate::usage::{Item, Progress, ROOT, scan, scan_in};
+    let f = Fixture::new();
+    f.write("a/one.txt", "1");
+    f.write("a/b/two.txt", "22");
+    f.write("c/Три.txt", "333");
+    junction(&f.root.join("c/loop"), &f.root);
+    f.build(false);
+    f.write("a/b/new.txt", "4444");
+    let cancel = CancelToken::new();
+    let mut from_index = 0;
+    let known = |roots: &[PathBuf]| {
+        let (known, places) = Known::below_with(Some(&f.store), roots, true);
+        from_index = f.walk(&known, places[0]).1;
+        (known, places)
+    };
+    let with = scan_in(known, &f.root, &Progress::default(), &cancel).unwrap();
+    assert_eq!(from_index, 3, "all but the changed folder");
+    let without = scan(&f.root, &Progress::default(), &cancel).unwrap();
+    assert_eq!(with.total(ROOT), without.total(ROOT));
+    assert_eq!(with.total(ROOT).bytes, 10);
+    for name in ["a", "a/b", "a/b/new.txt", "c/Три.txt"] {
+        let path = f.root.join(name);
+        let item = with.find(&path).unwrap();
+        assert_eq!(with.path(item), Some(path.clone()));
+        assert_eq!(
+            with.bytes(item),
+            without.bytes(without.find(&path).unwrap())
+        );
+        assert_eq!(matches!(item, Item::File { .. }), path.is_file());
+    }
 }
 
 /// NTFS may bring the size of an open file up to date without telling. Here the index is not told at all.
@@ -130,7 +164,7 @@ fn searches_show_what_is_on_the_drive_even_if_the_index_is_wrong() {
     }
     f.build(false);
     let roots = [f.root.clone()];
-    let (known, places) = Known::below_with(&f.store, &roots, true);
+    let (known, places) = Known::below_with(Some(&f.store), &roots, true);
     f.write("a/hit", "much longer");
     f.write("a/second hit", "new");
     let opts = crate::search::SearchOptions {
@@ -140,7 +174,8 @@ fn searches_show_what_is_on_the_drive_even_if_the_index_is_wrong() {
     };
     let found = Mutex::new(Vec::new());
     let stats = crate::search::search_in(
-        |_| (known, places),
+        |_, _| (known, places),
+        |_, _| None,
         &roots,
         &Query::parse("hit", 0, 0),
         opts,
@@ -177,7 +212,7 @@ fn searches_for_dates_find_folders() {
     f.build(false);
     let find = |query: &str| {
         let roots = [f.root.clone()];
-        let (known, places) = Known::below_with(&f.store, &roots, true);
+        let (known, places) = Known::below_with(Some(&f.store), &roots, true);
         let opts = crate::search::SearchOptions {
             include_hidden: false,
             include_system: false,
@@ -185,7 +220,8 @@ fn searches_for_dates_find_folders() {
         };
         let found = Mutex::new(Vec::new());
         crate::search::search_in(
-            |_| (known, places),
+            |_, _| (known, places),
+            |_, _| None,
             &roots,
             &Query::parse(query, fx_core::format::now_filetime(), 0),
             opts,

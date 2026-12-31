@@ -3,10 +3,11 @@
 use super::disk::{CHANGED, Dir, Result, Trouble};
 use super::tree::{Node, Scan};
 use super::{Engine, Selected};
-use fx_core::ops::OpRecord;
+use fx_core::ops::{OpRecord, TrashTimes};
 use std::path::Path;
 
-pub fn run(engine: &Engine, items: Vec<Selected>) {
+/// `seen`: only what is in there and was not changed since is deleted.
+pub fn run(engine: &Engine, items: Vec<Selected>, seen: Option<&TrashTimes>) {
     let mut work = Vec::new();
     for item in items {
         if !engine.shared.step(&item.path) {
@@ -21,6 +22,7 @@ pub fn run(engine: &Engine, items: Vec<Selected>) {
             device: item.facts.device,
             skip_attribute_files: volume.as_ref().is_ok_and(|v| !v.attributes),
             refuse: |_, _, _| None,
+            seen,
         };
         let mut node = Node::<()>::new(item.name.clone(), item.facts);
         if scan.tree(&dir, &mut node, &item.path).is_err() {

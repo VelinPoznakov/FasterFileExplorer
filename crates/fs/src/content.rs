@@ -58,6 +58,11 @@ impl Needles {
         self.finders.is_empty()
     }
 
+    /// The needles as they are compared.
+    pub fn folded(&self) -> impl Iterator<Item = &[u8]> {
+        self.finders.iter().map(Finder::needle)
+    }
+
     /// Whether all needles occur in the text file `path`. Binary files never match. False once `stop` says so.
     pub fn all_in(
         &self,
@@ -65,104 +70,146 @@ impl Needles {
         buffers: &mut Buffers,
         stop: &dyn Fn() -> bool,
     ) -> io::Result<bool> {
+        let mut missing: Vec<&Finder> = Vec::new();
+        let overlap = self.longest.saturating_sub(1);
         let mut file = read::open_sequential(path)?;
-        buffers.raw.resize(CHUNK, 0);
-        let start = fill(&mut file, &mut buffers.raw)?;
-        let head = &buffers.raw[..start];
-        if text::is_binary(head) {
-            return Ok(false);
-        }
-        let (encoding, skip) = match Bom::detect(head) {
-            Some((bom @ (Bom::Utf16Le | Bom::Utf16Be), n)) => (Encoding::Utf16(bom), n),
-            Some((Bom::Utf8, n)) => (
-                if self.ascii {
-                    Encoding::Bytes
-                } else {
-                    Encoding::Utf8
-                },
-                n,
-            ),
-            None => (
-                if self.ascii {
-                    Encoding::Bytes
-                } else {
-                    Encoding::Utf8
-                },
-                0,
-            ),
-        };
-        let mut damaged = false;
-        if self.scan(
+        read_texts(
             &mut file,
             buffers,
-            (skip, start),
-            encoding,
+            self.ascii,
+            overlap,
+            stop,
+            &mut |haystack, begins| {
+                if begins {
+                    missing = self.finders.iter().collect();
+                }
+                missing.retain(|needle| needle.find(haystack).is_none());
+                missing.is_empty()
+            },
+        )
+        .map(|end| end == End::Enough)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum End {
+    /// The file is binary, there was nothing to see.
+    Binary,
+    /// Everything has been seen, or `stop` said so.
+    Read,
+    /// `each` did not want any more.
+    Enough,
+}
+
+/// Shows `each` the text of a file piece by piece, folded, in every way in which it can be read. What a search finds and
+/// what the index of contents knows both come from here. `bytes`: only ASCII is of interest. Each piece begins with the
+/// last `overlap` bytes of the one before. The second argument of `each` is true when the text begins (again); it returns
+/// whether it has seen enough.
+pub(crate) fn read_texts(
+    file: &mut File,
+    buffers: &mut Buffers,
+    bytes: bool,
+    overlap: usize,
+    stop: &dyn Fn() -> bool,
+    each: &mut dyn FnMut(&[u8], bool) -> bool,
+) -> io::Result<End> {
+    buffers.raw.resize(CHUNK, 0);
+    let start = fill(file, &mut buffers.raw)?;
+    let head = &buffers.raw[..start];
+    if text::is_binary(head) {
+        return Ok(End::Binary);
+    }
+    let utf8 = if bytes {
+        Encoding::Bytes
+    } else {
+        Encoding::Utf8
+    };
+    let (encoding, skip) = match Bom::detect(head) {
+        Some((bom @ (Bom::Utf16Le | Bom::Utf16Be), n)) => (Encoding::Utf16(bom), n),
+        Some((Bom::Utf8, n)) => (utf8, n),
+        None => (utf8, 0),
+    };
+    let mut damaged = false;
+    let range = (skip, start);
+    if scan(
+        file,
+        buffers,
+        range,
+        encoding,
+        overlap,
+        &mut damaged,
+        stop,
+        each,
+    )? {
+        return Ok(End::Enough);
+    }
+    // Not (entirely) valid UTF-8, so it may be ANSI.
+    if damaged && skip == 0 && !stop() {
+        file.seek(SeekFrom::Start(0))?;
+        let range = (0, fill(file, &mut buffers.raw)?);
+        let ansi = Encoding::Ansi;
+        if scan(
+            file,
+            buffers,
+            range,
+            ansi,
+            overlap,
             &mut damaged,
             stop,
+            each,
         )? {
+            return Ok(End::Enough);
+        }
+    }
+    Ok(End::Read)
+}
+
+/// `range` is the part of `buffers.raw` which has been read already.
+#[expect(clippy::too_many_arguments, reason = "one half of `read_texts`")]
+fn scan(
+    file: &mut File,
+    buffers: &mut Buffers,
+    (mut from, mut to): (usize, usize),
+    encoding: Encoding,
+    overlap: usize,
+    damaged: &mut bool,
+    stop: &dyn Fn() -> bool,
+    each: &mut dyn FnMut(&[u8], bool) -> bool,
+) -> io::Result<bool> {
+    let Buffers { raw, folded } = buffers;
+    let mut begins = true;
+    folded.clear();
+    loop {
+        let end = to < raw.len();
+        let data = &mut raw[from..to];
+        let used = if end {
+            data.len()
+        } else {
+            complete_len(encoding, data)
+        };
+        let (data, rest) = data.split_at_mut(used);
+        let rest = rest.len();
+        let haystack: &[u8] = if encoding == Encoding::Bytes && end && folded.is_empty() {
+            // The whole file is in memory: no need to copy.
+            data.make_ascii_lowercase();
+            data
+        } else {
+            append_folded(encoding, data, folded, damaged);
+            folded
+        };
+        if each(haystack, begins) {
             return Ok(true);
         }
-        // Not (entirely) valid UTF-8, so it may be ANSI.
-        if damaged && skip == 0 && !stop() {
-            file.seek(SeekFrom::Start(0))?;
-            let start = fill(&mut file, &mut buffers.raw)?;
-            return self.scan(
-                &mut file,
-                buffers,
-                (0, start),
-                Encoding::Ansi,
-                &mut damaged,
-                stop,
-            );
+        if end || stop() {
+            return Ok(false);
         }
-        Ok(false)
-    }
-
-    /// `range` is the part of `buffers.raw` which has been read already.
-    fn scan(
-        &self,
-        file: &mut File,
-        buffers: &mut Buffers,
-        (mut from, mut to): (usize, usize),
-        encoding: Encoding,
-        damaged: &mut bool,
-        stop: &dyn Fn() -> bool,
-    ) -> io::Result<bool> {
-        let Buffers { raw, folded } = buffers;
-        let mut missing: Vec<&Finder> = self.finders.iter().collect();
-        folded.clear();
-        loop {
-            let end = to < raw.len();
-            let data = &mut raw[from..to];
-            let used = if end {
-                data.len()
-            } else {
-                complete_len(encoding, data)
-            };
-            let (data, rest) = data.split_at_mut(used);
-            let rest = rest.len();
-            let haystack: &[u8] = if encoding == Encoding::Bytes && end && folded.is_empty() {
-                // The whole file is in memory: no need to copy.
-                data.make_ascii_lowercase();
-                data
-            } else {
-                append_folded(encoding, data, folded, damaged);
-                folded
-            };
-            missing.retain(|needle| needle.find(haystack).is_none());
-            if missing.is_empty() {
-                return Ok(true);
-            }
-            if end || stop() {
-                return Ok(false);
-            }
-            // Keep what may be the start of a match, and the character cut in two.
-            let overlap = folded.len() - folded.len().min(self.longest.saturating_sub(1));
-            folded.drain(..overlap);
-            raw.copy_within(to - rest..to, 0);
-            from = 0;
-            to = rest + fill(file, &mut raw[rest..])?;
-        }
+        begins = false;
+        // Keep what may be the start of a match, and the character cut in two.
+        let old = folded.len() - folded.len().min(overlap);
+        folded.drain(..old);
+        raw.copy_within(to - rest..to, 0);
+        from = 0;
+        to = rest + fill(file, &mut raw[rest..])?;
     }
 }
 

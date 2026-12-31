@@ -4,7 +4,12 @@
 //! administrator rights.
 #[cfg(test)]
 mod change_tests;
+#[cfg(test)]
+mod check_tests;
 mod clock;
+mod copies;
+#[cfg(test)]
+mod copies_tests;
 mod copying;
 mod crew;
 mod disk;
@@ -25,10 +30,15 @@ mod same;
 mod sink;
 #[cfg(test)]
 mod speed_tests;
+mod sync;
+#[cfg(test)]
+mod sync_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod transfer_tests;
+
+pub use crate::types::Trash;
 
 use crate::places::{attributes, info_file, recycle_bin_info};
 use crate::util::{
@@ -53,6 +63,7 @@ use std::ffi::{OsStr, OsString};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 use windows::Win32::System::Com::{
     CLSCTX_ALL, CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile,
@@ -70,6 +81,16 @@ const NOT_FOUND: &str = "This item could not be found. It may have been moved, r
 const EXISTS: &str = "There is already an item with this name in this location.";
 const INTO_ITSELF: &str = "The destination folder is inside the folder being copied or moved.";
 
+/// Only macOS needs it: Windows tells what is in the Recycle Bin (`places::recycle_bin_info`) and empties it.
+pub fn list_trash(_: &fx_core::CancelToken) -> Result<Trash, String> {
+    Err("Only macOS has a Trash.".into())
+}
+
+/// Whether the drive with this folder becomes slow when several large files are read at the same time.
+pub fn is_slow_in_parallel(folder: &Path) -> bool {
+    disk::one_by_one(folder)
+}
+
 /// Run a file operation on its own thread. Name collisions are put to the UI through `OpControl::ask`, all at once and
 /// before anything is changed; `hwnd` is only the owner of the few dialogs Windows itself may show (administrator
 /// rights, items that do not fit into the Recycle Bin). Supports every request except Compress / Extract (reports an
@@ -79,6 +100,14 @@ const INTO_ITSELF: &str = "The destination folder is inside the folder being cop
 /// Explorer: a file link yields a copy of the file, a folder link an empty folder.
 pub fn start(req: OpRequest, hwnd: isize, wake: Wake) -> OpHandle {
     start_engine(req, hwnd, wake, false)
+}
+
+static CHECK: AtomicBool = AtomicBool::new(false);
+
+/// Whether operations started from now on read every copy of a file back from its drive and compare it with the original.
+/// Not those that Windows itself has to do because they need administrator rights.
+pub fn check_copies(on: bool) {
+    CHECK.store(on, Ordering::Relaxed);
 }
 
 /// `other_volume`: treat every move as one to another volume (for tests).
@@ -98,7 +127,9 @@ fn start_engine(req: OpRequest, hwnd: isize, wake: Wake, other_volume: bool) -> 
         .name("fx-op".into())
         .spawn(move || {
             let _ = tx.send(outcome_of(&shared, || {
-                Engine::new(shared.clone(), hwnd, other_volume).run(req);
+                let mut engine = Engine::new(shared.clone(), hwnd, other_volume);
+                engine.check = CHECK.load(Ordering::Relaxed);
+                engine.run(req);
             }));
             wake();
         });
@@ -136,8 +167,13 @@ struct Engine {
     no_streams: bool,
     /// Treat the destination as a file system of which nobody knows in which order it writes (for tests).
     no_order: bool,
+    /// Compare every copy with its original.
+    check: bool,
     guard: OnceCell<Guard>,
     items: RefCell<Items>,
+    /// Stands for the Recycle Bin (for tests).
+    #[cfg(test)]
+    bin: Option<PathBuf>,
     /// Only entered when Windows' engine is needed. Last, because COM objects must be gone before it is left.
     com: OnceCell<Apartment>,
 }
@@ -184,6 +220,9 @@ impl Engine {
             other_volume,
             no_streams: false,
             no_order: false,
+            check: false,
+            #[cfg(test)]
+            bin: None,
             guard: OnceCell::new(),
             items: RefCell::default(),
             com: OnceCell::new(),
@@ -212,18 +251,16 @@ impl Engine {
             OpRequest::Restore { items } => self.restore(&items),
             OpRequest::MoveExact { pairs } => self.move_exact(&pairs),
             OpRequest::EmptyRecycleBin => self.empty_recycle_bin(),
+            OpRequest::EmptyTrash { .. } => {
+                self.shared.error(Path::new(""), "Only macOS has a Trash.");
+            }
+            OpRequest::Sync(plan) => self.sync(*plan),
+            OpRequest::RecycleCopies(groups) => self.recycle_copies(&groups),
             OpRequest::Compress { zip, .. } | OpRequest::Extract { zip, .. } => {
                 self.shared
                     .error(&zip, "Archives are not handled by this engine.");
             }
-            OpRequest::Batch(steps) => {
-                for step in steps {
-                    if self.shared.cancelled() {
-                        break;
-                    }
-                    self.run(step);
-                }
-            }
+            OpRequest::Batch(steps) => self.run_batch(steps),
         }
     }
 
@@ -533,7 +570,23 @@ impl Engine {
             }
     }
 
+    /// What cannot go to the Recycle Bin stays.
+    fn recycle(&self, paths: &[PathBuf]) {
+        self.shared.only_recycle(true);
+        self.delete(paths, false);
+        self.shared.only_recycle(false);
+    }
+
     fn delete(&self, paths: &[PathBuf], permanent: bool) {
+        #[cfg(test)]
+        if let Some(bin) = self.bin.as_ref().filter(|_| !permanent) {
+            // Each of the two has other things happen to its items.
+            return if self.shared.expected.is_set() {
+                copies_tests::recycle(&self.shared, paths, bin)
+            } else {
+                sync_tests::recycle(&self.shared, paths, bin)
+            };
+        }
         let mut wanted = Vec::new();
         for path in without_nested(paths) {
             if let Some(refusal) = self.guard().refusal(&path) {

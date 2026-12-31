@@ -1,4 +1,5 @@
 use crate::content::{Buffers, Needles};
+use crate::content_index::Filter;
 use crate::index::{At, Buffers as Listings, Known};
 use crate::list::{self, Chunk, RawEntry};
 use crate::walk::{self, Visitor};
@@ -48,12 +49,20 @@ pub fn search(
     scanned: &AtomicU64,
     on_batch: &(dyn Fn(Vec<Entry>) + Sync),
 ) -> SearchStats {
-    search_in(Known::below, roots, query, opts, cancel, scanned, on_batch)
+    let filter = |roots: &[PathBuf], needles: &Needles| Filter::new(roots, needles);
+    let known = |roots: &[PathBuf], numbered| match numbered {
+        true => Known::numbered(roots),
+        false => Known::below(roots),
+    };
+    search_in(known, filter, roots, query, opts, cancel, scanned, on_batch)
 }
 
-/// `known`: finds out what is known about the folders below the roots.
+/// `known`: finds out what is known about the folders below the roots, and if asked to, where everything is. `filter`: the
+/// same for the contents of files.
+#[expect(clippy::too_many_arguments, reason = "only `search` and tests call it")]
 pub(crate) fn search_in(
-    known: impl FnOnce(&[PathBuf]) -> (Known, Vec<Option<At>>),
+    known: impl FnOnce(&[PathBuf], bool) -> (Known, Vec<Option<At>>),
+    filter: impl FnOnce(&[PathBuf], &Needles) -> Option<Filter>,
     roots: &[PathBuf],
     query: &Query,
     opts: SearchOptions,
@@ -67,7 +76,9 @@ pub(crate) fn search_in(
         .filter(|r| keys.insert(path_key(r)))
         .cloned()
         .collect();
-    let (known, places) = known(&roots);
+    let needles = Needles::new(query.content.iter().map(String::as_str));
+    let filter = filter(&roots, &needles);
+    let (known, places) = known(&roots, filter.is_some());
     let tasks: Vec<Task> = roots
         .iter()
         .zip(places)
@@ -79,7 +90,8 @@ pub(crate) fn search_in(
     let searcher = Searcher {
         starts: &roots,
         query,
-        needles: Needles::new(query.content.iter().map(String::as_str)),
+        needles,
+        filter,
         dated: query.has_date(),
         opts,
         cancel,
@@ -101,6 +113,46 @@ pub(crate) fn search_in(
     }
 }
 
+/// `Query::matches_meta` for an entry with its name as it is on the drive.
+pub fn matches_meta(query: &Query, entry: &Entry) -> bool {
+    #[cfg(target_os = "macos")]
+    if let Some(name) = crate::mac::composed(&entry.name) {
+        return query.matches_meta(&Entry {
+            name: name.into(),
+            ..entry.clone()
+        });
+    }
+    query.matches_meta(entry)
+}
+
+/// The `content` terms of a query, for files that were not found by a search.
+pub struct Contents {
+    needles: Needles,
+    buffers: Buffers,
+}
+
+impl Contents {
+    /// `None` if the query does not ask for any content.
+    pub fn new(query: &Query) -> Option<Self> {
+        let needles = Needles::new(query.content.iter().map(String::as_str));
+        (!needles.is_empty()).then(|| Self {
+            needles,
+            buffers: Buffers::new(),
+        })
+    }
+    /// `file` must have its `parent`. Like a search, this never fetches a file from the cloud.
+    pub fn match_in(&mut self, file: &Entry, cancel: &CancelToken) -> bool {
+        if file.is_dir() || file.is_link() || file.is_cloud_only() {
+            return false;
+        }
+        let path = file.path(Path::new(""));
+        let stop = || cancel.is_cancelled();
+        self.needles
+            .all_in(&path, &mut self.buffers, &stop)
+            .unwrap_or(false)
+    }
+}
+
 /// Equal for different spellings of the same path. Folders are never entered twice, so links need not be resolved.
 fn path_key(path: &Path) -> String {
     name_key(
@@ -113,13 +165,15 @@ fn path_key(path: &Path) -> String {
 enum Task {
     Folder(Arc<Path>, Option<At>),
     /// The metadata terms match, the content has to be looked at.
-    Files(Vec<Entry>),
+    Files(Vec<(Entry, Option<At>)>),
 }
 
 struct Searcher<'a> {
     starts: &'a [PathBuf],
     query: &'a Query,
     needles: Needles,
+    /// What is known about the contents of files.
+    filter: Option<Filter>,
     /// Whether the query asks for dates.
     dated: bool,
     opts: SearchOptions,
@@ -201,7 +255,7 @@ impl Searcher<'_> {
                     self.hit(entry, hits);
                 } else if !raw.is_dir() && !raw.is_link() && !entry.is_cloud_only() {
                     entry.parent = Some(dir.clone());
-                    files.push(entry);
+                    files.push((entry, self.known.child(at, &raw)));
                     if files.len() == FILES_PER_TASK {
                         tasks.push(Task::Files(std::mem::take(&mut files)));
                     }
@@ -233,14 +287,7 @@ impl Searcher<'_> {
     }
 
     fn matches(&self, entry: &Entry) -> bool {
-        #[cfg(target_os = "macos")]
-        if let Some(name) = crate::mac::composed(&entry.name) {
-            return self.query.matches_meta(&Entry {
-                name: name.into(),
-                ..entry.clone()
-            });
-        }
-        self.query.matches_meta(entry)
+        matches_meta(self.query, entry)
     }
 
     fn hit(&self, entry: Entry, hits: &mut Vec<Entry>) {
@@ -280,16 +327,20 @@ impl Visitor for Searcher<'_> {
         match task {
             Task::Folder(dir, at) => self.folder(dir, at, local, spawn),
             Task::Files(files) => {
-                for file in files {
+                for (file, at) in files {
                     if self.stopped() {
                         break;
                     }
                     // Unreadable files are simply no hits.
                     let path = file.path(Path::new(""));
-                    if self
-                        .needles
-                        .all_in(&path, &mut local.content, &|| self.stopped())
-                        .unwrap_or(false)
+                    let is_ruled_out = self.filter.as_ref().is_some_and(|filter| {
+                        filter.rules_out(&file, &path, at.and_then(|at| self.known.identity(at)))
+                    });
+                    if !is_ruled_out
+                        && self
+                            .needles
+                            .all_in(&path, &mut local.content, &|| self.stopped())
+                            .unwrap_or(false)
                     {
                         self.hit(file, &mut local.hits);
                     }

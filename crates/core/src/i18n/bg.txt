@@ -65,6 +65,9 @@ tr: Изпразване на кошчето
 en: Ask before moving items to the Recycle Bin
 tr: Питане преди преместване в кошчето
 
+en: Compare every copy with the original (takes longer)
+tr: Сравняване на всяко копие с оригинала (отнема повече време)
+
 # ---- Lists that are still being read ----
 
 en: The list is still growing. Items that turn up later are not included.
@@ -614,6 +617,478 @@ tr: Друг избран елемент би получил същото име
 en: An item with this name already exists
 tr: Вече има елемент с това име
 
+# ---- Tools for whole folders ----
+
+en: What takes up the space
+tr: Какво заема място
+
+en: Which drive do you want to look at?
+tr: Кой диск искате да разгледате?
+
+en: Choose a drive
+tr: Избор на диск
+
+en: Adding up sizes...
+tr: Събиране на размерите...
+
+en: Found so far: {found}
+tr: Намерено досега: {found}
+
+en: {size} in {items}
+tr: {size} в {items}
+
+en: {size} of it is only in the cloud
+tr: {size} от това са само в облака
+
+en: {name}: {size}, {share} of {folder}
+tr: {name}: {size}, {share} от {folder}
+
+en1: {n} other file
+en: {n} other files
+tr1: {n} друг файл
+tr: {n} други файла
+
+en1: {n} small item
+en: {n} small items
+tr1: {n} малък елемент
+tr: {n} малки елемента
+
+en: Largest files and folders
+tr: Най-големи файлове и папки
+
+en: Map of the sizes. The list has the same contents.
+tr: Карта на размерите. Списъкът има същото съдържание.
+
+en: Nothing here takes up space.
+tr: Нищо тук не заема място.
+
+en: The folder could not be read.
+tr: Папката не можа да бъде прочетена.
+
+en: This folder could not be read.
+tr: Тази папка не можа да бъде прочетена.
+
+en: Look inside
+tr: Поглед вътре
+
+en: Look inside {folder}
+tr: Поглед вътре в {folder}
+
+en: Show in the file list
+tr: Показване в списъка
+
+en: Program code
+tr: Програмен код
+
+en: Other files
+tr: Други файлове
+
+en: Find duplicate files
+tr: Намиране на еднакви файлове
+
+en: Finds files with exactly the same content, whatever their names are.
+tr: Намира файлове с напълно еднакво съдържание, независимо от имената им.
+
+en: Where to look
+tr: Къде да се търси
+
+en: Smallest size
+tr: Най-малък размер
+
+en: Include hidden items
+tr: Включване на скритите елементи
+
+en: Links, files that are only in the cloud, and the folders of the system and of programs are left out.
+tr: Връзките, файловете, които са само в облака, и папките на системата и на програмите се пропускат.
+
+en: This folder belongs to the system or to programs, which need all of their files. Choose another one.
+tr: Тази папка е на системата или на програми, на които са нужни всичките им файлове. Изберете друга.
+
+en: The search has stopped because of an internal error.
+tr: Търсенето спря заради вътрешна грешка.
+
+en: Looking for duplicate files...
+tr: Търсене на еднакви файлове...
+
+en1: Reading the folders: {n} file so far
+en: Reading the folders: {n} files so far
+tr1: Четене на папките: {n} файл досега
+tr: Четене на папките: {n} файла досега
+
+en: Comparing files of the same size: {percent} %
+tr: Сравняване на файловете с еднакъв размер: {percent} %
+
+en1: {n} group of equal files found, up to {size} can be freed
+en: {n} groups of equal files found, up to {size} can be freed
+tr1: Намерена е {n} група еднакви файлове, може да се освободят до {size}
+tr: Намерени са {n} групи еднакви файлове, може да се освободят до {size}
+
+en: No duplicate files found
+tr: Няма намерени еднакви файлове
+
+en1: {n} group of equal files, up to {size} can be freed
+en: {n} groups of equal files, up to {size} can be freed
+tr1: {n} група еднакви файлове, може да се освободят до {size}
+tr: {n} групи еднакви файлове, може да се освободят до {size}
+
+en: Select all but the newest
+tr: Избиране на всички без най-новия
+
+en: The newest file of each group stays
+tr: Най-новият файл от всяка група остава
+
+en: Select all but the oldest
+tr: Избиране на всички без най-стария
+
+en: The oldest file of each group stays
+tr: Най-старият файл от всяка група остава
+
+en: Select the files that you do not need. One of each group always stays.
+tr: Изберете файловете, които не са ви нужни. По един от всяка група винаги остава.
+
+en1: {n} file has been moved to the Recycle Bin.
+en: {n} files have been moved to the Recycle Bin.
+tr1: {n} файл е преместен в кошчето.
+tr: {n} файла са преместени в кошчето.
+
+en: {size} selected, but only {room} may go to the Recycle Bin now, so that it does not push out older files. Select fewer.
+tr: Избрани са {size}, но сега в кошчето могат да отидат само {room}, за да не изхвърли по-стари файлове. Изберете по-малко.
+
+en: This drive has no Recycle Bin, so files removed here would be gone for good. That is why this tool only shows them. Use the button at the end of a line to show the file in the file list.
+tr: Това устройство няма кошче, затова премахнатите оттук файлове биха изчезнали завинаги. Затова този инструмент само ги показва. С бутона в края на реда файлът се показва в списъка с файлове.
+
+en: Waiting for another operation
+tr: Изчакване на друга операция
+
+en: It may move or delete some of the files. This goes on by itself as soon as it has ended.
+tr: Тя може да премести или изтрие някои от файловете. Работата ще продължи сама, щом операцията приключи.
+
+en: Remove duplicates
+tr: Премахване на еднакви файлове
+
+en1: {n} file selected, {size}
+en: {n} files selected, {size}
+tr1: Избран е {n} файл, {size}
+tr: Избрани са {n} файла, {size}
+
+en: New search
+tr: Ново търсене
+
+en1: {n} file was looked at. Files smaller than {size} were left out.
+en: {n} files were looked at. Files smaller than {size} were left out.
+tr1: Прегледан е {n} файл. Файловете под {size} са пропуснати.
+tr: Прегледани са {n} файла. Файловете под {size} са пропуснати.
+
+en1: {n} file could not be read.
+en: {n} files could not be read.
+tr1: {n} файл не можа да бъде прочетен.
+tr: {n} файла не можаха да бъдат прочетени.
+
+en1: {n} file changed during the search.
+en: {n} files changed during the search.
+tr1: {n} файл се промени по време на търсенето.
+tr: {n} файла се промениха по време на търсенето.
+
+en1: {n} folder could not be opened.
+en: {n} folders could not be opened.
+tr1: {n} папка не можа да бъде отворена.
+tr: {n} папки не можаха да бъдат отворени.
+
+en1: Move {n} file to the Recycle Bin?
+en: Move {n} files to the Recycle Bin?
+tr1: Да се премести ли {n} файл в кошчето?
+tr: Да се преместят ли {n} файла в кошчето?
+
+en: At least one file of each group stays where it is.
+tr: Поне един файл от всяка група остава на мястото си.
+
+en: Up to {size} will be free once the Recycle Bin is emptied.
+tr: До {size} ще се освободят, когато кошчето се изпразни.
+
+en: Comparing once more and moving...
+tr: Повторно сравняване и преместване...
+
+en: The operation stopped before the end. The files that are still in the list have not been moved.
+tr: Операцията спря преди края. Файловете, които още са в списъка, не са преместени.
+
+en: The check has stopped because of an internal error. Search again to see which files are still there.
+tr: Проверката спря заради вътрешна грешка. Потърсете отново, за да видите кои файлове са още там.
+
+en1: {n} file has not been moved
+en: {n} files have not been moved
+tr1: {n} файл не е преместен
+tr: {n} файла не са преместени
+
+msg: It has changed since it was compared, or it is gone.
+tr: Променен е, след като беше сравнен, или вече го няма.
+
+msg: The equal file that was to stay is gone, has changed, or is in use.
+tr: Еднаквият файл, който трябваше да остане, липсва, променен е или се използва.
+
+msg: It is in use, or it is the same file as the one that was to stay.
+tr: Използва се или е същият файл като този, който трябваше да остане.
+
+msg: It does not fit into the Recycle Bin, or its drive has none.
+tr: Не се побира в кошчето или устройството няма кошче.
+
+msg: It is gone, but it has not arrived in the Recycle Bin.
+tr: Няма го, но не е пристигнал в кошчето.
+
+msg: It was deleted for good instead of being moved to the Recycle Bin.
+tr: Беше изтрит окончателно, вместо да бъде преместен в кошчето.
+
+en: Continue
+tr: Продължаване
+
+en: Equal files
+tr: Еднакви файлове
+
+en1: {n} equal file of {size}
+en: {n} equal files of {size}
+tr1: {n} еднакъв файл от {size}
+tr: {n} еднакви файла по {size}
+
+en: up to {size} can be freed
+tr: може да се освободят до {size}
+
+en: Nothing can be removed here.
+tr: Тук нищо не може да се премахне.
+
+en: This file carries more than its content, for example tags, comments or further data. The equal files may lack that.
+tr: Този файл носи и нещо освен съдържанието си, например етикети, коментари или други данни. Еднаквите файлове може да ги нямат.
+
+en: Delete {name} in {folder}
+tr: Изтриване на {name} в {folder}
+
+en: This file has several names (hard links). Deleting one of them frees nothing.
+tr: Този файл има няколко имена (твърди връзки). Изтриването на едно от тях не освобождава място.
+
+en: One file of each group always stays.
+tr: По един файл от всяка група винаги остава.
+
+en: Compare folders
+tr: Сравняване на папки
+
+en: Compare
+tr: Сравняване
+
+en: Shows what is different. Nothing is changed before you have seen and confirmed it.
+tr: Показва какви са разликите. Нищо не се променя, преди да сте го видели и потвърдили.
+
+en: Left folder
+tr: Лява папка
+
+en: Right folder
+tr: Дясна папка
+
+en: Open folders for the left side
+tr: Отворени папки за лявата страна
+
+en: Open folders for the right side
+tr: Отворени папки за дясната страна
+
+en: Path of a folder
+tr: Път до папка
+
+en: Swap left and right
+tr: Размяна на лявата и дясната
+
+en: Compare contents
+tr: Сравняване на съдържанието
+
+en: Files of the same size are read completely. That takes longer, but finds what the date does not show.
+tr: Файловете с еднакъв размер се прочитат изцяло. Това отнема повече време, но открива разлики, които датата не показва.
+
+en: Choose both folders first.
+tr: Първо изберете и двете папки.
+
+en: Both are the same folder. Choose two different ones.
+tr: Това е една и съща папка. Изберете две различни.
+
+en: One of these folders is inside the other one. They cannot be compared.
+tr: Едната от тези папки е вътре в другата. Те не могат да се сравнят.
+
+en: The folders could not be compared.
+tr: Папките не можаха да бъдат сравнени.
+
+en: Comparing...
+tr: Сравняване...
+
+en1: {n} item read
+en: {n} items read
+tr1: Прочетен {n} елемент
+tr: Прочетени {n} елемента
+
+en: Contents: {done} of {total}
+tr: Съдържание: {done} от {total}
+
+en: Left:
+tr: Ляво:
+
+en: Right:
+tr: Дясно:
+
+en: Only on the left
+tr: Само отляво
+
+en: Only on the right
+tr: Само отдясно
+
+en: Different
+tr: Различни
+
+en: The same
+tr: Еднакви
+
+en: Not compared
+tr: Несравнени
+
+en: Newer on the left
+tr: По-нов отляво
+
+en: Newer on the right
+tr: По-нов отдясно
+
+en: A file and a folder
+tr: Файл и папка
+
+en: Link, not followed
+tr: Връзка, не се следва
+
+en: Could not be read
+tr: Не можа да се прочете
+
+en: Names too similar
+tr: Твърде сходни имена
+
+en: Something in this folder could not be compared.
+tr: Нещо в тази папка не можа да бъде сравнено.
+
+en: Both folders are empty.
+tr: И двете папки са празни.
+
+en: There are no differences.
+tr: Няма разлики.
+
+en: Nothing to show. Switch on one of the kinds above.
+tr: Няма какво да се покаже. Включете някой от видовете по-горе.
+
+en: {chosen} of {total} ticked. Only ticked rows that are shown are copied.
+tr: Отметнати са {chosen} от {total}. Копират се само отметнатите редове, които се виждат в списъка.
+
+en: Copy to the right
+tr: Копиране надясно
+
+en: Copy to the left
+tr: Копиране наляво
+
+en: Other folders
+tr: Други папки
+
+en: Copy from "{from}" to "{to}"
+tr: Копиране от „{from}“ в „{to}“
+
+en: Only "{folder}" is changed.
+tr: Променя се само „{folder}“.
+
+en1: Also replace {n} file that is newer, or maybe newer
+en: Also replace {n} files that are newer, or maybe newer
+tr1: Замяна и на {n} файл, който е по-нов или може би по-нов
+tr: Замяна и на {n} файла, които са по-нови или може би по-нови
+
+en: Also move to the Recycle Bin what is only in "{folder}" ({n})
+tr: Преместване в кошчето и на това, което е само в „{folder}“ ({n})
+
+en: What is only in "{folder}" stays, because this drive has no Recycle Bin.
+tr: Това, което е само в „{folder}“, остава, защото това устройство няма кошче.
+
+en: What is only in "{folder}" stays, because all of this may be too much for the Recycle Bin.
+tr: Това, което е само в „{folder}“, остава, защото всичко това може да е твърде много за кошчето.
+
+en: This may be too much for the Recycle Bin. Windows may then delete the oldest things in it for good, among them old versions of these files.
+tr: Това може да е твърде много за кошчето. Тогава Windows може да изтрие завинаги най-старите неща в него, сред тях и стари версии на тези файлове.
+
+en1: {n} item is left alone, because it is only in the cloud.
+en: {n} items are left alone, because they are only in the cloud.
+tr1: {n} елемент остава непроменен, защото е само в облака.
+tr: {n} елемента остават непроменени, защото са само в облака.
+
+en: Copy and move to the Recycle Bin
+tr: Копиране и преместване в кошчето
+
+en: Copy and replace
+tr: Копиране и замяна
+
+en: Copy differences to {folder}
+tr: Копиране на разликите в {folder}
+
+en: There is nothing to copy in this direction.
+tr: Няма нищо за копиране в тази посока.
+
+en: Copied:
+tr: Копират се:
+
+en: Replaced:
+tr: Заменят се:
+
+en: Moved to the Recycle Bin:
+tr: Преместват се в кошчето:
+
+en: The old versions of replaced files go to the Recycle Bin.
+tr: Старите версии на заменените файлове отиват в кошчето.
+
+en: This drive has no Recycle Bin. The old versions of replaced files cannot be brought back.
+tr: Това устройство няма кошче. Старите версии на заменените файлове не могат да бъдат върнати.
+
+en: These go to the Recycle Bin
+tr: Това отива в кошчето
+
+en1: {n} item that cannot be compared is left alone.
+en: {n} items that cannot be compared are left alone.
+tr1: {n} елемент, който не може да се сравни, остава непроменен.
+tr: {n} елемента, които не могат да се сравнят, остават непроменени.
+
+en1: {n} folder stays, because something in it could not be compared.
+en: {n} folders stay, because something in them could not be compared.
+tr1: {n} папка остава, защото нещо в нея не можа да бъде сравнено.
+tr: {n} папки остават, защото нещо в тях не можа да бъде сравнено.
+
+en: There may not be enough space: {needed} are needed, {free} are free.
+tr: Мястото може да не стигне: нужни са {needed}, свободни са {free}.
+
+msg: This item has changed since the folders were compared. It was left alone.
+tr: Този елемент се е променил след сравняването на папките. Той е оставен непроменен.
+
+msg: The old item is gone, but it has not arrived in the Recycle Bin.
+tr: Старият елемент вече го няма, но не е пристигнал в кошчето.
+
+msg: The old item could not be put back. It is in the Recycle Bin.
+tr: Старият елемент не можа да бъде върнат на мястото му. Той е в кошчето.
+
+msg: The old version is not in the Recycle Bin any more. So the new one was left where it is, and nothing more was undone.
+tr: Старата версия вече не е в кошчето. Затова новата е оставена на мястото ѝ и нищо повече не е върнато.
+
+msg: The old version is not in the Recycle Bin any more. So the new one was left where it is.
+tr: Старата версия вече не е в кошчето. Затова новата е оставена на мястото ѝ.
+
+msg: One of these folders is inside the other one. So nothing was changed.
+tr: Едната от тези папки е вътре в другата. Затова нищо не е променено.
+
+msg: It is not certain that one of these folders is not inside the other one. So nothing was moved to the Recycle Bin.
+tr: Не е сигурно, че едната от тези папки не е вътре в другата. Затова нищо не е преместено в кошчето.
+
+msg: Nothing can be created in this folder. So nothing was changed.
+tr: В тази папка не може да се създава нищо. Затова нищо не е променено.
+
+msg: There is not enough free space for all files. So nothing was changed.
+tr: Няма достатъчно свободно място за всички файлове. Затова нищо не е променено.
+
+msg: This item is not missing in the other folder any more. It was left alone.
+tr: Този елемент вече не липсва в другата папка. Той е оставен непроменен.
+
+msg: Not everything could be copied. So nothing superfluous was moved to the Recycle Bin.
+tr: Не всичко можа да се копира. Затова нищо излишно не беше преместено в кошчето.
+
 # ---- Buttons ----
 
 en: Cancel
@@ -778,6 +1253,78 @@ en: {n} items found
 tr1: Намерен {n} елемент
 tr: Намерени {n} елемента
 
+en: Saved searches
+tr: Запазени търсения
+
+en: Save this search
+tr: Запазване на това търсене
+
+en: Rename saved search
+tr: Преименуване на запазено търсене
+
+en: Save
+tr: Запазване
+
+en: Remove
+tr: Премахване
+
+en: All drives
+tr: Всички устройства
+
+en1: There is room for {n} saved search. Remove one that you no longer need.
+en: There is room for {n} saved searches. Remove one that you no longer need.
+tr1: Има място за {n} запазено търсене. Премахнете някое, което вече не Ви трябва.
+tr: Има място за {n} запазени търсения. Премахнете някое, което вече не Ви трябва.
+
+# ---- Tags ----
+
+en: Tags
+tr: Етикети
+
+en: Red
+tr: Червен
+
+en: Orange
+tr: Оранжев
+
+en: Yellow
+tr: Жълт
+
+en: Green
+tr: Зелен
+
+en: Blue
+tr: Син
+
+en: Purple
+tr: Лилав
+
+en: Grey
+tr: Сив
+
+en: Rename tag
+tr: Преименуване на етикет
+
+msg: Set or remove tag: {name}
+tr: Поставяне или махане на етикет: {name}
+
+msg: Show everything with tag: {name}
+tr: Показване на всичко с етикет: {name}
+
+en: Everything with this tag, by its colour or name
+tr: Всичко с този етикет, по цвят или име
+
+en1: At most {n} item can have tags.
+en: At most {n} items can have tags.
+tr1: Най-много {n} елемент може да има етикети.
+tr: Най-много {n} елемента могат да имат етикети.
+
+en: The file with your tags was damaged. It has been kept as {path}.
+tr: Файлът с Вашите етикети беше повреден. Запазен е като {path}.
+
+en: The tags could not be saved. This will be tried again. {error}
+tr: Етикетите не можаха да бъдат запазени. Ще бъде направен нов опит. {error}
+
 # ---- Tabs and windows ----
 
 en: Tabs and windows
@@ -886,6 +1433,9 @@ tr: Свързване на мрежово устройство
 
 en: Map network drive...
 tr: Свързване на мрежово устройство...
+
+en: {drive} is not connected any more
+tr: {drive} вече не е свързано
 
 en: Pin
 tr: Закачане
@@ -2065,6 +2615,27 @@ tr: Програмите на Windows не могат да работят с т�
 msg: The item is password-protected
 tr: Елементът е защитен с парола
 
+msg: The archive is password-protected
+tr: Архивът е защитен с парола
+
+msg: The archive is damaged
+tr: Архивът е повреден
+
+msg: The archive is damaged, and the item cannot be reached
+tr: Архивът е повреден и елементът не може да бъде достигнат
+
+msg: The item is damaged
+tr: Елементът е повреден
+
+msg: The item is damaged: its checksum is wrong
+tr: Елементът е повреден: контролната му сума е грешна
+
+msg: Unpacking the archive would need too much memory
+tr: Извличането от архива би изисквало твърде много памет
+
+msg: Skipped: the archive only says that this item is to be deleted
+tr: Пропуснато: архивът само посочва, че този елемент трябва да се изтрие
+
 msg: The compression method is not supported
 tr: Методът на компресиране не се поддържа
 
@@ -2073,6 +2644,9 @@ tr: Това не е валидно име за архив
 
 msg: There is nothing to compress
 tr: Няма нищо за компресиране
+
+msg: The archive was not written correctly and has been removed. Try again.
+tr: Архивът не беше записан правилно и беше премахнат. Опитайте отново.
 
 msg: Skipped: links are not followed
 tr: Пропуснато: връзките не се следват
@@ -2315,6 +2889,37 @@ tr: Нямате право да ги отваряте, затова е възм
 en: Keep a list of all files for fast searches
 tr: Поддържане на списък с всички файлове за бързо търсене
 
+en: Search inside files
+tr: Търсене в съдържанието на файлове
+
+en: Index the contents of these folders
+tr: Индексиране на съдържанието на тези папки
+
+en: Searches for text inside the files of these folders get faster. The index is stored only on this computer. It does not hold the texts, but numbers made from groups of three letters. It lies in your user folder and is not encrypted; encrypted files are left out.
+tr: Търсенето на текст във файловете в тези папки става по-бързо. Индексът се пази само на този компютър. В него няма текстове, а числа, получени от групи от по три букви. Намира се в потребителската ви папка и не е шифрован; шифрованите файлове се пропускат.
+
+en: Add the current folder
+tr: Добавяне на текущата папка
+
+en: Remove {folder} from the list
+tr: Премахване на {folder} от списъка
+
+en: Waiting to be indexed
+tr: Изчаква индексиране
+
+en1: Being indexed: {n} file so far
+en: Being indexed: {n} files so far
+tr1: Индексира се: {n} файл досега
+tr: Индексира се: {n} файла досега
+
+en1: {n} file indexed, {size}
+en: {n} files indexed, {size}
+tr1: {n} индексиран файл, {size}
+tr: {n} индексирани файла, {size}
+
+en: This folder cannot be indexed. It has to be on a drive inside this computer.
+tr: Тази папка не може да се индексира. Тя трябва да е на диск в този компютър.
+
 en: There is already an item with this name.
 tr: Вече има елемент с това име.
 
@@ -2352,8 +2957,8 @@ tr: Първо отворете папка.
 en: Items can't be created here. Open a folder first.
 tr: Тук не могат да се създават елементи. Първо отворете папка.
 
-en: Items inside a .zip can't be changed. Extract them first.
-tr: Елементите в .zip не могат да се променят. Първо ги извлечете.
+en: Items inside an archive can't be changed. Extract them first.
+tr: Елементите в архив не могат да се променят. Първо ги извлечете.
 
 en: A folder can't be copied or moved into itself.
 tr: Папка не може да се копира или премества в самата себе си.
@@ -2367,8 +2972,8 @@ tr: Не може да се отвори копие само за четене �
 en: Opened a read-only copy from {archive}. Extract it to make changes.
 tr: Отворено е копие само за четене от {archive}. Извлечете файла, за да правите промени.
 
-en: Files you saved while looking at something from a .zip are still in a temporary folder. Move them to a safe place.
-tr: Файлове, които сте записали, докато сте разглеждали нещо от .zip, още са във временна папка. Преместете ги на сигурно място.
+en: Files you saved while looking at something from an archive are still in a temporary folder. Move them to a safe place.
+tr: Файлове, които сте записали, докато сте разглеждали нещо от архив, още са във временна папка. Преместете ги на сигурно място.
 
 en: Open folder
 tr: Отваряне на папката
@@ -2620,6 +3225,18 @@ tr: Само Finder може да изпразни кошчето. Отворе�
 msg: Names that begin with a dot are always hidden. Rename the item to show it.
 tr: Имената, които започват с точка, са винаги скрити. Преименувайте елемента, за да се вижда.
 
+msg: The copy was not the same as the original, so it was removed. Try again, and check the drive if this happens more than once.
+tr: Копието не беше същото като оригинала, затова беше премахнато. Опитайте отново и проверете устройството, ако това се повтори.
+
+msg: The copy is not the same as the original and could not be removed. Do not use it.
+tr: Копието не е същото като оригинала и не можа да бъде премахнато. Не го използвайте.
+
+msg: The copy could not be compared with the original.
+tr: Копието не можа да бъде сравнено с оригинала.
+
+msg: The file was changed while it was copied, so the copy could not be compared with it.
+tr: Файлът беше променен, докато се копираше, затова копието не можа да бъде сравнено с него.
+
 # ---- macOS, where some things are not possible yet ----
 
 msg: This is not available on macOS yet.
@@ -2636,3 +3253,98 @@ tr: Прозорецът не може да участва във влачене
 
 msg: This name cannot be handed over.
 tr: Това име не може да бъде предадено.
+
+# ---- "Open with", servers, drives and the Trash on macOS ----
+
+en: Open "{name}" with
+tr: Отваряне на „{name}“ с
+
+en: Looking for programs...
+tr: Търсене на програми...
+
+en: The programs could not be looked up.
+tr: Програмите не можаха да бъдат намерени.
+
+en: No program says that it can open this item. You can choose one from all programs.
+tr: Никоя програма не посочва, че може да отвори този елемент. Може да изберете от всички програми.
+
+en: Default
+tr: По подразбиране
+
+en: {name}, default
+tr: {name}, по подразбиране
+
+en: Show all programs
+tr: Показване на всички програми
+
+en: Connect to server
+tr: Свързване със сървър
+
+en: Connect
+tr: Свързване
+
+en: Address of the server
+tr: Адрес на сървъра
+
+en: The address begins with smb://, afp:// or nfs://, or with https:// for WebDAV. macOS asks for your name and password.
+tr: Адресът започва с smb://, afp:// или nfs://, а за WebDAV – с https://. macOS ще ви попита за име и парола.
+
+en: The address has to begin with smb://, afp://, nfs:// or https://.
+tr: Адресът трябва да започва с smb://, afp://, nfs:// или https://.
+
+en: Leave out the password. macOS asks for it itself when it connects.
+tr: Не въвеждайте паролата тук. macOS сама я иска при свързването.
+
+en: The name of the server is missing or not valid.
+tr: Името на сървъра липсва или е невалидно.
+
+msg: macOS could not open this address.
+tr: macOS не можа да отвори този адрес.
+
+msg: macOS could not connect to the server: {reason}
+tr: macOS не можа да се свърже със сървъра: {reason}
+
+msg: This drive is not connected any more.
+tr: Това устройство вече не е свързано.
+
+msg: This drive is built into the computer. It cannot be ejected.
+tr: Това устройство е вградено в компютъра. То не може да се извади.
+
+msg: This drive is still in use. Close the files and programs that use it, then try again.
+tr: Това устройство все още се използва. Затворете файловете и програмите, които го ползват, и опитайте отново.
+
+msg: macOS could not close this drive. It may still be in use.
+tr: macOS не можа да затвори това устройство. Възможно е все още да се използва.
+
+msg: This drive is closed, but macOS has not let go of the device yet. Wait a little before you unplug it.
+tr: Това устройство е затворено, но macOS още не го е освободила. Изчакайте малко, преди да го изключите.
+
+msg: This drive is closed, but do not unplug it yet: another part of the same device is still open. Eject that as well.
+tr: Това устройство е затворено, но още не го изключвайте: друга част от него все още е отворена. Извадете и нея.
+
+en: Open in the Finder
+tr: Отваряне във Finder
+
+msg: Only the Finder shows what is in the Recycle Bin.
+tr: Само Finder показва какво има в кошчето.
+
+en: Looking at what is in there...
+tr: Преглеждане на съдържанието...
+
+en: The Recycle Bin could not be looked at.
+tr: Кошчето не можа да бъде прегледано.
+
+en: Items deleted on other drives or in iCloud Drive are not included. The Finder shows and empties them as well.
+tr: Елементите, изтрити от други устройства или от iCloud Drive, не са включени. Finder показва и изтрива и тях.
+
+msg: macOS does not let this app look into the Recycle Bin, so only the Finder can empty it. To do it here, give this app Full Disk Access in System Settings, under Privacy & Security.
+tr: macOS не позволява на това приложение да преглежда кошчето, затова само Finder може да го изпразни. За да става и оттук, дайте на приложението пълен достъп до диска в „Системни настройки“, раздел „Поверителност и сигурност“.
+
+msg: Not everything in the Recycle Bin can be looked at, so only the Finder can empty it.
+tr: Не всичко в кошчето може да се прегледа, затова само Finder може да го изпразни.
+
+msg: This item is not in the Recycle Bin. It was left alone.
+tr: Този елемент не е в кошчето. Оставен е непроменен.
+
+msg: This item was put there or changed after the question. It was left alone.
+tr: Този елемент е сложен там или променен след въпроса. Оставен е непроменен.

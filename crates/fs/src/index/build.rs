@@ -3,6 +3,7 @@ use super::file::{Listing, Origin, Page, Writer, encode};
 use super::{Changes, Journal, LISTINGS, MARKS, Snapshot, Store, is_elevated, locate};
 use crate::list::{self, DirBuffer, Ids};
 use crate::walk::{self, Visitor};
+use crate::win::is_win32;
 use fx_core::CancelToken;
 use parking_lot::Mutex;
 use std::fs::File;
@@ -11,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
+use windows::Win32::Foundation::ERROR_JOURNAL_ENTRY_DELETED;
 use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END,
 };
@@ -24,14 +26,15 @@ pub(super) const UNFINISHED_MARKS: &str = "unfinished-changes";
 pub(super) const LOCK: &str = "lock";
 
 /// The thread asks the drive only when nobody else does, and yields the processor.
-pub(super) struct Quiet;
+pub(crate) struct Quiet;
 
 impl Quiet {
     /// `None` if the thread already is quiet, or cannot be.
     pub fn new() -> Option<Self> {
         // SAFETY: the pseudo handle of the current thread is always valid.
         let begun = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
-        begun.is_ok().then_some(Self)
+        // Not `then_some`: what it does not return is dropped, which ends it.
+        begun.is_ok().then(|| Self)
     }
 }
 
@@ -39,6 +42,26 @@ impl Drop for Quiet {
     fn drop(&mut self) {
         // SAFETY: as above.
         let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END) };
+    }
+}
+
+/// A quiet thread is an ordinary one again as long as this exists: while others may have to wait for it.
+pub(crate) struct Loud;
+
+impl Loud {
+    /// `None` if the thread is not quiet.
+    pub fn new() -> Option<Self> {
+        // SAFETY: as above.
+        let ended = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END) };
+        // As above.
+        ended.is_ok().then(|| Self)
+    }
+}
+
+impl Drop for Loud {
+    fn drop(&mut self) {
+        // SAFETY: as above.
+        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
     }
 }
 
@@ -67,11 +90,16 @@ impl Drop for Pause {
     }
 }
 
-struct Reading;
+/// Whether somebody is waiting for us to close what is open.
+pub(crate) fn is_paused() -> bool {
+    PAUSES.load(Ordering::SeqCst) > 0
+}
+
+pub(crate) struct Reading;
 
 impl Reading {
     /// `None` if `stopped` while waiting.
-    fn new(stopped: impl Fn() -> bool) -> Option<Self> {
+    pub fn new(stopped: impl Fn() -> bool) -> Option<Self> {
         loop {
             READING.fetch_add(1, Ordering::SeqCst);
             let reading = Self;
@@ -94,7 +122,7 @@ impl Drop for Reading {
 }
 
 /// 100 ns since 1601.
-pub(super) fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     const TO_1970: Duration = Duration::from_secs(11_644_473_600);
     let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
     ((since.unwrap_or_default() + TO_1970).as_nanos() / 100) as u64
@@ -218,7 +246,7 @@ impl Store {
         let place = locate(root).ok_or(io::ErrorKind::Unsupported)?;
         let base = base.filter(|b| b.index.origin.root == place.id);
         // Before any folder is read.
-        let journal = Journal::open(root)?;
+        let mut journal = Journal::open(root)?;
         let written = now();
         let (origin, mut changes) = match base {
             // What is taken from there is true for that moment, and what is read now is read later.
@@ -234,11 +262,22 @@ impl Store {
             ),
             None => {
                 // Only to find out which files are being written.
-                let mut before = Changes {
-                    next: journal.first,
-                    ..Changes::default()
+                let mut attempts = 0;
+                let before = loop {
+                    let mut before = Changes {
+                        next: journal.first,
+                        ..Changes::default()
+                    };
+                    match before.follow(&journal, journal.id) {
+                        Ok(()) => break before,
+                        // While much is written to the drive, the beginning of the list goes at any moment.
+                        Err(e) if attempts < 10 && is_win32(&e, &[ERROR_JOURNAL_ENTRY_DELETED]) => {
+                            attempts += 1;
+                            journal = Journal::open(root)?;
+                        }
+                        Err(e) => return Err(e),
+                    }
                 };
-                before.follow(&journal, journal.id)?;
                 let origin = Origin {
                     volume: place.volume,
                     root: place.id,

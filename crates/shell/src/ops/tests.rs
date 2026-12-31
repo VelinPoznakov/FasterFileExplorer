@@ -16,7 +16,7 @@ pub(super) fn temp() -> (TempDir, PathBuf) {
     };
     let dir = dir.unwrap();
     let real = dir.path().canonicalize().unwrap();
-    let path = PathBuf::from(real.to_str().unwrap().trim_start_matches(r"\\?\"));
+    let path = crate::util::plain(&real);
     (dir, path)
 }
 

@@ -1,4 +1,5 @@
 //! The directory of an archive in a form that is quick to browse, with a small cache.
+use super::sevenzip::{self, Blocks, TOO_MUCH_MEMORY};
 use super::time;
 use crate::list;
 use crate::text::{self, CodePage};
@@ -21,6 +22,26 @@ use zip::{System, ZipArchive};
 /// Deeper paths do not occur in practice, but could be used to blow up the memory needed.
 pub(super) const MAX_DEPTH: usize = 256;
 
+/// Limits the memory for folders. A directory of a few KB can hold very many paths, each with hundreds of folders of its own;
+/// memory that cannot be had would end the program. The limit is reached by about two million folders.
+pub(super) struct Budget(u64);
+
+impl Default for Budget {
+    fn default() -> Self {
+        Self(1 << 30)
+    }
+}
+
+impl Budget {
+    /// Before a folder is added. False = there are too many.
+    pub fn take(&mut self, path_len: usize) -> bool {
+        // The path is stored twice. The rest is about what the maps and the entry need.
+        let cost = 2 * path_len as u64 + 300;
+        self.0 = self.0.saturating_sub(cost);
+        self.0 > 0
+    }
+}
+
 pub(super) struct Item {
     /// Decoded name. Everything, including the security checks, goes by this and never by the stored bytes.
     pub name: String,
@@ -28,6 +49,8 @@ pub(super) struct Item {
     pub path: String,
     pub is_dir: bool,
     pub is_symlink: bool,
+    /// Only says that something is to be deleted when a backup is restored.
+    pub is_deletion: bool,
     pub encrypted: bool,
     pub size: u64,
     pub modified: u64,
@@ -52,11 +75,18 @@ impl Item {
 /// Of folders about which the archive says nothing.
 pub(super) const NEW_DIR_MODE: u32 = 0o777;
 
+/// Where the content of the items is.
+pub(super) enum Content {
+    Zip(Arc<ZipArchiveMetadata>),
+    SevenZip(Box<Blocks>),
+}
+
 pub(super) struct Index {
-    pub metadata: Arc<ZipArchiveMetadata>,
-    /// Same order and indices as in `metadata`.
+    pub content: Content,
+    /// Same order and indices as in `content`.
     pub items: Vec<Item>,
-    folders: OnceLock<HashMap<String, Vec<Entry>>>,
+    /// `None` = there are too many.
+    folders: OnceLock<Option<HashMap<String, Vec<Entry>>>>,
 }
 
 /// Central directory record: header, and three parts of at most 64 KB.
@@ -75,7 +105,7 @@ static CACHE: Mutex<Vec<(Key, Arc<Index>)>> = Mutex::new(Vec::new());
 
 pub(super) fn open(zip: &Path) -> io::Result<Arc<Index>> {
     let path = list::verbatim(zip);
-    let file = File::open(&path)?;
+    let mut file = File::open(&path)?;
     let meta = file.metadata()?;
     let key = Key {
         path,
@@ -89,7 +119,19 @@ pub(super) fn open(zip: &Path) -> io::Result<Arc<Index>> {
             return Ok(cache[0].1.clone());
         }
     }
-    let index = Arc::new(Index::read(file, key.len, text::oem())?);
+    // The content decides, not the name.
+    let mut start = Vec::new();
+    file.by_ref()
+        .take(sevenzip::SIGNATURE.len() as u64)
+        .read_to_end(&mut start)?;
+    file.rewind()?;
+    let index = if start == sevenzip::SIGNATURE {
+        let (blocks, items) = sevenzip::read(file)?;
+        Index::new(Content::SevenZip(Box::new(blocks)), items)
+    } else {
+        Index::read(file, key.len, text::oem())?
+    };
+    let index = Arc::new(index);
     let mut cache = CACHE.lock();
     cache.retain(|(k, _)| k.path != key.path);
     cache.insert(0, (key, index.clone()));
@@ -136,6 +178,15 @@ pub(super) fn normalize(name: &str, separators: &[char]) -> String {
 }
 
 impl Index {
+    fn new(content: Content, items: Vec<Item>) -> Self {
+        Self {
+            content,
+            items,
+            folders: OnceLock::new(),
+        }
+    }
+
+    /// Of a .zip file.
     pub fn read(file: File, len: u64, page: &CodePage) -> io::Result<Self> {
         let archive = ZipArchive::new(BufReader::with_capacity(256 * 1024, file))?;
         let metadata = archive.metadata();
@@ -173,6 +224,7 @@ impl Index {
                 path: normalize(&name, separators),
                 is_dir,
                 is_symlink,
+                is_deletion: false,
                 encrypted: entry.encrypted(),
                 size: if is_dir { 0 } else { entry.size() },
                 modified: modified
@@ -184,16 +236,14 @@ impl Index {
                 name,
             });
         }
-        Ok(Self {
-            metadata,
-            items,
-            folders: OnceLock::new(),
-        })
+        Ok(Self::new(Content::Zip(metadata), items))
     }
 
     pub fn folder(&self, inner: &str) -> io::Result<Vec<Entry>> {
         let folders = self.folders.get_or_init(|| self.build_folders());
         folders
+            .as_ref()
+            .ok_or_else(|| io::Error::other(TOO_MUCH_MEMORY))?
             .get(&normalize(inner, SEPARATORS))
             .cloned()
             .ok_or_else(|| {
@@ -204,7 +254,7 @@ impl Index {
             })
     }
 
-    fn build_folders(&self) -> HashMap<String, Vec<Entry>> {
+    fn build_folders(&self) -> Option<HashMap<String, Vec<Entry>>> {
         let mut tree = Tree::default();
         tree.folders.insert(String::new(), Vec::new());
         for item in &self.items {
@@ -213,7 +263,7 @@ impl Index {
                 depth += 1;
                 p == ".."
             });
-            if item.path.is_empty() || unsafe_path || depth > MAX_DEPTH {
+            if item.path.is_empty() || item.is_deletion || unsafe_path || depth > MAX_DEPTH {
                 continue;
             }
             let (parent, leaf) = split(&item.path);
@@ -228,18 +278,18 @@ impl Index {
                 entry.reparse_tag = REPARSE_TAG_SYMLINK;
             }
             if item.is_dir {
-                tree.ensure(&item.path);
+                tree.ensure(&item.path)?;
                 if let Some(slot) = tree.slot(&item.path) {
                     *slot = entry;
                 }
             } else {
-                tree.ensure(parent);
+                tree.ensure(parent)?;
                 if let Some(siblings) = tree.folders.get_mut(parent) {
                     siblings.push(entry);
                 }
             }
         }
-        tree.folders
+        Some(tree.folders)
     }
 }
 
@@ -248,11 +298,12 @@ struct Tree {
     folders: HashMap<String, Vec<Entry>>,
     /// Where the entry of a folder is within its parent.
     position: HashMap<String, usize>,
+    budget: Budget,
 }
 
 impl Tree {
-    /// Add the folder and its missing parents. The root must exist.
-    fn ensure(&mut self, path: &str) {
+    /// Add the folder and its missing parents. The root must exist. `None` = there are too many folders.
+    fn ensure(&mut self, path: &str) -> Option<()> {
         let mut missing = Vec::new();
         let mut at = path;
         while !self.folders.contains_key(at) {
@@ -260,6 +311,9 @@ impl Tree {
             at = split(at).0;
         }
         for folder in missing.into_iter().rev() {
+            if !self.budget.take(folder.len()) {
+                return None;
+            }
             let (parent, leaf) = split(folder);
             if let Some(siblings) = self.folders.get_mut(parent) {
                 self.position.insert(folder.to_owned(), siblings.len());
@@ -267,6 +321,7 @@ impl Tree {
             }
             self.folders.insert(folder.to_owned(), Vec::new());
         }
+        Some(())
     }
 
     fn slot(&mut self, path: &str) -> Option<&mut Entry> {

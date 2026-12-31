@@ -5,7 +5,8 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 pub use system::file_url;
-pub(crate) use system::{identity, storage_key};
+pub use system::identity;
+pub(crate) use system::storage_key;
 
 /// What paths look like: with drives and shares on Windows, with a single root elsewhere.
 #[cfg_attr(windows, path = "location/windows.rs")]
@@ -20,7 +21,7 @@ pub enum Location {
     RecycleBin,
     Network,
     Folder(PathBuf),
-    /// Inside a .zip: `inner` uses '/' separators, "" is the archive root.
+    /// Inside a .zip or .7z file: `inner` uses '/' separators, "" is the archive root.
     Archive {
         zip: PathBuf,
         inner: String,
@@ -183,18 +184,14 @@ impl Location {
         }
     }
 
-    /// Turn a path that leads into a .zip *file* (`C:\x.zip`, `C:\x.zip\inner`) into the matching `Archive`.
-    /// `is_file` is only asked about path prefixes ending in ".zip". May touch the disk: call it on a worker.
+    /// Turn a path that leads into an archive *file* (`C:\x.zip`, `C:\x.zip\inner`) into the matching `Archive`.
+    /// `is_file` is only asked about path prefixes that look like one. May touch the disk: call it on a worker.
     pub fn resolve_archive(self, is_file: &dyn Fn(&Path) -> bool) -> Self {
         let Self::Folder(path) = &self else {
             return self;
         };
         for zip in path.ancestors() {
-            if zip
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
-                && is_file(zip)
-            {
+            if is_archive(zip) && is_file(zip) {
                 let inner = path.strip_prefix(zip).unwrap_or(Path::new(""));
                 let inner: Vec<_> = inner.iter().map(OsStr::to_string_lossy).collect();
                 return Self::Archive {
@@ -211,6 +208,13 @@ impl Location {
     }
 }
 
+/// Whether a file of this name is an archive that is looked into like a folder. More kinds are known as archives, but only
+/// these can be read.
+pub fn is_archive(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| ["zip", "7z"].iter().any(|a| e.eq_ignore_ascii_case(a)))
+}
+
 /// Case-insensitive Windows path equality ignoring a trailing separator (roots keep theirs).
 pub fn same_path(a: &Path, b: &Path) -> bool {
     a.as_os_str() == b.as_os_str() || identity(a) == identity(b)
@@ -219,6 +223,11 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
 /// True when `child` is `ancestor` itself or lies below it (case-insensitive, component-wise).
 pub fn is_same_or_inside(child: &Path, ancestor: &Path) -> bool {
     identity(child).starts_with(&identity(ancestor))
+}
+
+/// Equal for names that cannot both be in one folder, except where a drive tells upper and lower case apart.
+pub fn name_identity(name: &OsStr) -> Vec<u8> {
+    system::name_identity(name)
 }
 
 /// Folds the valid parts of a name and keeps invalid bytes, so distinct broken names stay distinct.
@@ -658,6 +667,19 @@ mod tests {
         assert_eq!(
             folder(r"C:\y.zip\a").resolve_archive(&is_file),
             folder(r"C:\y.zip\a")
+        );
+        assert_eq!(
+            folder(r"C:\x\P.7Z\a").resolve_archive(&|p| p == Path::new(r"C:\x\P.7Z")),
+            Location::Archive {
+                zip: r"C:\x\P.7Z".into(),
+                inner: "a".into(),
+            }
+        );
+        assert!(is_archive(Path::new("a.b.zip")) && is_archive(Path::new("a.7z")));
+        assert!(
+            !["zip", "7z", "a.rar", "a.7z.001", "a.zipx"]
+                .iter()
+                .any(|n| is_archive(Path::new(n)))
         );
         assert_eq!(Location::Home.resolve_archive(&is_file), Location::Home);
     }

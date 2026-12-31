@@ -11,6 +11,7 @@ use crate::{Action, chrome};
 use eframe::egui;
 use fx_core::entry::ATTR_HIDDEN;
 use fx_core::i18n::{tr, tr_msg, trf, trn};
+use fx_core::location::is_archive;
 use fx_core::ops::{OpRecord, OpRequest};
 use fx_core::rename::unique_name;
 use fx_core::settings::Settings;
@@ -61,7 +62,12 @@ pub fn handle(ctx: &egui::Context, app: &mut App, action: Action) -> Option<Acti
         Action::OpenSelection => open_selection(ctx, app),
         Action::OpenPath(path) => open_path(app, id, path),
         Action::OpenSelectionNewTab => open_in_tabs(app),
-        Action::OpenWith => with_one(app, launch::open_with),
+        Action::OpenWith if cfg!(windows) => with_one(app, launch::open_with),
+        Action::OpenWith => {
+            if let Some(path) = the_one(app) {
+                chrome::show_open_with(app, path);
+            }
+        }
         Action::RunAsAdmin => with_one(app, launch::run_as_admin),
         Action::OpenTerminal => open_terminal(app),
         Action::Properties => properties(app),
@@ -106,6 +112,7 @@ pub fn handle(ctx: &egui::Context, app: &mut App, action: Action) -> Option<Acti
             let then: ops::Finish = Box::new(|app, outcome| {
                 if outcome.errors.is_empty() && !outcome.aborted {
                     app.undo.bin_emptied(tr("Empty Recycle Bin").into());
+                    app.tags.bin_emptied();
                 }
             });
             let inner = OpInner {
@@ -245,11 +252,6 @@ fn contents(pane: &Pane, e: &Entry) -> Option<Location> {
     input::folder_location(pane, e).filter(|_| !started)
 }
 
-fn is_zip(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
-}
-
 /// Folders are shown in the pane, archives browsed, everything else goes to its program.
 fn open_path(app: &mut App, pane: u64, path: PathBuf) {
     let open = app.panes.engine.open.clone();
@@ -267,7 +269,7 @@ fn open_path(app: &mut App, pane: u64, path: PathBuf) {
         if is_server(&path) || dir(&path) {
             return go(Location::Folder(path));
         }
-        if is_zip(&path) {
+        if is_archive(&path) {
             return go(Location::Archive {
                 zip: path,
                 inner: String::new(),
@@ -286,7 +288,7 @@ fn open_path(app: &mut App, pane: u64, path: PathBuf) {
     });
 }
 
-/// Programs can't read inside a .zip: open a temporary copy. Changes to it would never get back into the archive, so it is
+/// Programs can't read inside an archive: open a temporary copy. Changes to it would never get back into the archive, so it is
 /// read-only, and the user is told.
 fn open_from_archive(app: &mut App, zip: PathBuf, item: String) {
     background(app, move || {
@@ -372,7 +374,7 @@ fn open_in_tabs(app: &mut App) {
         .filter_map(|&i| {
             let e = pane.entries.get(i as usize)?;
             let zip = || {
-                let path = pane.path_of(i).filter(|p| is_zip(p))?;
+                let path = pane.path_of(i).filter(|p| is_archive(p))?;
                 (pane.location().folder().is_some()).then_some(Location::Archive {
                     zip: path,
                     inner: String::new(),
@@ -406,11 +408,18 @@ fn one_path(app: &App) -> Option<PathBuf> {
     app.pane().path_of(i)
 }
 
+/// The same, and says so if there are several.
+fn the_one(app: &mut App) -> Option<PathBuf> {
+    let path = one_path(app);
+    if path.is_none() && !app.pane().selection.is_empty() {
+        app.push(toast(tr("Select a single item in a folder to do this.")));
+    }
+    path
+}
+
 fn with_one(app: &mut App, call: fn(&Path) -> Result<(), String>) {
-    match one_path(app) {
-        Some(path) => try_in_background(app, move || call(&path)),
-        None if app.pane().selection.is_empty() => {}
-        None => app.push(toast(tr("Select a single item in a folder to do this."))),
+    if let Some(path) = the_one(app) {
+        try_in_background(app, move || call(&path));
     }
 }
 
@@ -502,7 +511,7 @@ fn ordinary_selection(app: &mut App) -> Vec<PathBuf> {
         Location::Search { .. } => app.pane().selected_paths(),
         Location::Archive { .. } if !app.pane().selection.is_empty() => {
             app.push(toast(tr(
-                "Items inside a .zip can't be changed. Extract them first.",
+                "Items inside an archive can't be changed. Extract them first.",
             )));
             Vec::new()
         }
@@ -801,7 +810,7 @@ fn extract_all(app: &mut App) {
             .pane()
             .selected_paths()
             .into_iter()
-            .filter(|p| is_zip(p))
+            .filter(|p| is_archive(p))
             .map(|p| (p, None))
             .collect(),
         _ => Vec::new(),
@@ -940,6 +949,7 @@ fn uses_selection(action: &Action) -> bool {
             | Action::ExtractAll
             | Action::RestoreSelection
             | Action::ToggleHiddenAttribute
+            | Action::ToggleTag(_)
             | Action::InvertSelection
     )
 }
@@ -1089,6 +1099,9 @@ impl PanesState {
         let from = match pane.location() {
             Location::Folder(dir) => dir.clone(),
             Location::Archive { zip, .. } => zip.clone(),
+            Location::Search {
+                root: Some(dir), ..
+            } => dir.clone(),
             _ => return,
         };
         pane.load = LoadState::Loading;

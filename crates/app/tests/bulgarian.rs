@@ -5,6 +5,7 @@ use eframe::egui::accesskit::Role;
 use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, Rect, Vec2, epaint, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
+use fx_app::action::ToolKind;
 use fx_app::state::{LoadState, RunningOp};
 use fx_app::{Action, App};
 use fx_core::Location;
@@ -486,6 +487,16 @@ fn dialogs() {
         ] {
             let mut ui = open(settings(), Some(dir.path()), size);
             push(&mut ui, action);
+            settle(&mut ui);
+            check(&ui, &format!("{what} {name}"));
+        }
+        for (what, folder) in [("map", Some(dir.path())), ("map of a drive", None)] {
+            let mut ui = open(settings(), folder, size);
+            push(&mut ui, Action::ShowTool(ToolKind::DriveMap));
+            wait(&mut ui, "sizes", |ui| {
+                ui.query_by_label_contains("Събиране").is_none()
+                    && ui.query_by_label_contains("досега").is_none()
+            });
             settle(&mut ui);
             check(&ui, &format!("{what} {name}"));
         }

@@ -2,12 +2,13 @@
 //! The UI thread only ever swaps finished results in.
 use super::merge;
 use super::pool;
+use super::tagged;
 use super::util::Watched;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use fx_core::format::now_filetime;
 use fx_core::i18n::{tr_msg, trf};
 use fx_core::ops::Wake;
-use fx_core::query::Query;
+use fx_core::tags::Tags;
 use fx_core::view::{ViewModel, ViewSpec, build_view};
 use fx_core::{CancelToken, Entry, Location};
 use fx_fs::search::SearchOptions;
@@ -42,7 +43,7 @@ pub enum FailKind {
 pub struct Failure {
     pub kind: FailKind,
     pub text: String,
-    /// The path leads into a .zip: show this instead.
+    /// The path leads into an archive: show this instead.
     pub redirect: Option<Location>,
 }
 
@@ -302,12 +303,14 @@ enum Stage {
 }
 
 /// What a search has to say about itself.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Found {
     /// There are more results.
     pub truncated: bool,
     /// So many folders could not be read.
     pub unread: u64,
+    /// Items with tags that do not exist any more.
+    pub gone: Vec<PathBuf>,
 }
 
 pub struct Request {
@@ -316,6 +319,7 @@ pub struct Request {
     pub watch: Option<Sender<WatchEvent>>,
     /// Set if nobody can look at results yet.
     pub late: Option<LateWake>,
+    pub tags: Arc<Tags>,
 }
 
 /// Wakes a user interface that does not exist yet when the work begins.
@@ -357,7 +361,7 @@ impl LateWake {
     }
 }
 
-pub fn start(req: Request, wake: Wake) -> Load {
+pub fn start(mut req: Request, wake: Wake) -> Load {
     let (tx, rx) = unbounded();
     let cancel = CancelToken::new();
     let scanned = Arc::new(AtomicU64::new(0));
@@ -368,7 +372,7 @@ pub fn start(req: Request, wake: Wake) -> Load {
         scanned: scanned.clone(),
     };
     pool::run(move || {
-        if let (Some(events), Location::Folder(dir)) = (req.watch, &req.loc) {
+        if let (Some(events), Location::Folder(dir)) = (req.watch.take(), &req.loc) {
             // Watch before listing, so that nothing that changes in between is missed.
             let _ = tx.send(Msg::Watching(watch(dir, events, wake.clone())));
         }
@@ -384,7 +388,16 @@ pub fn start(req: Request, wake: Wake) -> Load {
             interval: Duration::from_millis(80),
         };
         if let Location::Search { root, query } = &req.loc {
-            let found = search(root.as_deref(), query, &req.spec, &cancel, &scanned, &mut c);
+            // A drive that is not connected is no "nothing found".
+            let missing = root.as_ref().filter(|dir| !is_server(dir)).and_then(|dir| {
+                let e = fx_fs::list::stat(dir).err()?;
+                Some(Failure::from_io(dir, &e))
+            });
+            if let Some(failure) = missing {
+                c.finish(Err(failure), Found::default());
+                return;
+            }
+            let found = search(root.as_deref(), query, &req, &cancel, &scanned, &mut c);
             c.finish(Ok(()), found);
         } else {
             let result = list(&req.loc, &cancel, &mut |batch| c.add(batch));
@@ -397,11 +410,22 @@ pub fn start(req: Request, wake: Wake) -> Load {
 fn search(
     root: Option<&Path>,
     query: &str,
-    spec: &ViewSpec,
+    Request { spec, tags, .. }: &Request,
     cancel: &CancelToken,
     scanned: &AtomicU64,
     c: &mut Collector,
 ) -> Found {
+    let query = tags.parse_query(query, now_filetime(), system::utc_offset_secs());
+    if query.is_empty() {
+        return Found::default();
+    }
+    if !query.tags.is_empty() {
+        let gone = tagged::find(root, &query, tags, cancel, scanned, &mut |b| c.add(b));
+        return Found {
+            gone,
+            ..Default::default()
+        };
+    }
     let roots = match root {
         Some(r) => vec![r.to_path_buf()],
         None => {
@@ -413,10 +437,7 @@ fn search(
                 .collect()
         }
     };
-    let query = Query::parse(query, now_filetime(), system::utc_offset_secs());
-    if query.is_empty() {
-        return Found::default();
-    }
+    let excluded = !query.without_tags.is_empty() && !tags.is_empty();
     let opts = SearchOptions {
         include_hidden: spec.show_hidden,
         include_system: spec.show_system,
@@ -427,7 +448,11 @@ fn search(
         let worker = s.spawn(|| {
             // `tx` must be dropped when the search ends, or the loop below would never finish.
             let tx = tx;
-            fx_fs::search::search(&roots, &query, opts, cancel, scanned, &|batch| {
+            fx_fs::search::search(&roots, &query, opts, cancel, scanned, &|mut batch| {
+                if excluded {
+                    let none = Path::new("");
+                    batch.retain(|e| query.matches_tags(tags.of(&e.path(none))));
+                }
                 let _ = tx.send(batch);
             })
         });
@@ -442,6 +467,7 @@ fn search(
         Found {
             truncated: stats.truncated,
             unread: stats.inaccessible_dirs,
+            gone: Vec::new(),
         }
     })
 }
@@ -467,6 +493,8 @@ pub struct Pending {
     /// Search results: (old path, new path) of items that were renamed, moved or deleted (old == new).
     pub paths: Vec<(PathBuf, PathBuf)>,
     pub watch: Option<Sender<WatchEvent>>,
+    /// The tags have changed, and the results of this search depend on them.
+    pub tags: Option<Arc<Tags>>,
 }
 
 impl Pending {
@@ -474,6 +502,7 @@ impl Pending {
         self.view
             || self.relist
             || self.watch.is_some()
+            || self.tags.is_some()
             || !self.touched.is_empty()
             || !self.paths.is_empty()
     }
@@ -486,6 +515,8 @@ pub struct Update {
     pub spec: ViewSpec,
     pub fail: Option<Failure>,
     pub watcher: Option<Watched>,
+    /// Items with tags that do not exist any more.
+    pub gone: Vec<PathBuf>,
 }
 
 pub struct Job {
@@ -539,7 +570,15 @@ pub fn start_job(
             }
             _ => None,
         };
-        let merged = if todo.relist {
+        let mut gone = Vec::new();
+        let merged = if let (Some(tags), Location::Search { root, query }) = (&todo.tags, &loc) {
+            let query = tags.parse_query(query, now_filetime(), system::utc_offset_secs());
+            let (scanned, mut all) = (AtomicU64::new(0), Vec::new());
+            gone = tagged::find(root.as_deref(), &query, tags, &cancel, &scanned, &mut |b| {
+                all.extend(b)
+            });
+            merge::results(&base, all)
+        } else if todo.relist {
             let mut all = Vec::new();
             match list(&loc, &cancel, &mut |b| all.extend(b)) {
                 Ok(()) if !cancel.is_cancelled() => merge::all(&base, all),
@@ -555,7 +594,7 @@ pub fn start_job(
             let changes = todo
                 .paths
                 .into_iter()
-                .map(|(old, new)| (old, stat_result(&new)));
+                .map(|(old, new)| (old, stat_result(&new).ok()));
             merge::paths(&base, changes.collect())
         } else {
             None
@@ -569,6 +608,7 @@ pub fn start_job(
                 spec,
                 fail,
                 watcher,
+                gone,
             });
         }
         wake();
@@ -620,10 +660,10 @@ fn named(mut stat: impl FnMut() -> io::Result<Entry>) -> io::Result<Entry> {
 }
 
 /// Entry of a search result at its (new) place, with `parent` set.
-fn stat_result(path: &Path) -> Option<Entry> {
-    let mut e = named(|| fx_fs::list::stat(path)).ok()?;
+pub fn stat_result(path: &Path) -> io::Result<Entry> {
+    let mut e = named(|| fx_fs::list::stat(path))?;
     e.parent = path.parent().map(Arc::from);
-    Some(e)
+    Ok(e)
 }
 
 /// Like `Path::join`, but never lets the leaf name replace the folder.

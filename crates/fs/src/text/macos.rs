@@ -2,6 +2,7 @@ use crate::mac;
 use std::sync::OnceLock;
 
 pub(crate) struct CodePage {
+    id: u32,
     encoding: Option<u32>,
     /// First bytes of two-byte characters.
     lead: [bool; 256],
@@ -60,6 +61,7 @@ impl CodePage {
             _ => false,
         });
         let mut page = Self {
+            id,
             encoding,
             lead,
             single: None,
@@ -70,6 +72,10 @@ impl CodePage {
             })));
         }
         page
+    }
+
+    pub fn id(&self) -> u32 {
+        self.id
     }
 
     /// Length of `bytes` without a two-byte character cut off at the end.

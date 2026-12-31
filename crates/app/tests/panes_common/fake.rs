@@ -206,7 +206,42 @@ fn run(request: OpRequest, bin: &Path, out: &mut OpOutcome) {
             }
         }
         OpRequest::Batch(steps) => steps.into_iter().for_each(|s| run(s, bin, out)),
-        OpRequest::EmptyRecycleBin | OpRequest::Compress { .. } | OpRequest::Extract { .. } => {
+        OpRequest::RecycleCopies(groups) => {
+            let copies = groups.into_iter().flat_map(|g| g.remove);
+            let delete = OpRequest::Delete {
+                paths: copies.map(|f| f.path).collect(),
+                permanent: false,
+            };
+            run(delete, bin, out);
+        }
+        OpRequest::Sync(plan) => {
+            for folder in plan.folders {
+                fs::create_dir_all(folder).unwrap();
+            }
+            let recycle = |path| OpRequest::Delete {
+                paths: vec![path],
+                permanent: false,
+            };
+            let copy = |sources, dest_dir| OpRequest::Copy {
+                sources,
+                dest_dir,
+                keep_both: false,
+            };
+            for (folder, sources) in plan.copies {
+                run(copy(sources, folder), bin, out);
+            }
+            for file in plan.replace {
+                run(recycle(file.target.path), bin, out);
+                run(copy(vec![file.source.path], file.dest_dir), bin, out);
+            }
+            for surplus in plan.recycle {
+                run(recycle(surplus.path), bin, out);
+            }
+        }
+        OpRequest::EmptyRecycleBin
+        | OpRequest::EmptyTrash { .. }
+        | OpRequest::Compress { .. }
+        | OpRequest::Extract { .. } => {
             note(Path::new(""), Err(io::ErrorKind::Unsupported.into()));
         }
     }

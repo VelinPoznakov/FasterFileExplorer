@@ -24,7 +24,7 @@ Order: the errors found while 0.3 was reviewed, then speed. Nothing with a known
 
 ## Later
 
-macOS: emptying the Trash, ejecting drives, "Open with", connecting to servers, the menu of the system for files, links in zip files, updates by
-itself. An index there would need another source of changes (FSEvents).
+macOS: the menu of the system for files, links in zip files, updates by itself, emptying the Trash of other drives and of iCloud. An index
+there would need another source of changes (FSEvents).
 
 Code signing (Microsoft Store, SignPath Foundation): set aside by the owner on 2026-12-29 and again on 2026-12-30.

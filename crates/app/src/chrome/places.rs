@@ -270,9 +270,17 @@ impl Places {
 
     /// The drive a folder lives on.
     pub fn drive_of(&self, path: &std::path::Path) -> Option<&Drive> {
+        let around = |d: &&Drive| fx_core::location::is_same_or_inside(path, &d.root);
+        // On macOS, all others lie in the folders of the first one.
         self.drives
             .iter()
-            .find(|d| fx_core::location::is_same_or_inside(path, &d.root))
+            .filter(around)
+            .max_by_key(|d| d.root.as_os_str().len())
+    }
+
+    /// Whether emptying the Recycle Bin can be offered. macOS does not tell in advance what is in it.
+    pub fn bin_may_be_full(&self) -> bool {
+        !cfg!(windows) || self.bin.0 > 0
     }
 }
 
@@ -360,6 +368,28 @@ mod tests {
     use super::*;
     use fx_shell::places::DriveKind;
 
+    /// The volumes of a Mac are folders of the first one.
+    #[cfg(not(windows))]
+    #[test]
+    fn the_innermost_drive() {
+        let drive = |root: &str, ejectable| Drive {
+            root: root.into(),
+            name: root.into(),
+            kind: DriveKind::Fixed,
+            file_system: String::new(),
+            total: 1,
+            free: 0,
+            ejectable,
+        };
+        let places = Places {
+            drives: vec![drive("/", false), drive("/Volumes/Stick", true)],
+            ..Places::default()
+        };
+        let of = |path: &str| places.drive_of(path.as_ref()).unwrap().ejectable;
+        assert!(of("/Volumes/Stick/folder") && of("/Volumes/Stick"));
+        assert!(!of("/Users") && !of("/Volumes") && !of("/Volumes/Stick 2"));
+    }
+
     #[test]
     fn silent_local_disks_keep_their_facts() {
         let drive = |root: &str, kind, total| Drive {
@@ -369,6 +399,7 @@ mod tests {
             file_system: String::new(),
             total,
             free: 0,
+            ejectable: false,
         };
         let (fixed, usb) = (DriveKind::Fixed, DriveKind::Removable);
         let old = [drive("C:\\", fixed, 9), drive("E:\\", usb, 9)];

@@ -69,7 +69,7 @@ pub(super) fn has_name(path: &Path) -> bool {
 }
 
 /// Components of a path, folded so that equal vectors mean the same path to Windows.
-pub(crate) fn identity(path: &Path) -> Vec<Vec<u8>> {
+pub fn identity(path: &Path) -> Vec<Vec<u8>> {
     let Some(abs) = Absolute::of(path) else {
         return path.components().map(|c| os_key(c.as_os_str())).collect();
     };
@@ -82,6 +82,8 @@ pub(crate) fn identity(path: &Path) -> Vec<Vec<u8>> {
     key.extend(abs.comps.iter().map(|c| os_key(c)));
     key
 }
+
+pub(super) use super::os_key as name_identity;
 
 /// Lower-cased text form of a path, without trailing separator: the key for per-folder settings.
 pub(crate) fn storage_key(path: &Path) -> String {

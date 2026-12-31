@@ -34,6 +34,7 @@ fn trash(engine: &Engine, item: &Selected) -> Result<(), Trouble> {
     if !dir.stat(&item.name)?.is_same_item(&item.facts, lasting) {
         return Err(super::disk::CHANGED.into());
     }
+    engine.shared.expected.allows(Some(&item.path))?;
     let (result, physical) = ask_system(&item.folder.real.join(&item.name), item.facts.is_dir());
     let gone = matches!(dir.look(&item.name), Ok(None));
     match physical.filter(|p| gone && std::fs::symlink_metadata(p).is_ok()) {

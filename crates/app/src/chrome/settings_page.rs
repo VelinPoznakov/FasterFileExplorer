@@ -96,6 +96,14 @@ pub(super) fn show(ui: &mut Ui, app: &mut App, t: &Theme, fresh: bool) -> After 
                 &mut s.confirm_recycle,
                 tr("Ask before moving items to the Recycle Bin"),
             );
+            if cfg!(windows) {
+                widgets::check(
+                    ui,
+                    t,
+                    &mut s.check_copies,
+                    tr("Compare every copy with the original (takes longer)"),
+                );
+            }
             widgets::section(ui, t, tr("Views"));
             ui.horizontal_wrapped(|ui| {
                 ui.label(tr("Views remembered for single folders:"));
@@ -116,6 +124,7 @@ pub(super) fn show(ui: &mut Ui, app: &mut App, t: &Theme, fresh: bool) -> After 
                 app.settings.folder_view_order.clear();
             }
             // Each of these belongs to its own module.
+            super::content_folders::settings_section(ui, app, t);
             super::updates::settings_section(ui, app, t);
             if cfg!(windows) {
                 super::explorer_entry::settings_section(ui, app, t);

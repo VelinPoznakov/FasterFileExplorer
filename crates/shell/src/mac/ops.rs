@@ -4,25 +4,42 @@
 //! The rules behind all of it: nothing is replaced that the user has not agreed to lose, and only as it was when they were
 //! asked. An original is deleted only if its copy is complete and certain to be on the disk. In doubt, both stay.
 pub(super) mod attributes;
+#[path = "../ops/copies.rs"]
+mod copies;
 mod copying;
 mod disk;
+mod emptying;
 mod exact;
 mod guard;
 mod names;
 mod removing;
 mod shared;
+#[path = "../ops/sync.rs"]
+mod sync;
 mod transfer;
 mod trash;
 mod tree;
 
 #[cfg(test)]
+#[path = "../ops/copies_tests.rs"]
+mod copies_tests;
+#[cfg(test)]
+mod emptying_tests;
+#[cfg(test)]
 mod model_tests;
 #[cfg(test)]
 mod safety_tests;
 #[cfg(test)]
+#[path = "../ops/sync_tests.rs"]
+mod sync_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod volume_tests;
+
+pub use crate::types::Trash;
+pub use emptying::list_trash;
+pub(super) use trash::is_in_trash;
 
 use crossbeam_channel::bounded;
 use disk::{Dir, Facts, How, LOCKED, NOT_FOUND, Trouble};
@@ -49,6 +66,12 @@ use transfer::{Mode, Taken};
 const INTO_ITSELF: &str = "The destination folder is inside the folder being copied or moved.";
 const WHOLE_DRIVE: &str = "A whole drive cannot be deleted or moved.";
 
+/// Whether the drive with this folder becomes slow when several large files are read at the same time. The one in the
+/// computer never does; others may be of any kind.
+pub fn is_slow_in_parallel(folder: &Path) -> bool {
+    folder.starts_with("/Volumes")
+}
+
 /// Runs a file operation on its own thread. Name collisions are put to the UI through `OpControl::ask`, all at once and
 /// before anything is changed. Supports every request except Compress and Extract (reports an error for those). Batch steps
 /// run in order on the same thread and share one handle.
@@ -73,6 +96,12 @@ struct Knobs {
     /// deleted or moved: should the refusal fail, it would happen.
     #[cfg(test)]
     vital: Option<PathBuf>,
+    /// The folder with the Trash that may be emptied. Without it, no test can empty any.
+    #[cfg(test)]
+    home: Option<PathBuf>,
+    /// Stands for the Trash.
+    #[cfg(test)]
+    bin: Option<PathBuf>,
 }
 
 /// Called at the moments below with the name of the item. An error number makes the step fail.
@@ -236,7 +265,10 @@ impl Engine {
             }
             OpRequest::Restore { items } => self.restore(&items),
             OpRequest::MoveExact { pairs } => self.move_exact(&pairs),
-            // The system keeps the Trash from programs, so nobody could say what would be lost.
+            OpRequest::EmptyTrash { items, seen } => emptying::run(self, &items, &seen),
+            OpRequest::Sync(plan) => self.sync(*plan),
+            OpRequest::RecycleCopies(groups) => self.recycle_copies(&groups),
+            // Nobody has said what would be lost.
             OpRequest::EmptyRecycleBin => self.shared.error(
                 Path::new(""),
                 "Only the Finder can empty the Recycle Bin. Open it there.",
@@ -245,14 +277,7 @@ impl Engine {
                 let text = "Archives are not handled by this engine.";
                 self.shared.error(&zip, text);
             }
-            OpRequest::Batch(steps) => {
-                for step in steps {
-                    if self.shared.cancelled() {
-                        break;
-                    }
-                    self.run(step);
-                }
-            }
+            OpRequest::Batch(steps) => self.run_batch(steps),
         }
     }
 
@@ -631,7 +656,21 @@ impl Engine {
         !self.knobs.other_volume && item.facts.device == dest.facts.device
     }
 
+    /// What cannot go to the Trash stays: the system deletes nothing for good.
+    fn recycle(&self, paths: &[PathBuf]) {
+        self.delete(paths, false);
+    }
+
     fn delete(&self, paths: &[PathBuf], permanent: bool) {
+        #[cfg(test)]
+        if let Some(bin) = self.knobs.bin.as_ref().filter(|_| !permanent) {
+            // Each of the two has other things happen to its items.
+            return if self.shared.expected.is_set() {
+                copies_tests::recycle(&self.shared, paths, bin)
+            } else {
+                sync_tests::recycle(&self.shared, paths, bin)
+            };
+        }
         let mut items = self.select(paths, true, WHOLE_DRIVE);
         items.retain(|item| match self.refusal(item) {
             Some(refusal) => {
@@ -641,7 +680,7 @@ impl Engine {
             None => true,
         });
         if permanent {
-            removing::run(self, items);
+            removing::run(self, items, None);
         } else {
             trash::run(self, items);
         }

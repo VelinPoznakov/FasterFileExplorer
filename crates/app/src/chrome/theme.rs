@@ -2,7 +2,9 @@
 use eframe::egui::{
     self, Color32, CornerRadius, FontId, Id, Margin, Shadow, Stroke, TextStyle, vec2,
 };
+use fx_core::kind::FileKind;
 use fx_core::settings::{Settings, ThemeChoice};
+use fx_core::tags::Tag;
 
 /// Colours and metrics used by both sides.
 #[derive(Clone, Copy, Debug)]
@@ -153,6 +155,20 @@ impl Theme {
         }
     }
 
+    /// Bright enough on dark and dark enough on light backgrounds to be told apart.
+    pub fn tag(&self, tag: Tag) -> Color32 {
+        let (on_dark, on_light) = match tag {
+            Tag::Red => (0xff6259, 0xe5383b),
+            Tag::Orange => (0xffa033, 0xf07d00),
+            Tag::Yellow => (0xffd84d, 0xe0ac00),
+            Tag::Green => (0x4fd169, 0x2ba84a),
+            Tag::Blue => (0x4f9dff, 0x1f7ae0),
+            Tag::Purple => (0xc77dff, 0x9b51d0),
+            Tag::Grey => (0xa3adb5, 0x808a92),
+        };
+        rgb(if self.dark { on_dark } else { on_light })
+    }
+
     pub fn new(settings: &Settings, system: SystemLook) -> Self {
         let dark = match settings.theme {
             ThemeChoice::System => system.dark,
@@ -191,6 +207,27 @@ impl Theme {
     /// The track behind a progress or usage bar.
     pub fn track(&self) -> Color32 {
         self.accent_text.gamma_multiply(0.22)
+    }
+
+    /// Block that stands for a file of this kind, for `text` on it.
+    pub fn block(&self, kind: FileKind) -> Color32 {
+        let (dark, light) = match kind {
+            FileKind::Image => (0x2a7148, 0x7ccb98),
+            FileKind::Video => (0x7349a8, 0xb99fe8),
+            FileKind::Audio => (0xa03f6c, 0xec9cc0),
+            FileKind::Document => (0x1d69ab, 0x8dbdf0),
+            FileKind::Archive => (0x8a5a10, 0xecc06a),
+            FileKind::Code => (0x126d6f, 0x77cfcd),
+            FileKind::Executable => (0xa44833, 0xf09e86),
+            _ => (0x4d6072, 0xb4c4d1),
+        };
+        rgb(if self.dark { dark } else { light })
+    }
+
+    /// Block that stands for a folder; each one stands out from the one it is in.
+    pub fn folder_block(&self, depth: u8) -> Color32 {
+        let strength = 0.08 * f32::from(depth.min(2));
+        mix(self.field, self.text_faint, strength)
     }
 
     /// Dims the window behind a dialog.
@@ -388,6 +425,8 @@ mod tests {
                 pairs.push(("text", t.text, on_name, tint(on)));
                 pairs.push(("text_dim", t.text_dim, on_name, tint(on)));
             }
+            pairs.extend(FileKind::ALL.map(|k| ("text", t.text, k.label(), t.block(k))));
+            pairs.extend([0, 1, 2].map(|d| ("text", t.text, "folder", t.folder_block(d))));
             for (ink_name, ink, on_name, on) in pairs {
                 let c = contrast(ink, on);
                 assert!(c >= 4.5, "{name}: {ink_name} on {on_name} is only {c:.2}");

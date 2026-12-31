@@ -243,6 +243,7 @@ impl App {
     /// shown when it is back.
     pub fn frame_unseen(&mut self, ctx: &egui::Context) {
         panes::pump_operations(ctx, self);
+        chrome::pump_tags(ctx, self);
         chrome::taskbar::pump(self);
         #[cfg(target_os = "macos")]
         native::set_busy(chrome::is_working(self));

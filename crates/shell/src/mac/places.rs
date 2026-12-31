@@ -2,7 +2,10 @@ use super::NOT_YET;
 pub use crate::types::{Drive, DriveKind, Place};
 use fx_core::Entry;
 use objc2::rc::autoreleasepool;
-use objc2_foundation::{NSFileManager, NSString};
+use objc2_foundation::{
+    NSFileManager, NSNumber, NSString, NSURL, NSURLResourceKey, NSURLVolumeIsEjectableKey,
+    NSURLVolumeIsInternalKey, NSURLVolumeIsRemovableKey,
+};
 use std::ffi::{CStr, OsStr};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::os::unix::ffi::OsStrExt;
@@ -13,7 +16,7 @@ fn home() -> Option<PathBuf> {
 }
 
 /// The name that the Finder shows, in the language of the user.
-fn display_name(path: &Path) -> String {
+pub(super) fn display_name(path: &Path) -> String {
     match path.to_str() {
         Some(text) => autoreleasepool(|_| {
             let name = NSFileManager::defaultManager().displayNameAtPath(&NSString::from_str(text));
@@ -36,6 +39,42 @@ pub fn known_folders() -> Vec<Place> {
     let home = home();
     let paths = home.iter().flat_map(|h| NAMES.map(|n| h.join(n)));
     paths.filter(|p| p.is_dir()).map(place).collect()
+}
+
+/// Folders of the system and of programs, which need every file in them. Also those with the same names on the volume of
+/// `folder`: a second system, or programs installed there. Some may not exist.
+pub fn system_folders(folder: &Path) -> Vec<PathBuf> {
+    const FOLDERS: [&str; 12] = [
+        "/Applications",
+        "/Library",
+        "/Network",
+        "/System",
+        "/bin",
+        "/cores",
+        "/dev",
+        "/nix",
+        "/opt",
+        "/private",
+        "/sbin",
+        "/usr",
+    ];
+    let home = home();
+    let user = home
+        .iter()
+        .flat_map(|h| ["Library", "Applications"].map(|n| h.join(n)));
+    let mut all: Vec<PathBuf> = FOLDERS.iter().map(PathBuf::from).chain(user).collect();
+    if let Ok(below) = folder.strip_prefix("/Volumes")
+        && let Some(name) = below.iter().next()
+    {
+        let volume = Path::new("/Volumes").join(name);
+        all.extend(FOLDERS.iter().map(|f| volume.join(&f[1..])));
+    }
+    all
+}
+
+/// The path without links and short names, or the same one if it cannot be found out. WORKER.
+pub fn real_path(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.into())
 }
 
 fn place(path: PathBuf) -> Place {
@@ -74,6 +113,13 @@ pub fn explorer_pins() -> Vec<Place> {
 
 /// Mounted volumes as the system knows them, without asking a server that may be gone.
 fn mounts() -> Vec<libc::statfs> {
+    let mut list = all_mounts();
+    list.retain(|m| m.f_flags & libc::MNT_DONTBROWSE as u32 == 0);
+    list
+}
+
+/// Also those that the Finder does not show.
+pub(super) fn all_mounts() -> Vec<libc::statfs> {
     let get = |list: *mut libc::statfs, room: usize| {
         let bytes = (room * size_of::<libc::statfs>()) as libc::c_int;
         // SAFETY: `list` has room for that many bytes; if it is null, the call only counts.
@@ -86,13 +132,73 @@ fn mounts() -> Vec<libc::statfs> {
     let count = get(list.as_mut_ptr(), room).min(room);
     // SAFETY: the system has filled that many.
     unsafe { list.set_len(count) };
-    list.retain(|m: &libc::statfs| m.f_flags & libc::MNT_DONTBROWSE as u32 == 0);
     list
 }
 
 fn text(field: &[libc::c_char]) -> &OsStr {
     // SAFETY: the system ends these names with a zero inside of the field.
     OsStr::from_bytes(unsafe { CStr::from_ptr(field.as_ptr()) }.to_bytes())
+}
+
+/// The volume that is mounted exactly there.
+pub(super) fn mount(root: &Path) -> Option<libc::statfs> {
+    all_mounts()
+        .into_iter()
+        .find(|m| text(&m.f_mntonname) == root.as_os_str())
+}
+
+/// The folder in which it is shown.
+pub(super) fn mounted_at(m: &libc::statfs) -> &Path {
+    Path::new(text(&m.f_mntonname))
+}
+
+/// The device or server that it comes from.
+pub(super) fn source(m: &libc::statfs) -> String {
+    text(&m.f_mntfromname).to_string_lossy().into_owned()
+}
+
+/// Whether the user can take it off. Never a volume of the system, some of which are disk images, nor one on a disk inside
+/// of the computer.
+pub(super) fn is_ejectable(m: &libc::statfs) -> bool {
+    let root = Path::new(text(&m.f_mntonname));
+    if root == Path::new("/")
+        || root.starts_with("/System")
+        || m.f_flags & libc::MNT_ROOTFS as u32 != 0
+    {
+        return false;
+    }
+    match kind(&text(&m.f_fstypename).to_string_lossy(), m.f_flags) {
+        DriveKind::Network | DriveKind::Optical => return true,
+        _ => {}
+    }
+    autoreleasepool(|_| {
+        let Some(url) = NSURL::from_directory_path(root) else {
+            return false;
+        };
+        // SAFETY: constants of the system.
+        let [internal, removable, ejectable] = unsafe {
+            [
+                NSURLVolumeIsInternalKey,
+                NSURLVolumeIsRemovableKey,
+                NSURLVolumeIsEjectableKey,
+            ]
+        }
+        .map(|key| flag(&url, key));
+        comes_off(internal, removable, ejectable)
+    })
+}
+
+/// `None`: the system does not know.
+fn flag(url: &NSURL, key: &NSURLResourceKey) -> Option<bool> {
+    let mut value = None;
+    // SAFETY: the values of the keys used here are numbers, which is checked.
+    unsafe { url.getResourceValue_forKey_error(&mut value, key) }.ok()?;
+    Some(value?.downcast::<NSNumber>().ok()?.boolValue())
+}
+
+/// Cards and sticks can be in a reader inside of the computer. Hard disks outside are neither removable nor ejectable.
+fn comes_off(internal: Option<bool>, removable: Option<bool>, ejectable: Option<bool>) -> bool {
+    removable == Some(true) || ejectable == Some(true) || internal == Some(false)
 }
 
 /// The volumes that the Finder shows as well.
@@ -108,6 +214,7 @@ pub fn drives() -> Vec<Drive> {
             file_system,
             total: size(m.f_blocks),
             free: size(m.f_bavail),
+            ejectable: is_ejectable(m),
         }
     };
     let mut all: Vec<Drive> = mounts().iter().map(drive).collect();
@@ -148,7 +255,7 @@ pub fn server_shares(_: &Path) -> Result<Vec<Place>, String> {
 }
 
 pub fn recycle_bin() -> Result<Vec<Entry>, String> {
-    Err(NOT_YET.into())
+    Err("Only the Finder shows what is in the Recycle Bin.".into())
 }
 
 pub fn recycle_bin_info() -> (u64, u64) {
@@ -164,6 +271,7 @@ mod tests {
         let all = drives();
         let main = all.iter().find(|d| d.root == Path::new("/")).unwrap();
         assert_eq!(main.kind, DriveKind::Fixed);
+        assert!(!main.ejectable, "never the volume of the system");
         assert!(main.free > 0 && main.free < main.total);
         assert!(!main.name.is_empty() && main.name != "/", "{}", main.name);
         assert!(
@@ -174,11 +282,44 @@ mod tests {
     }
 
     #[test]
+    fn what_can_be_taken_off() {
+        let (yes, no) = (Some(true), Some(false));
+        assert!(!comes_off(yes, no, no), "a built-in disk");
+        assert!(!comes_off(None, None, None), "nobody knows");
+        assert!(!comes_off(yes, None, None));
+        assert!(comes_off(no, no, no), "a hard disk outside");
+        assert!(comes_off(yes, yes, yes), "a card in the reader");
+        assert!(comes_off(None, None, yes), "a disk image");
+        // Whatever the Finder does not show of the system.
+        let own = all_mounts();
+        let own = own
+            .iter()
+            .filter(|m| text(&m.f_mntonname).as_bytes().starts_with(b"/System/"));
+        for m in own {
+            assert!(!is_ejectable(m), "{:?}", text(&m.f_mntonname));
+        }
+    }
+
+    #[test]
     fn folders_of_the_user() {
         let all = known_folders();
         assert!(all.iter().all(|p| p.path.is_dir() && !p.name.is_empty()));
         assert!(all.iter().any(|p| p.path.ends_with("Documents")));
         assert!(cloud_folders().iter().all(|p| p.path.is_dir()));
+    }
+
+    #[test]
+    fn folders_of_a_second_system() {
+        let all = system_folders(Path::new("/Volumes/Old disk/some/folder"));
+        for folder in [
+            "/System",
+            "/Volumes/Old disk/System",
+            "/Volumes/Old disk/Library",
+        ] {
+            assert!(all.contains(&folder.into()), "{all:?}");
+        }
+        let all = system_folders(Path::new("/some/folder"));
+        assert!(all.iter().all(|f| !f.starts_with("/Volumes")));
     }
 
     #[test]

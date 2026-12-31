@@ -1,41 +1,41 @@
 Faster File Explorer is a native desktop file manager for Windows 11 and macOS, written in Rust.
 
-**Windows:** versions 0.2 and 0.3 update themselves to this one. New here? Download `FasterFileExplorer.exe` and run it. There is nothing to install. It is not code-signed, so Windows may show a warning first. Version 0.1 cannot update itself: please replace the old .exe by hand, your settings stay.
+**Windows:** versions 0.2 to 0.4 update themselves to this one. New here? Download `FasterFileExplorer.exe` and run it. There is nothing to install. It is not code-signed, so Windows may show a warning first. Version 0.1 cannot update itself: please replace the old .exe by hand, your settings stay.
 
 **Mac:** download `FasterFileExplorer-macos.zip`, open it and move the app to your Applications folder. Please read "On a Mac" below before you start it.
 
-## Faster
-- **Searching a whole drive takes less than a second on Windows.** On our test PC, a search through a drive with a million visible files and folders took about 0.1 seconds instead of 5 to 7
-- **Folder sizes are there at once.** Adding up a folder with 1.5 million files took about 0.1 seconds instead of 6 to 8
-- For this the app keeps a list of the names, sizes and dates of all files on the drives inside your PC. It is made in the background after the first start, which takes a minute or two, needs about 100 MB for a million files, stays on your PC and is checked against Windows' own list of changes at every search. If very much has changed while the app was closed, it is made anew. Until it is ready, searches are as fast as before. You can switch it off and delete it in the settings
-- Small previews of photos from cameras and phones need only the beginning of each file, which helps most on USB sticks and network drives
-
-## Safer
-- If another program changes a file while it is being put into a zip file, the app now says so on Windows too, instead of storing a mixture
-- If the app crashes while it unzips, no incomplete small files are left behind (Windows, on NTFS drives)
-- Files that you cut while an earlier cut is still being pasted are no longer forgotten
-
 ## New
-- Searches say how many folders could not be read because you have no permission
-- A complete list of the libraries and fonts in the app, with their licenses
+- **What takes up the space:** a map of a folder or a whole drive that shows the largest folders and files. 200,000 files took 0.4 seconds
+- **Find duplicate files:** files with the same content, wherever they are and whatever they are called. One copy always stays, and right before the others go to the Recycle Bin they are compared with it once more
+- **Compare two folders** and bring one up to date with the other. You see everything that would happen before it does, and you can undo it
+- **7z archives** open like folders, and you can take out what you need. Archives with a password and those that use the rare "Deflate64" method cannot be read, and the app cannot create .7z files
+- **Coloured tags** for files and folders, and **saved searches** in the sidebar
+- **Faster search inside files**, if you want it: choose folders in the settings under "Search inside files", and the app remembers which files cannot contain a text. Rare words were found 4.5 times as fast in our test, very common ones hardly faster. Off by default
+- If you want to be extra careful, the app can compare every copy with its original (Windows, in the settings)
+
+## Faster (Windows, compared with version 0.4 on our test PC)
+- Copying or permanently deleting a single small file takes less than half the time
+- Copying 200 photos (1 GB) takes about a quarter less time
+- Permanently deleting 6,000 small files: 0.43 seconds instead of 0.58
+- Zipping one file of 500 MB: 0.9 seconds instead of 8.5. Zipping 20,000 small files: 1.3 seconds instead of 1.8
 
 ## On a Mac
-The app copies, moves, renames and deletes files, puts them into the Trash, undoes that, searches, opens and creates zip files, and works with the Finder through the clipboard and by dragging. It runs on macOS 14 or newer, with Apple and Intel processors.
+New: emptying the Trash, ejecting drives, "Open with" and connecting to servers. The app runs on macOS 14 or newer, with Apple and Intel processors.
 
 - **It has been tested by programs on GitHub's Macs only, not yet by people in everyday use.** Please try it with files of which you have a backup
 - **macOS blocks it at the first start,** because it is not registered with Apple. If you want to run it anyway: try to open it once, then go to System Settings > Privacy & Security, scroll down and click "Open Anyway"
 - It does not update itself. New versions have to be downloaded by hand
 - The list of all files for fast searches is not available there yet
 - Zip files made by the app leave out links between files and say so. Do not use them to pack Mac apps, which often contain such links
-- Not tried on a real Mac yet: files that are only in iCloud, network drives, and pulling out a USB stick during a move
+- Not tried on a real Mac yet: files that are only in iCloud, servers, and pulling out a USB stick during a move
 - If the app or the Mac crashes during a move to another drive, a file named `~remove-….tmp` can be left. It is an original whose complete copy has already arrived
-- Not possible yet: emptying the Trash, ejecting drives, "Open with" and connecting to servers. Please use the Finder for these
 
 ## Please note
 This is a beta. Keep backups of important files.
-- Not tested yet: a second hard disk, network drives, files kept online only, administrator prompts, and a real power failure
-- If the computer itself crashes while copying or unzipping, a new file under 1 MB can be left incomplete. The original and existing files are not affected
-- Fast searches work on built-in drives with NTFS, the usual format of Windows. USB sticks and network drives are read as before
+- Tested over a network share of the test PC itself, but not with a real server or NAS. Files moved within a network share keep the permissions of their old folder
+- Not tested yet: comparing folders with a USB stick, a second hard disk, files kept online only, administrator prompts, and a real power failure
+- If the computer itself crashes while copying or unzipping, or right after it, a new file can be left incomplete or damaged. The original and existing files are not affected
+- Fast searches of a whole drive work on built-in drives with NTFS, the usual format of Windows. USB sticks and network drives are read as before
 - Deleting many files to the Recycle Bin is not faster than in File Explorer, as that still works through Windows
 
 No account, no tracking. MIT licensed.

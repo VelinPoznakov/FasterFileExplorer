@@ -6,12 +6,15 @@ use super::widgets::{
     segments_width,
 };
 use crate::Action;
+use crate::action::ToolKind;
 use crate::state::{App, LoadState};
 use eframe::egui::{self, Ui};
 use fx_core::Location;
 use fx_core::i18n::{msg, tr, trf};
+use fx_core::location::is_archive;
 use fx_core::settings::{SidePane, ThemeChoice};
 use fx_core::view::{Column, GroupBy, ViewMode};
+use std::path::Path;
 
 /// What can be done right now with the active pane and its selection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -31,7 +34,7 @@ pub struct Can {
     /// Recycle Bin.
     pub bin: bool,
     pub archive: bool,
-    /// Selected zips, or items inside an archive.
+    /// Selected archives, or items inside an archive.
     pub extract: bool,
     /// Letter of the removable drive the pane is on.
     pub eject: bool,
@@ -44,12 +47,12 @@ pub fn can(app: &App) -> Can {
     let any = items > 0;
     let on_disk = matches!(loc, Location::Folder(_) | Location::Search { .. });
     let archive = matches!(loc, Location::Archive { .. });
-    let zips = any
+    let archives = any
         && on_disk
         && pane.selection.iter().all(|i| {
             pane.entries
                 .get(i as usize)
-                .is_some_and(|e| !e.is_dir() && e.ext().eq_ignore_ascii_case("zip"))
+                .is_some_and(|e| !e.is_dir() && is_archive(Path::new(&*e.name)))
         });
     // Nothing can be put into a folder that could not be opened.
     let folder = matches!(loc, Location::Folder(_)) && !matches!(pane.load, LoadState::Failed(_));
@@ -67,18 +70,14 @@ pub fn can(app: &App) -> Can {
         delete: any && (on_disk || bin),
         bin,
         archive,
-        extract: zips || archive,
+        extract: archives || archive,
         eject: loc.folder().is_some_and(|p| ejectable(app, p)),
     }
 }
 
-/// Not possible on macOS yet.
 pub fn ejectable(app: &App, path: &std::path::Path) -> bool {
-    use fx_shell::places::DriveKind::{Optical, Removable};
-    app.chrome
-        .places
-        .drive_of(path)
-        .is_some_and(|d| cfg!(windows) && matches!(d.kind, Removable | Optical))
+    let drive = app.chrome.places.drive_of(path);
+    drive.is_some_and(|d| d.ejectable)
 }
 
 /// One button of the command row; appears in the More menu when there is no room for it.
@@ -185,7 +184,7 @@ fn blocks(app: &App, c: Can) -> Vec<Block> {
             Icon::Delete,
             tr("Empty Recycle Bin"),
             "",
-            full,
+            full || app.chrome.places.bin_may_be_full(),
             Action::ConfirmEmptyRecycleBin,
         )));
     } else {
@@ -204,6 +203,15 @@ fn blocks(app: &App, c: Can) -> Vec<Block> {
         item(Icon::Undo, tr("Undo"), "Ctrl+Z", undo, Action::Undo),
         item(Icon::Redo, tr("Redo"), "Ctrl+Y", redo, Action::Redo),
     ]));
+    if matches!(app.pane().location(), Location::Search { .. }) {
+        v.push(Block::Text(item(
+            Icon::Search,
+            tr("Save this search"),
+            "",
+            true,
+            Action::SaveSearch,
+        )));
+    }
     if c.extract {
         let label = if c.archive && c.items > 0 {
             tr("Extract selected")
@@ -490,6 +498,18 @@ fn more(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, rest: Vec<Block>, size: f
             Action::OpenTerminal,
         );
         menu_separator(ui, t);
+        for (icon, text, kind) in [
+            (
+                Icon::Drive,
+                tr("What takes up the space"),
+                ToolKind::DriveMap,
+            ),
+            (Icon::Copy, tr("Find duplicate files"), ToolKind::Duplicates),
+            (Icon::DualPane, tr("Compare folders"), ToolKind::Compare),
+        ] {
+            item(ui, icon, text, "", true, Action::ShowTool(kind));
+        }
+        menu_separator(ui, t);
         item(
             ui,
             Icon::NewWindow,
@@ -498,16 +518,14 @@ fn more(ui: &mut Ui, app: &mut App, t: &Theme, c: Can, rest: Vec<Block>, size: f
             true,
             Action::NewWindow,
         );
-        if cfg!(windows) {
-            item(
-                ui,
-                Icon::MapDrive,
-                tr("Map network drive"),
-                "",
-                true,
-                Action::MapNetworkDrive,
-            );
-        }
+        item(
+            ui,
+            Icon::MapDrive,
+            tr("Map network drive"),
+            "",
+            true,
+            Action::MapNetworkDrive,
+        );
         item(
             ui,
             Icon::Search,

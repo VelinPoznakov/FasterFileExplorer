@@ -16,18 +16,52 @@ const PIECE: u64 = 1 << 20;
 #[cfg(test)]
 pub static COMPARED: parking_lot::Mutex<Vec<PathBuf>> = parking_lot::Mutex::new(Vec::new());
 
-/// Whether `copy` has all the contents of `original`. What has been compared is added to the progress. The caller sees to it that nobody writes to the original.
-pub fn has_contents_of(copy: &Path, original: &Path, crew: &Crew) -> Result<bool, Trouble> {
+/// What is to happen to copies in this folder, or to their originals, before they are compared.
+#[cfg(test)]
+pub type Spoiling = fn(copy: &Path, original: &Path);
+#[cfg(test)]
+pub static SPOILING: parking_lot::Mutex<Vec<(PathBuf, Spoiling)>> =
+    parking_lot::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub fn spoil(copy: &Path, original: &Path) {
+    let plain = crate::util::plain(copy);
+    let all = SPOILING.lock().clone();
+    for (_, how) in all.iter().filter(|(dir, _)| plain.starts_with(dir)) {
+        how(copy, original);
+    }
+}
+
+/// What could not be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Original,
+    Copy,
+}
+
+/// Whether `copy` has all the contents of `original`. The caller sees to it that nobody writes to the original.
+/// `streams`: also those besides the main one. What has been compared is added to the progress and to `counted`.
+pub fn has_contents_of(
+    copy: &Path,
+    original: &Path,
+    streams: bool,
+    crew: &Crew,
+    counted: &mut u64,
+) -> Result<bool, (Side, Trouble)> {
     #[cfg(test)]
     COMPARED.lock().push(crate::util::plain(original));
-    let mut streams = vec!["".into()];
-    streams.extend(disk::named_streams(original)?);
-    for stream in streams {
+    let of_original = |e: std::io::Error| (Side::Original, e.into());
+    let mut names = vec!["".into()];
+    if streams {
+        names.extend(disk::named_streams(original).map_err(|e| (Side::Original, e))?);
+    }
+    for stream in names {
         let there = match open(copy, &stream) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            other => other?,
+            other => other.map_err(|e| (Side::Copy, e.into()))?,
         };
-        if !are_equal(open(original, &stream)?, there, crew)? {
+        let here = open(original, &stream).map_err(of_original)?;
+        if !are_equal(here, there, crew, counted)? {
             return Ok(false);
         }
     }
@@ -43,9 +77,16 @@ fn open(path: &Path, stream: &OsStr) -> std::io::Result<File> {
         .open(PathBuf::from(name))
 }
 
-fn are_equal(a: File, b: File, crew: &Crew) -> Result<bool, Trouble> {
-    let len = a.metadata()?.len();
-    if b.metadata()?.len() != len {
+fn are_equal(
+    original: File,
+    copy: File,
+    crew: &Crew,
+    counted: &mut u64,
+) -> Result<bool, (Side, Trouble)> {
+    let of_original = |e: std::io::Error| (Side::Original, e.into());
+    let of_copy = |e: std::io::Error| (Side::Copy, e.into());
+    let len = original.metadata().map_err(of_original)?.len();
+    if copy.metadata().map_err(of_copy)?.len() != len {
         return Ok(false);
     }
     // One more than there is, so that the end shows.
@@ -53,13 +94,14 @@ fn are_equal(a: File, b: File, crew: &Crew) -> Result<bool, Trouble> {
     let (mut left, mut right) = (vec![0; size], vec![0; size]);
     loop {
         if !crew.go_on() {
-            return Err(Trouble::Cancelled);
+            return Err((Side::Copy, Trouble::Cancelled));
         }
-        let n = fill(&a, &mut left)?;
-        if fill(&b, &mut right)? != n || left[..n] != right[..n] {
+        let n = fill(&original, &mut left).map_err(of_original)?;
+        if fill(&copy, &mut right).map_err(of_copy)? != n || left[..n] != right[..n] {
             return Ok(false);
         }
         crew.add(n as u64);
+        *counted += n as u64;
         if n < size {
             return Ok(true);
         }
@@ -93,7 +135,7 @@ mod tests {
         let shared = Shared::new(Arc::default(), Arc::default(), quiet());
         let crew = Crew::new(&shared, 0, false);
         let (a, b) = (d.join("a"), d.join("b"));
-        let is_copy = || has_contents_of(&b, &a, &crew);
+        let is_copy = || has_contents_of(&b, &a, true, &crew, &mut 0);
         let piece = PIECE as usize;
         for len in [0, 1, piece - 1, piece, piece + 1, 2 * piece + 5] {
             let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
@@ -113,7 +155,7 @@ mod tests {
         }
         crew.stop.store(1, std::sync::atomic::Ordering::Relaxed);
         std::fs::write(&b, std::fs::read(&a).unwrap()).unwrap();
-        assert_eq!(is_copy(), Err(Trouble::Cancelled));
+        assert_eq!(is_copy(), Err((Side::Copy, Trouble::Cancelled)));
         std::fs::remove_file(&b).unwrap();
         assert_eq!(is_copy(), Ok(false));
     }

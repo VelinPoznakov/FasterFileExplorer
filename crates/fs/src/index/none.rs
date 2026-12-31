@@ -23,6 +23,9 @@ impl Known {
     pub fn below(roots: &[PathBuf]) -> (Self, Vec<Option<At>>) {
         (Self, vec![None; roots.len()])
     }
+    pub fn numbered(roots: &[PathBuf]) -> (Self, Vec<Option<At>>) {
+        Self::below(roots)
+    }
     pub fn child(&self, _of: Option<At>, _item: &RawEntry) -> Option<At> {
         None
     }

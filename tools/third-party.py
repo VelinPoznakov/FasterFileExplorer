@@ -32,6 +32,7 @@ MARKS = [
     ("CC0-1.0", "CC0 1.0 Universal"),
     ("Unlicense", "This is free and unencumbered software released into the public domain"),
     ("Zlib", "This software is provided 'as-is', without any express or implied warranty"),
+    ("bzip2-1.0.6", "and the following disclaimer. 2. The origin of this software must not be misrepresented"),
     ("BSD-3-Clause", "may be used to endorse or promote products derived"),
     ("BSD-2-Clause", "Redistributions in binary form must reproduce the above copyright"),
     ("ISC", "Permission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby granted, provided"),

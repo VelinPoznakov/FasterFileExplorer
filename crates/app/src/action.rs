@@ -1,6 +1,7 @@
 use fx_core::Location;
 use fx_core::ops::{OpOutcome, OpRequest};
-use fx_core::settings::{SidePane, ThemeChoice};
+use fx_core::settings::{SavedSearch, SidePane, ThemeChoice};
+use fx_core::tags::Tag;
 use fx_core::view::{Column, GroupBy, ViewMode};
 use fx_shell::drag::DropAction;
 use std::path::PathBuf;
@@ -20,7 +21,7 @@ pub enum Action {
     HistoryJump(isize),
     Up,
     Refresh,
-    /// Enter / double click: folders navigate, files open, zips browse.
+    /// Enter / double click: folders navigate, files open, archives browse.
     OpenSelection,
     OpenPath(PathBuf),
     OpenSelectionNewTab,
@@ -64,7 +65,7 @@ pub enum Action {
     Rename,
     /// Default .zip name derived from the selection.
     CompressToZip,
-    /// Extract the selected zips into a sub-folder each / the items selected inside an archive.
+    /// Extract the selected archives into a sub-folder each / the items selected inside an archive.
     ExtractAll,
     RestoreSelection,
     RestoreAll,
@@ -132,6 +133,7 @@ pub enum Action {
     ShowSettings,
     ShowShortcuts,
     ShowBulkRename,
+    ShowTool(ToolKind),
     ConfirmDelete {
         paths: Vec<PathBuf>,
         permanent: bool,
@@ -167,6 +169,17 @@ pub enum Action {
         extended: bool,
     },
     TogglePin(PathBuf),
+    /// Asks for a name and keeps the search on display in the sidebar.
+    SaveSearch,
+    /// Asks for the new name.
+    RenameSavedSearch(SavedSearch),
+    RemoveSavedSearch(SavedSearch),
+    /// Give the selected items this tag, or take it away if all have it.
+    ToggleTag(Tag),
+    /// Asks for the new name.
+    RenameTag(Tag),
+    /// There is nothing at these places any more.
+    ForgetTags(Vec<PathBuf>),
     SetSidePane(SidePane),
     ToggleSidebar,
     SetTheme(ThemeChoice),
@@ -183,4 +196,15 @@ pub enum Action {
         text: String,
         error: bool,
     },
+}
+
+/// Dialogs that work on whole folders (`chrome::tools`). They start with the folder of the active pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolKind {
+    /// What takes up the space, as a picture.
+    DriveMap,
+    /// Files with the same content.
+    Duplicates,
+    /// Differences between two folders, and making them equal.
+    Compare,
 }

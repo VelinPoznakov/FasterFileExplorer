@@ -12,7 +12,7 @@ use crate::{Action, panes};
 use eframe::egui::{self, Id, Key, Modal, Modifiers, Response, Ui, ViewportCommand, vec2};
 use fx_core::format;
 use fx_core::i18n::{msg, tr, tr_msg, trf, trn};
-use fx_core::ops::OpError;
+use fx_core::ops::{OpError, OpOutcome};
 use fx_core::text::LINE_END;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -36,6 +36,7 @@ pub enum Dialog {
     },
     EmptyBin,
     Bulk(Box<BulkRename>),
+    Tool(Box<dyn super::tools::Tool>),
     Settings,
     Shortcuts,
     About,
@@ -62,8 +63,8 @@ struct Open {
 #[derive(Default)]
 pub struct Dialogs {
     open: Option<Open>,
-    /// Put aside by the question whether to close the window.
-    below: Option<Open>,
+    /// Put aside by questions, latest last: whether to close the window, whether to delete something found by a tool.
+    below: Vec<Open>,
     count: u64,
     /// The user agreed to close although operations are running.
     pub close_confirmed: bool,
@@ -89,7 +90,11 @@ impl Dialogs {
             {
                 return;
             }
-            self.below = self.open.take();
+            self.below.extend(self.open.take());
+        } else if matches!(dialog, Dialog::Delete { .. }) {
+            // The tool goes on afterwards, with everything it has found.
+            let is_tool = |o: &mut Open| matches!(o.dialog, Dialog::Tool(_));
+            self.below.extend(self.open.take_if(is_tool));
         }
         self.count += 1;
         self.open = Some(Open {
@@ -97,6 +102,14 @@ impl Dialogs {
             id: Id::unique(("chrome-dialog", self.count)),
             fresh: true,
         });
+    }
+    /// Tell the tools about it, on screen or put aside.
+    pub fn op_finished(&mut self, outcome: &OpOutcome) {
+        for open in self.below.iter_mut().chain(&mut self.open) {
+            if let Dialog::Tool(tool) = &mut open.dialog {
+                tool.op_finished(outcome);
+            }
+        }
     }
     /// Show the errors, unless another dialog is open. Returns whether they are shown.
     pub fn open_errors(&mut self, title: &str, errors: &[OpError]) -> bool {
@@ -121,6 +134,7 @@ pub fn show(ui: &Ui, app: &mut App) {
     let screen = ctx.content_rect().size();
     let wanted = match &open.dialog {
         Dialog::Bulk(_) => 720.0,
+        Dialog::Tool(tool) => tool.width(),
         Dialog::Shortcuts => 640.0,
         Dialog::Settings => 520.0,
         Dialog::Errors { .. } => 560.0,
@@ -153,6 +167,7 @@ pub fn show(ui: &Ui, app: &mut App) {
                 } => undo_changed(ui, app, &t, fresh, label, *redo, changed),
                 Dialog::EmptyBin => empty_bin(ui, app, &t, fresh),
                 Dialog::Bulk(bulk) => close_if(bulk.show(ui, app, &t, fresh)),
+                Dialog::Tool(tool) => close_if(tool.show(ui, app, &t, fresh)),
                 Dialog::Settings => super::settings_page::show(ui, app, &t, fresh),
                 Dialog::Shortcuts => shortcuts(ui, &t, fresh),
                 Dialog::About => about(ui, app, &t, fresh),
@@ -170,8 +185,8 @@ pub fn show(ui: &Ui, app: &mut App) {
         if let (true, Dialog::Conflicts(c)) = (escape, &open.dialog) {
             c.cancel();
         }
-        if let Some(mut below) = app.chrome.dialogs.below.take()
-            && !app.chrome.dialogs.is_open()
+        if !app.chrome.dialogs.is_open()
+            && let Some(mut below) = app.chrome.dialogs.below.pop()
         {
             // Its default button gets the focus again.
             below.fresh = true;

@@ -488,20 +488,24 @@ pub fn row(
             if !st.renaming {
                 let color = st.ink(&v.theme, v.theme.text);
                 let mark = f.mark(name, &v.theme);
+                let dots = paint::fitting(row.tags, parts.text.width());
                 let (g, some_missing) = row.name(
                     p,
                     Text {
                         text: name,
                         font: f.name_font(st.strong()),
                         color,
-                        width: parts.text.width(),
+                        width: parts.text.width() - paint::dots_width(dots),
                         rows: 1,
                         align: Align::Min,
                         mark,
                     },
                 );
                 cut_off = some_missing;
-                paint::text_in(p, parts.text, g, color);
+                let area = paint::text_in(p, parts.text, g, color);
+                if dots > 0 {
+                    paint::dots(p, row.tags, dots, area.right_center(), st, &v.theme);
+                }
             }
             continue;
         }

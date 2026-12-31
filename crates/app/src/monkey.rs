@@ -154,7 +154,23 @@ fn check(request: &OpRequest) {
             steps.iter().for_each(check);
             true
         }
+        OpRequest::Sync(plan) => {
+            let into = plan.copies.iter().map(|c| &c.0);
+            let replaced = plan.replace.iter().map(|r| &r.target.path);
+            let recycled = plan.recycle.iter().map(|s| &s.path);
+            plan.folders
+                .iter()
+                .chain(into)
+                .chain(replaced)
+                .chain(recycled)
+                .all(inside)
+        }
+        OpRequest::RecycleCopies(groups) => {
+            let mut copies = groups.iter().flat_map(|g| &g.remove);
+            copies.all(|f| inside(&f.path))
+        }
         // The stand-in does nothing about these.
+        OpRequest::EmptyTrash { items, .. } => items.iter().all(|i| is_recycled(&i.path)),
         OpRequest::EmptyRecycleBin | OpRequest::Compress { .. } | OpRequest::Extract { .. } => true,
     };
     assert!(fine, "reaches out of the test folder: {request:?}");

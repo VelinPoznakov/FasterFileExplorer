@@ -63,13 +63,8 @@ fn read_everything(zip: &Path, inner: &str, left: &mut usize) {
     }
 }
 
-/// `FX_ROUNDS` = how many files, `FX_SEED` = where to begin.
 #[test]
 fn damaged_archives_do_no_harm() {
-    let number = |name: &str, usual: usize| {
-        let set = std::env::var(name).ok();
-        set.and_then(|v| v.parse().ok()).unwrap_or(usual)
-    };
     let text = "some text that packs well ".repeat(300);
     let good = [
         zip_bytes(&[
@@ -90,12 +85,62 @@ fn damaged_archives_do_no_harm() {
         ]),
         zip_bytes(&[]),
     ];
+    do_no_harm(&good, |_, _| {});
+}
+
+/// Every file that was planned is there or has an error.
+fn nothing_is_missing(zip: &Path, dest: &Path, outcome: &OpOutcome, seed: usize) {
+    let failed = |path: &Path| outcome.errors.iter().any(|e| e.path == path);
+    let only_a_notice = |message: &str| message.contains("several items of the same name");
+    let gave_up =
+        |e: &fx_core::ops::OpError| e.path == dest || e.path == zip && !only_a_notice(&e.message);
+    if outcome.errors.iter().any(gave_up) {
+        return;
+    }
+    let index = index::open(zip).unwrap();
+    let in_any_order = matches!(index.content, index::Content::Zip(_));
+    let plan = plan::plan(
+        &index.items,
+        None,
+        Default::default(),
+        in_any_order,
+        &|| false,
+    );
+    let there = |path: &Path| crate::list::stat(path).is_ok();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for dir in &plan.dirs {
+        let parent = dir.parent.map_or(dest, |p| &dirs[p]);
+        let path = parent.join(&dir.name);
+        assert!(
+            there(&path) || !there(parent) || failed(&zip.join(extract::shown(&dir.name))),
+            "seed {seed}: {path:?} is missing"
+        );
+        dirs.push(path);
+    }
+    for file in &plan.files {
+        let parent = file.parent.map_or(dest, |p| &dirs[p]);
+        let path = parent.join(&file.name);
+        let name = &index.items[file.item].name;
+        assert!(
+            there(&path) || !there(parent) || failed(&zip.join(extract::shown(name))),
+            "seed {seed}: {path:?} is missing"
+        );
+    }
+}
+
+/// `FX_ROUNDS` = how many files, `FX_SEED` = where to begin. `finish` gets the damaged archives and something random.
+pub(super) fn do_no_harm(good: &[Vec<u8>], finish: impl Fn(&mut Vec<u8>, usize)) {
+    let number = |name: &str, usual: usize| {
+        let set = std::env::var(name).ok();
+        set.and_then(|v| v.parse().ok()).unwrap_or(usual)
+    };
     let first = number("FX_SEED", 1);
     let (mut slowest, mut opened) = ((Duration::ZERO, 0), 0);
     for seed in first..first + number("FX_ROUNDS", 150) {
         let mut dice = Dice((seed as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         let mut data = good[dice.roll(good.len())].clone();
         dice.damage(&mut data);
+        finish(&mut data, dice.roll(1000));
         let t = tempfile::tempdir().unwrap();
         let zip = t.path().join("bad.zip");
         fs::write(&zip, &data).unwrap();
@@ -131,6 +176,7 @@ fn damaged_archives_do_no_harm() {
             assert!(there.is_ok(), "seed {seed}: {path:?} is not there");
         }
         assert_eq!(fs::read(&zip).unwrap(), data, "seed {seed}");
+        nothing_is_missing(&zip, &dest, &outcome, seed);
     }
     println!("slowest: {slowest:?}; something came out of {opened}");
 }

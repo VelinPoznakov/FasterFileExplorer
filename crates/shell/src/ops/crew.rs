@@ -6,6 +6,9 @@ use std::ffi::{OsStr, OsString};
 use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
+/// So many folders are read before what is in them is looked at. They may stay open until then.
+pub const READ_AT_ONCE: usize = 256;
+
 pub struct Crew<'a> {
     shared: &'a Shared,
     /// Watched by the system while it copies a file: non-zero = stop. Also set to give up without the user's doing.
@@ -109,6 +112,25 @@ impl<'a> Crew<'a> {
             }
         });
         self.show();
+    }
+
+    /// `work` for folders that have to be read before anything is done with what is in them. `None`: stopped before that.
+    pub fn read<T: Send>(
+        &self,
+        threads: usize,
+        count: usize,
+        work: impl Fn(usize) -> T + Sync,
+    ) -> Vec<Option<T>> {
+        /// Starting threads takes as long as reading a few folders.
+        const FEW: usize = 6;
+        let results: Vec<_> = (0..count).map(|_| Mutex::new(None)).collect();
+        let read = |i: usize| *results[i].lock() = Some(work(i));
+        if count < FEW {
+            (0..count).take_while(|_| self.go_on()).for_each(read);
+        } else {
+            self.each_apart(threads, count, read);
+        }
+        results.into_iter().map(Mutex::into_inner).collect()
     }
 
     /// `work` for every index below `count`.

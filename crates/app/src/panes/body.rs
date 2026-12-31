@@ -358,7 +358,8 @@ fn list_width(v: &mut View, ui: &Ui, checks: bool) -> f32 {
         .list_chars
         .get_or_insert_with(|| longest(&v.pane.view.order));
     let em = ui.fonts_mut(|f| f.glyph_width(&TextStyle::Body.resolve(ui.style()), 'n'));
-    let extra = if checks { 84.0 } else { 64.0 };
+    let dots = paint::dots_room(v.pane);
+    let extra = if checks { 84.0 } else { 64.0 } + dots;
     (chars as f32 * em + extra).clamp(150.0, 400.0)
 }
 
@@ -448,6 +449,7 @@ fn items(v: &mut View, ui: &mut Ui, f: &Frame) {
     }
     let dir = v.dir.clone();
     let specials = v.images.specials.clone();
+    let tags = v.pane.inner.tags.clone();
     let src = Source {
         dir: dir.as_deref(),
         archive: v.archive,
@@ -455,6 +457,7 @@ fn items(v: &mut View, ui: &mut Ui, f: &Frame) {
         px: (f.icon * ui.pixels_per_point()).round().max(1.0) as u32,
         thumbs: f.icon >= 32.0,
         specials: &specials,
+        tags: &tags,
     };
     let window_active = ui.input(|i| i.focused);
     let entries = v.pane.entries.clone();
@@ -513,7 +516,13 @@ fn items(v: &mut View, ui: &mut Ui, f: &Frame) {
         };
         let item = ui.interact(rect, id.with(idx), Sense::hover());
         item.widget_info(|| {
-            egui::WidgetInfo::selected(egui::accesskit::Role::ListItem, true, selected, &*e.name)
+            let role = egui::accesskit::Role::ListItem;
+            if row.tags.is_empty() {
+                return egui::WidgetInfo::selected(role, true, selected, &*e.name);
+            }
+            let names = row.tags.iter().map(|t| tags.name(t));
+            let all: Vec<String> = std::iter::once(e.name.to_string()).chain(names).collect();
+            egui::WidgetInfo::selected(role, true, selected, all.join(", "))
         });
         if v.live && wanted_click.is_some_and(|w| w == item.id.accesskit_id()) {
             v.pane.inner.new_selection();
@@ -708,6 +717,13 @@ fn failure(v: &mut View, ui: &mut Ui, rect: Rect, text: &str) {
     ui.scope_builder(notice_area(rect, "failure"), |ui| {
         ui.vertical_centered(|ui| {
             notice(v, ui, icon, Some(title), text);
+            // Only on macOS, which keeps it from other programs.
+            if *v.pane.location() == Location::RecycleBin
+                && !cfg!(windows)
+                && chrome::plain_button(ui, tr("Open in the Finder"))
+            {
+                v.actions.push(chrome::trash_in_finder());
+            }
             if chrome::plain_button(ui, tr("Try again")) {
                 sync::start_load(ui.ctx(), v.settings, v.pane);
             }

@@ -1,5 +1,5 @@
 //! Decides, before anything is written, which item of an archive goes where. Nothing in here touches the disk.
-use super::index::{Item, MAX_DEPTH, SEPARATORS, normalize};
+use super::index::{Budget, Item, MAX_DEPTH, SEPARATORS, normalize};
 #[cfg(target_os = "macos")]
 use fx_core::rename::NameError;
 use fx_core::rename::unique_name;
@@ -12,6 +12,8 @@ pub(super) struct Dir {
     /// Index into `Plan::dirs`; `None` = the destination folder. Parents come before their children.
     pub parent: Option<usize>,
     pub name: String,
+    /// Of the whole path within the destination.
+    path_len: usize,
     /// The archive item it was made from, unless it is only implied by its content.
     pub item: Option<usize>,
 }
@@ -29,6 +31,8 @@ pub(super) struct Plan {
     /// (name in the archive, message)
     pub errors: Vec<(String, String)>,
     pub bytes: u64,
+    /// The plan is not complete, as it would need too much memory.
+    pub too_large: bool,
     /// Items of the archive that hold the attributes of another one: that one -> this one.
     #[cfg(target_os = "macos")]
     pub companions: HashMap<usize, usize>,
@@ -64,10 +68,18 @@ pub(super) fn key(name: &str) -> String {
     name_key(name)
 }
 
+/// "." or "./": the folder that was packed, as "tar -C folder ." writes it. It says nothing that is needed.
+fn is_top(item: &Item) -> bool {
+    item.is_dir && !item.is_symlink && item.path.is_empty() && item.name.starts_with('.')
+}
+
 /// Why this item must not be extracted, if so. Checks the complete decoded name.
 fn refuse(item: &Item) -> Option<String> {
     if item.is_symlink {
         return Some("Skipped: symbolic links are not extracted".into());
+    }
+    if item.is_deletion {
+        return Some("Skipped: the archive only says that this item is to be deleted".into());
     }
     if item.encrypted {
         return Some("The item is password-protected".into());
@@ -92,23 +104,30 @@ fn refuse(item: &Item) -> Option<String> {
     None
 }
 
-/// `existing`: `key`s of the names already present in the destination folder.
+/// `existing`: `key`s of the names already present in the destination folder. `in_any_order`: whether the content of an item
+/// can be read when it is needed. Otherwise all companions remain files of their own.
+#[cfg_attr(windows, allow(unused_variables))]
 pub(super) fn plan(
     items: &[Item],
     wanted: Option<&[String]>,
     existing: HashSet<String>,
+    in_any_order: bool,
     cancelled: &dyn Fn() -> bool,
 ) -> Plan {
     let mut planner = Planner {
         plan: Plan {
             #[cfg(target_os = "macos")]
-            companions: companions(items),
+            companions: match in_any_order {
+                true => companions(items),
+                false => HashMap::new(),
+            },
             ..Plan::default()
         },
         #[cfg(target_os = "macos")]
         attached: HashSet::new(),
         used: existing.into_iter().map(|n| (None, n)).collect(),
         dirs: HashMap::new(),
+        budget: Budget::default(),
         cancelled,
     };
     #[cfg(target_os = "macos")]
@@ -118,7 +137,7 @@ pub(super) fn plan(
     match wanted {
         None => {
             for (i, item) in items.iter().enumerate() {
-                if cancelled() {
+                if planner.stopped() {
                     break;
                 }
                 if !planner.is_attached(i, item) {
@@ -186,10 +205,15 @@ struct Planner<'a> {
     used: HashSet<(Option<usize>, String)>,
     /// Folded archive name -> output folder. The first part keeps the wanted entries apart from each other.
     dirs: HashMap<(usize, Option<usize>, String), usize>,
+    budget: Budget,
     cancelled: &'a dyn Fn() -> bool,
 }
 
 impl Planner<'_> {
+    fn stopped(&self) -> bool {
+        self.plan.too_large || (self.cancelled)()
+    }
+
     /// Whether the item is not a file of its own but becomes part of another one.
     #[cfg(target_os = "macos")]
     fn is_attached(&self, index: usize, item: &Item) -> bool {
@@ -228,7 +252,7 @@ impl Planner<'_> {
             let as_files = path.starts_with("__MACOSX") || path[skip..].starts_with("._");
             let mut found = false;
             for &i in itself.chain(content) {
-                if (self.cancelled)() {
+                if self.stopped() {
                     return;
                 }
                 found = true;
@@ -246,6 +270,9 @@ impl Planner<'_> {
 
     fn add(&mut self, selection: usize, index: usize, items: &[Item], skip: usize) {
         let item = &items[index];
+        if is_top(item) {
+            return;
+        }
         if let Some(reason) = refuse(item) {
             self.plan.errors.push((item.name.clone(), reason));
             return;
@@ -291,9 +318,12 @@ impl Planner<'_> {
             return dir;
         }
         let name = self.free_name(parent, name, true);
+        let path_len = parent.map_or(0, |p| self.plan.dirs[p].path_len + 1) + name.len();
+        self.plan.too_large |= !self.budget.take(path_len);
         self.plan.dirs.push(Dir {
             parent,
             name,
+            path_len,
             item: None,
         });
         let dir = self.plan.dirs.len() - 1;
@@ -325,6 +355,7 @@ mod tests {
             path: normalize(name, &['/', '\\']),
             is_dir: name.ends_with(['/', '\\']),
             is_symlink: false,
+            is_deletion: false,
             encrypted: false,
             size: 1,
             modified: 0,
@@ -343,7 +374,7 @@ mod tests {
         let items: Vec<Item> = names.iter().map(|n| item(n)).collect();
         let wanted: Option<Vec<String>> = wanted.map(|w| w.iter().map(|s| s.to_string()).collect());
         let existing = existing.iter().map(|s| name_key(s)).collect();
-        let plan = plan(&items, wanted.as_deref(), existing, &|| false);
+        let plan = plan(&items, wanted.as_deref(), existing, true, &|| false);
         let mut dirs: Vec<String> = Vec::new();
         for d in &plan.dirs {
             let base = d.parent.map_or("", |p| &dirs[p]);
@@ -364,6 +395,10 @@ mod tests {
     fn plain_tree() {
         let (out, errors) = run(&["a/", "a/x.txt", "b\\c/y", "z//./w"], None, &[]);
         assert_eq!(out, ["a/", "b/", "b/c/", "z/", "a/x.txt", "b/c/y", "z/w"]);
+        assert!(errors.is_empty());
+        // The folder itself has been packed, too.
+        let (out, errors) = run(&["./", ".//./", "./x", "./a/"], None, &[]);
+        assert_eq!(out, ["a/", "x"]);
         assert!(errors.is_empty());
     }
 

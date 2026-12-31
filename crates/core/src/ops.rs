@@ -1,6 +1,7 @@
 //! File-operation requests and results shared by the engines (`fx_shell::ops`, `fx_fs::archive`) and the UI.
 use crossbeam_channel::Receiver;
 use parking_lot::{Condvar, Mutex};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -48,7 +49,14 @@ pub enum OpRequest {
     MoveExact {
         pairs: Vec<(PathBuf, PathBuf)>,
     },
+    /// Copies of files that stay. The engine compares them once more; in doubt they stay as well.
+    RecycleCopies(Vec<EqualFiles>),
     EmptyRecycleBin,
+    /// macOS: deletes these items of the Trash for good. What is not in `seen`, or was changed since, stays.
+    EmptyTrash {
+        items: Vec<TrashItem>,
+        seen: Arc<TrashTimes>,
+    },
     Compress {
         sources: Vec<PathBuf>,
         zip: PathBuf,
@@ -61,6 +69,98 @@ pub enum OpRequest {
     },
     /// Run in order; stops at the first aborted step.
     Batch(Vec<OpRequest>),
+    /// Makes a folder more like another one it has been compared with.
+    Sync(Box<SyncPlan>),
+}
+
+/// Everything was agreed to by the user as it was when the folders were compared. What has changed since is not touched.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SyncPlan {
+    /// The folder that is copied from, and the one that is changed.
+    pub source: PathBuf,
+    pub target: PathBuf,
+    /// To be created before anything else, outermost first. They may exist by now.
+    pub folders: Vec<PathBuf>,
+    /// Folders, and what is to be copied into each because it is missing there.
+    pub copies: Vec<(PathBuf, Vec<PathBuf>)>,
+    pub replace: Vec<Replace>,
+    /// Moved to the Recycle Bin, and only if everything else has worked.
+    pub recycle: Vec<Surplus>,
+    /// Files that are replaced go to the Recycle Bin. Otherwise they are lost, as after any other copying: for drives that
+    /// have none.
+    pub keep_old: bool,
+    /// Of all files that are copied.
+    pub bytes: u64,
+}
+
+/// A file as it was when it was looked at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Seen {
+    pub path: PathBuf,
+    pub size: u64,
+    /// FILETIME ticks.
+    pub modified: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Replace {
+    pub source: Seen,
+    /// In `dest_dir`, maybe with other upper and lower case letters.
+    pub target: Seen,
+    pub dest_dir: PathBuf,
+}
+
+/// Something that is only in the folder that is changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Surplus {
+    pub path: PathBuf,
+    pub is_folder: bool,
+    pub contents: Contents,
+    /// Where nothing was found in the other folder.
+    pub missing: PathBuf,
+}
+
+/// What a folder contains, itself included, or a single file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Contents {
+    pub files: u64,
+    pub folders: u64,
+    pub bytes: u64,
+    /// Latest change of a file, FILETIME ticks.
+    pub newest: u64,
+}
+
+/// When everything in the Trash was last changed (seconds, nanoseconds), by the number of the file. As the disk says it: its
+/// clock may be another one than that of the computer.
+pub type TrashTimes = HashMap<u64, (i64, i64)>;
+
+/// An item that lies in the Trash of macOS.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrashItem {
+    pub path: PathBuf,
+    /// Of the file. Another item with the same name has another one.
+    pub number: u64,
+}
+
+/// A file as it was when its content was compared.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Compared {
+    pub path: PathBuf,
+    pub size: u64,
+    /// FILETIME ticks.
+    pub modified: u64,
+    /// Last change of anything. Unlike the date, no program can set it. 0 where the file system does not have it.
+    pub changed: u64,
+    pub volume: u64,
+    pub id: u128,
+}
+
+/// Files with the same content.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EqualFiles {
+    /// At least one of these must still be there, and unchanged.
+    pub keep: Vec<Compared>,
+    pub remove: Vec<Compared>,
 }
 
 /// What actually happened, item by item; the input for undo.
@@ -145,6 +245,17 @@ pub struct Conflict {
 impl Conflict {
     pub fn can_replace(&self) -> bool {
         !self.source.is_dir && !self.target.is_dir
+    }
+
+    /// Whether this is what the user has agreed to, and nothing has changed since.
+    pub fn is_agreed(&self, agreed: &HashMap<PathBuf, Replace>) -> bool {
+        let is = |side: &ConflictSide, seen: &Seen| {
+            (side.size, side.modified) == (seen.size, seen.modified)
+        };
+        self.can_replace()
+            && agreed
+                .get(&self.target.path)
+                .is_some_and(|r| is(&self.source, &r.source) && is(&self.target, &r.target))
     }
 }
 

@@ -1,6 +1,6 @@
 //! Permanent deletion. Links are removed, never followed, and nothing is deleted but the very items that were found when
 //! the folders were read.
-use super::crew::Crew;
+use super::crew::{Crew, READ_AT_ONCE};
 use super::disk::{self, Trouble};
 use super::held::{self, Holds, Id};
 use super::sink::Shared;
@@ -42,6 +42,7 @@ pub fn run(engine: &Engine, paths: Vec<PathBuf>) {
     let shared = &*engine.shared;
     shared.show(None, 0, 0, false);
     let errors = shared.error_count();
+    let reading = Crew::new(shared, 0, false);
     let mut tree = Tree::default();
     let mut roots = Vec::new();
     for path in paths {
@@ -62,7 +63,7 @@ pub fn run(engine: &Engine, paths: Vec<PathBuf>) {
         };
         roots.push((path.clone(), item.clone(), facts.id));
         if facts.is_dir() && !facts.is_link {
-            tree.walk(shared, item, path, facts.id);
+            tree.walk(&reading, shared, item, path, facts.id);
         } else {
             tree.leaves.push(Leaf {
                 folder: None,
@@ -75,8 +76,13 @@ pub fn run(engine: &Engine, paths: Vec<PathBuf>) {
         return;
     }
     let Some(first) = roots.first() else { return };
-    let threads = first.1.parent().map_or(1, disk::threads);
-
+    // More of them only cost time when there is little to do (200 files: 0.13 s with six, 0.15 with twelve).
+    let most = if tree.leaves.len() < 1000 {
+        6
+    } else {
+        usize::MAX
+    };
+    let threads = first.1.parent().map_or(1, disk::threads).min(most);
     let crew = Crew::new(
         shared,
         (tree.leaves.len() + tree.folders.len()) as u64,
@@ -204,7 +210,8 @@ pub fn run(engine: &Engine, paths: Vec<PathBuf>) {
 }
 
 impl Tree {
-    fn walk(&mut self, shared: &Shared, path: PathBuf, shown: PathBuf, id: Id) {
+    fn walk(&mut self, crew: &Crew, shared: &Shared, path: PathBuf, shown: PathBuf, id: Id) {
+        let threads = disk::threads(&path);
         let mut next = self.folders.len();
         self.folders.push(Folder {
             path,
@@ -214,44 +221,47 @@ impl Tree {
             closed: false,
         });
         while next < self.folders.len() {
-            let current = next;
-            next += 1;
-            if current.is_multiple_of(64) {
-                pump_pending();
-            }
-            if shared.control().is_cancelled() {
-                return;
-            }
-            let folder = &self.folders[current];
-            let (path, shown, depth) =
-                (folder.path.clone(), folder.shown.clone(), folder.depth + 1);
-            let entries =
-                match held::pin(&path, Some(&folder.id), false).and_then(|p| p.entries(&path)) {
-                    Ok(entries) => entries,
-                    Err(Trouble::Denied) => {
+            pump_pending();
+            let first = next;
+            next = self.folders.len().min(first + READ_AT_ONCE);
+            let results = crew.read(threads, next - first, |i| {
+                let folder = &self.folders[first + i];
+                held::pin(&folder.path, Some(&folder.id), false)
+                    .and_then(|pinned| pinned.entries(&folder.path))
+            });
+            for (current, result) in (first..next).zip(results) {
+                let folder = &self.folders[current];
+                let (path, shown, depth) =
+                    (folder.path.clone(), folder.shown.clone(), folder.depth + 1);
+                let entries = match result {
+                    // Cancelled.
+                    None => return,
+                    Some(Ok(entries)) => entries,
+                    Some(Err(Trouble::Denied)) => {
                         self.folders[current].closed = true;
                         continue;
                     }
-                    Err(e) => {
+                    Some(Err(e)) => {
                         shared.error(&shown, &e.text());
                         continue;
                     }
                 };
-            for entry in entries {
-                if entry.facts.is_dir() && !entry.facts.is_link {
-                    self.folders.push(Folder {
-                        path: path.join(&entry.name),
-                        shown: shown.join(&entry.name),
-                        id: entry.facts.id,
-                        depth,
-                        closed: false,
-                    });
-                } else {
-                    self.leaves.push(Leaf {
-                        folder: Some(current),
-                        name: entry.name,
-                        id: entry.facts.id,
-                    });
+                for entry in entries {
+                    if entry.facts.is_dir() && !entry.facts.is_link {
+                        self.folders.push(Folder {
+                            path: path.join(&entry.name),
+                            shown: shown.join(&entry.name),
+                            id: entry.facts.id,
+                            depth,
+                            closed: false,
+                        });
+                    } else {
+                        self.leaves.push(Leaf {
+                            folder: Some(current),
+                            name: entry.name,
+                            id: entry.facts.id,
+                        });
+                    }
                 }
             }
         }

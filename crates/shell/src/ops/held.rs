@@ -16,6 +16,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
+use windows::Wdk::Storage::FileSystem::{
+    FILE_RENAME_INFORMATION, FileRenameInformation, NtSetInformationFile,
+};
 use windows::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_INVALID_FUNCTION, ERROR_INVALID_LEVEL, ERROR_INVALID_PARAMETER,
     ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION,
@@ -26,12 +29,14 @@ use windows::Win32::Storage::FileSystem::{
     FILE_CASE_SENSITIVE_INFO, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_ID_EXTD_DIR_INFO,
     FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
-    FILE_RENAME_INFO, FILE_STANDARD_INFO, FILE_WRITE_ATTRIBUTES, FileAttributeTagInfo,
-    FileBasicInfo, FileCaseSensitiveInfo, FileIdExtdDirectoryInfo, FileIdExtdDirectoryRestartInfo,
-    FileIdInfo, FileRenameInfo, FileRenameInfoEx, FileStandardInfo, GETFINALPATHNAMEBYHANDLE_FLAGS,
-    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
-    READ_CONTROL, SetFileInformationByHandle, WRITE_DAC,
+    FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_STANDARD_INFO,
+    FILE_WRITE_ATTRIBUTES, FileAttributeTagInfo, FileBasicInfo, FileCaseSensitiveInfo,
+    FileIdExtdDirectoryInfo, FileIdExtdDirectoryRestartInfo, FileIdInfo, FileRenameInfo,
+    FileRenameInfoEx, FileStandardInfo, GETFINALPATHNAMEBYHANDLE_FLAGS, GetFileInformationByHandle,
+    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, READ_CONTROL,
+    SetFileInformationByHandle, WRITE_DAC,
 };
+use windows::Win32::System::IO::IO_STATUS_BLOCK;
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_SYNCHRONIZE, WaitForSingleObject,
@@ -53,6 +58,9 @@ impl Id {
     /// Some servers have no numbers for their files. Such identities say nothing at all.
     pub fn is_known(&self) -> bool {
         self.item != [0; 16] && self.item != [0xFF; 16]
+    }
+    pub fn number(&self) -> u128 {
+        u128::from_le_bytes(self.item)
     }
     /// Certainly the same item.
     pub fn is_same(&self, other: &Self) -> bool {
@@ -609,6 +617,27 @@ pub fn delete(path: &Path, id: &Id) -> Step {
     disk::dispose(path, &file)
 }
 
+/// Deletes a file made by us, but not once somebody else has written to it. `new`: as it was when it was complete.
+pub fn delete_new(path: &Path, new: &Facts) -> Step {
+    patiently(|| {
+        if facts(path, false)?.is_still(new) {
+            delete(path, &new.id)
+        } else {
+            Err(Trouble::Other(CHANGED.into()))
+        }
+    })
+}
+
+/// Whether somebody has written to a file since it was like `before`, or may do so at any time.
+pub fn is_in_work(path: &Path, before: &Facts) -> bool {
+    let quiet = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0)
+        .open(path);
+    quiet.is_err_and(|e| is(&e, ERROR_SHARING_VIOLATION))
+        || facts(path, !before.is_link).map_or(true, |now| !now.is_still(before))
+}
+
 /// Deletes the original of a copy, but only as it was when it was copied, and not while anybody is writing to it.
 ///
 /// The date alone does not prove that: programs put it back after a change. The time of the last change does, unless a
@@ -662,6 +691,33 @@ fn rename(file: &File, to: &Path, replace: bool) -> windows::core::Result<()> {
             FileRenameInfo
         };
         SetFileInformationByHandle(handle(file), class, info.cast(), size as u32)
+    }
+}
+
+/// Another name in the same folder for an open item, if that name is free. With the name alone, the system does not have to
+/// look for the folder and open it, and nothing but the name can change. Any trouble is only reported as false.
+pub fn rename_here(item: &File, name: &OsStr) -> bool {
+    let name: Vec<u16> = name.encode_wide().collect();
+    // Would mean another place, or one of several streams.
+    if name.is_empty() || name.iter().any(|c| br"\/:".map(u16::from).contains(c)) {
+        return false;
+    }
+    let size = std::mem::offset_of!(FILE_RENAME_INFORMATION, FileName) + name.len() * 2;
+    let size = size.max(size_of::<FILE_RENAME_INFORMATION>());
+    let mut buf = vec![0u64; size.div_ceil(8)];
+    let mut status = IO_STATUS_BLOCK::default();
+    // SAFETY: the zeroed, aligned buffer is large enough for the structure with the whole name, and it says so. Zero means
+    // that nothing is replaced and that there is no other folder.
+    unsafe {
+        let info = buf.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
+        (*info).FileNameLength = (name.len() * 2) as u32;
+        std::ptr::copy_nonoverlapping(
+            name.as_ptr(),
+            (&raw mut (*info).FileName).cast(),
+            name.len(),
+        );
+        let class = FileRenameInformation;
+        NtSetInformationFile(handle(item), &mut status, info.cast(), size as u32, class).is_ok()
     }
 }
 

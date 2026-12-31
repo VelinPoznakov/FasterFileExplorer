@@ -8,8 +8,14 @@
 mod address;
 mod bulk;
 mod combos;
+mod compare;
 mod conflicts;
+mod connect;
+mod content_folders;
 mod dialogs;
+mod drive_map;
+mod duplicates;
+mod empty_trash;
 mod explorer_entry;
 mod fonts;
 mod icons;
@@ -19,11 +25,13 @@ mod language;
 mod menu;
 mod motion;
 mod nav;
+mod open_with;
 mod ops_panel;
 mod palette;
 mod places;
 mod properties;
 mod remember;
+mod saved;
 mod search;
 mod settings_page;
 mod sidebar;
@@ -32,22 +40,27 @@ mod start;
 mod startup;
 mod statusbar;
 mod tabs;
+mod tags;
 pub mod taskbar;
 mod text_view;
 mod theme;
 mod toasts;
 mod toolbar;
+mod tools;
 mod tree;
 mod updates;
 mod widgets;
 mod worker;
 
+pub(crate) use empty_trash::in_finder as trash_in_finder;
 pub use language::apply as set_language;
 pub(crate) use sidebar::drop_name;
 pub use startup::{
     before_exit, initial_locations, initial_second_panes, initial_selection, initial_tab,
     open_in_new_tab,
 };
+pub use tags::TagStore;
+pub(crate) use tags::pump as pump_tags;
 pub use theme::Theme;
 // Also used by the file panes.
 pub(crate) use fonts::medium;
@@ -97,6 +110,10 @@ pub struct ChromeState {
     side: sidepane::SideState,
     menus: menu::Menus,
     dialogs: dialogs::Dialogs,
+    /// Results of the search for equal files, put aside to look at one of them.
+    duplicates: Option<Box<duplicates::Duplicates>>,
+    /// What that tool has moved to the Recycle Bin since the start, in bytes, by drive.
+    recycled: std::collections::HashMap<u64, u64>,
     palette: Option<palette::Palette>,
     toasts: toasts::Toasts,
     ops_panel: ops_panel::OpsPanel,
@@ -160,6 +177,8 @@ impl ChromeState {
             side: Default::default(),
             menus: Default::default(),
             dialogs: Default::default(),
+            duplicates: None,
+            recycled: Default::default(),
             palette: None,
             toasts: Default::default(),
             ops_panel: Default::default(),
@@ -291,6 +310,7 @@ pub fn pump(ctx: &egui::Context, app: &mut App) {
     taskbar::pump(app);
     note_location(app);
     save_when_dirty(ctx, app);
+    pump_tags(ctx, app);
     close_request(ctx, app);
     update_title(ctx, app);
 }
@@ -485,6 +505,12 @@ pub fn show_properties(app: &mut App, paths: Vec<PathBuf>) {
     }
 }
 
+/// macOS: which program is to open this item?
+pub fn show_open_with(app: &mut App, path: PathBuf) {
+    let dialog = open_with::OpenWith::new(&app.ctx, path);
+    app.chrome.dialogs.open(Dialog::Tool(Box::new(dialog)));
+}
+
 /// Global keyboard shortcuts -> actions.
 pub fn shortcuts(ui: &mut egui::Ui, app: &mut App) {
     keys::handle(ui, app);
@@ -591,6 +617,11 @@ pub fn handle(ctx: &egui::Context, app: &mut App, action: Action) {
                 app.chrome.dialogs.open(Dialog::Bulk(Box::new(bulk)));
             }
         }
+        Action::ShowTool(kind) => {
+            if let Some(tool) = tools::open(app, kind) {
+                app.chrome.dialogs.open(Dialog::Tool(tool));
+            }
+        }
         Action::ConfirmDelete { paths, permanent } if !paths.is_empty() => {
             app.chrome.dialogs.open(Dialog::Delete { paths, permanent })
         }
@@ -613,17 +644,34 @@ pub fn handle(ctx: &egui::Context, app: &mut App, action: Action) {
             redo,
             changed,
         }),
+        Action::ConfirmEmptyRecycleBin if !cfg!(windows) => {
+            let dialog = empty_trash::EmptyTrash::new(ctx);
+            app.chrome.dialogs.open(Dialog::Tool(Box::new(dialog)));
+        }
         Action::ConfirmEmptyRecycleBin => {
             app.chrome.places.refresh_bin(ctx);
             app.chrome.dialogs.open(Dialog::EmptyBin);
         }
-        Action::ContextMenu { pos, background } => app.chrome.menus.open(pos, background),
+        Action::ContextMenu { pos, background } => {
+            let tags = tags::of_selection(app);
+            app.chrome.menus.open(pos, background, tags);
+        }
         Action::NativeMenu {
             pos,
             background,
             extended,
         } => menu::native(ctx, app, pos, background, extended),
         Action::TogglePin(path) => toggle_pin(app, path),
+        Action::SaveSearch => saved::ask(app),
+        Action::RenameSavedSearch(search) => saved::ask_new_name(app, search),
+        Action::RemoveSavedSearch(search) => saved::remove(app, &search),
+        Action::ToggleTag(tag) => tags::toggle(app, tag),
+        Action::RenameTag(tag) => saved::ask_tag_name(app, tag),
+        Action::ForgetTags(gone) => tags::forget(app, gone),
+        Action::MapNetworkDrive if !cfg!(windows) => {
+            let dialog = connect::Connect::default();
+            app.chrome.dialogs.open(Dialog::Tool(Box::new(dialog)));
+        }
         Action::MapNetworkDrive => {
             let hwnd = app.hwnd;
             app.chrome.fire(ctx, "map-drive", move || {
@@ -653,6 +701,7 @@ pub fn handle(ctx: &egui::Context, app: &mut App, action: Action) {
             undo,
         } => {
             app.chrome.refresh_places = true;
+            app.chrome.dialogs.op_finished(&outcome);
             toasts::op_finished(app, &label, &outcome, was_undo, undo);
             ctx.request_repaint();
         }
@@ -682,7 +731,7 @@ fn change_setting(app: &mut App, action: Action) {
     dialogs::settings_changed(app, &before);
 }
 
-/// Windows refuses to eject a drive while anything on it is open, including our own folder watchers.
+/// The system refuses to eject a drive while anything on it is open, including our own folder watchers.
 fn eject(ctx: &egui::Context, app: &mut App, root: PathBuf) {
     if app
         .pane()
@@ -695,7 +744,18 @@ fn eject(ctx: &egui::Context, app: &mut App, root: PathBuf) {
     app.chrome.side = Default::default();
     app.chrome.sidebar.collapse(&root);
     panes::release_drive(app, &root);
-    let done = trf("{drive} can be removed now", &[("drive", &root.display())]);
+    let drive = app.chrome.places.drives.iter().find(|d| d.root == root);
+    let on_server = drive.is_some_and(|d| d.kind == fx_shell::places::DriveKind::Network);
+    // Everything on a Mac has a name, and "/Volumes/Stick" is not it.
+    let name = match drive.filter(|_| !cfg!(windows)) {
+        Some(d) => d.name.clone(),
+        None => root.display().to_string(),
+    };
+    let done = if on_server {
+        trf("{drive} is not connected any more", &[("drive", &name)])
+    } else {
+        trf("{drive} can be removed now", &[("drive", &name)])
+    };
     let job = Job::spawn(ctx, "eject", move |_| {
         // The current directory of a process counts as an open folder as well.
         if std::env::current_dir().is_ok_and(|dir| is_same_or_inside(&dir, &root)) {

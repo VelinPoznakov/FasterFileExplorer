@@ -2,14 +2,17 @@
 use super::loader::Pending;
 use super::util::paced_wake;
 use super::{Then, merge, pool, rename, sync, undoing};
-use crate::Action;
 use crate::state::{App, RunningOp};
+use crate::{Action, chrome};
 use crossbeam_channel::TryRecvError;
 use eframe::egui;
 use fx_core::Location;
 use fx_core::i18n::{tr, trf};
-use fx_core::ops::{OpError, OpHandle, OpOutcome, OpRecord, OpRequest, Wake};
+use fx_core::ops::{
+    EqualFiles, OpError, OpHandle, OpOutcome, OpProgress, OpRecord, OpRequest, Wake,
+};
 use fx_core::undo::UndoEntry;
+use parking_lot::Mutex;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
@@ -32,7 +35,7 @@ type Open = dyn Fn(&Path) -> Result<(), String> + Send + Sync;
 /// The outside world, replaceable so that tests neither touch the Recycle Bin nor start programs.
 #[derive(Clone)]
 pub struct Engine {
-    /// Carries out file operations (except on zip files).
+    /// Carries out file operations (except on archives).
     pub run: Arc<Run>,
     /// Opens a file with its program.
     pub open: Arc<Open>,
@@ -62,9 +65,16 @@ pub struct OpInner {
     pub(super) entry: Option<UndoEntry>,
     /// `PaneInner::moves` of every pane when the operation was started.
     pub(super) moves: Vec<(u64, u64)>,
+    /// Where somebody waits for what has happened.
+    pub(super) report: Option<Report>,
+    /// See `UndoEntry::no_redo`.
+    pub(super) no_redo: bool,
     /// Until it has ended.
     pub(super) pause: Option<fx_fs::index::Pause>,
 }
+
+/// Filled when the operation has ended.
+pub type Report = Arc<Mutex<Option<OpOutcome>>>;
 
 pub(super) type Finish = Box<dyn FnOnce(&mut App, &OpOutcome) + Send>;
 
@@ -89,6 +99,42 @@ pub fn start(app: &mut App, label: String, request: OpRequest, mut inner: OpInne
     undoing::launch_or_hold(app, op);
 }
 
+/// Whether any operation is running or about to: it could take away the last copy of a file.
+pub fn is_pending(app: &App) -> bool {
+    !app.ops.is_empty() || undoing::is_pending(app) || chrome::native_command_running(app)
+}
+
+pub fn recycle_copies(app: &mut App, label: String, groups: Vec<EqualFiles>) -> Report {
+    let report = Report::default();
+    let inner = OpInner {
+        report: Some(report.clone()),
+        // It would be an ordinary deletion, without comparing the files again.
+        no_redo: true,
+        ..OpInner::default()
+    };
+    start(app, label, OpRequest::RecycleCopies(groups), inner);
+    report
+}
+
+fn reporting<'a>(app: &'a App, report: &Report) -> Option<&'a RunningOp> {
+    let is_wanted = |op: &&RunningOp| {
+        let own = op.inner.report.as_ref();
+        own.is_some_and(|r| Arc::ptr_eq(r, report))
+    };
+    app.ops.iter().find(is_wanted)
+}
+
+/// `None`: the operation has not begun yet, or has ended.
+pub fn progress(app: &App, report: &Report) -> Option<OpProgress> {
+    Some(reporting(app, report)?.handle.progress.lock().clone())
+}
+
+pub fn cancel(app: &App, report: &Report) {
+    if let Some(op) = reporting(app, report) {
+        op.handle.control.cancel();
+    }
+}
+
 pub struct Prepared {
     pub label: String,
     pub request: OpRequest,
@@ -110,6 +156,12 @@ pub fn launch(app: &mut App, op: Prepared) {
             dest_dir,
             entries,
         } => fx_fs::archive::start_extract(zip, dest_dir, entries, wake),
+        #[cfg(windows)]
+        request => {
+            fx_shell::ops::check_copies(app.settings.check_copies);
+            (app.panes.engine.run)(request, app.hwnd, wake)
+        }
+        #[cfg(not(windows))]
         request => (app.panes.engine.run)(request, app.hwnd, wake),
     };
     app.ops.push(RunningOp {
@@ -211,13 +263,22 @@ fn finish(app: &mut App, op: RunningOp, outcome: OpOutcome) {
     }
     match (inner.kind, entry) {
         (Kind::Normal, _) => {
-            undo = app.undo.push(label.clone(), &outcome);
+            undo = if inner.no_redo {
+                app.undo.push_without_redo(label.clone(), &outcome)
+            } else {
+                app.undo.push(label.clone(), &outcome)
+            };
             new = app.undo.unstamped();
         }
         // What was done can be reversed again; what was not can be tried again.
         (Kind::Undo, entry) => {
             // Redoing this after a newer operation would be out of turn.
-            if !undoing::overtaken(app) {
+            let overtaken = undoing::overtaken(app);
+            if entry.as_ref().is_some_and(|e| e.no_redo) {
+                if !overtaken && !outcome.records.is_empty() {
+                    app.undo.forget_redo();
+                }
+            } else if !overtaken {
                 new = app.undo.undone(label.clone(), &outcome);
             }
             if let Some(entry) = entry {
@@ -269,6 +330,7 @@ fn finish(app: &mut App, op: RunningOp, outcome: OpOutcome) {
     {
         super::transfer::finish_cut(app, cut);
     }
+    app.tags.follow(&outcome.records);
     touch(app, &outcome);
     for pane in app.tabs.iter_mut().flat_map(|t| &mut t.panes) {
         rename::settle(pane);
@@ -286,6 +348,9 @@ fn finish(app: &mut App, op: RunningOp, outcome: OpOutcome) {
     select_new(app, &outcome, &inner);
     if let Some(then) = inner.then {
         then(app, &outcome);
+    }
+    if let Some(report) = inner.report {
+        *report.lock() = Some(outcome.clone());
     }
     if inner.kind != Kind::Quiet || !outcome.errors.is_empty() {
         app.push(Action::OpFinished {

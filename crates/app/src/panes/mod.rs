@@ -19,6 +19,7 @@ mod rename;
 mod rows;
 mod sizes;
 mod sync;
+pub(crate) mod tagged;
 mod temps;
 mod transfer;
 mod undoing;
@@ -42,9 +43,10 @@ pub(crate) use fake_files::runner as stand_in;
 mod races;
 
 pub use entry::{menu_entry, set_menu_entry};
-pub use ops::{Engine, OpInner};
+pub use ops::{Engine, OpInner, Report, cancel, is_pending, progress, recycle_copies};
 pub(crate) use paint::thumbnail;
 pub use sync::First;
+pub(crate) use sync::set_tags;
 
 use crate::state::{App, ImageCache, Pane};
 use crate::{Action, chrome};
@@ -52,6 +54,7 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use eframe::egui::{self, Rect, vec2};
 use fx_core::i18n::tr;
 use fx_core::settings::{FolderView, Settings};
+use fx_core::tags::Tags;
 use fx_core::view::{Column, ViewModel, ViewSpec};
 use fx_core::{Entry, Location};
 use fx_fs::watch::WatchEvent;
@@ -104,6 +107,8 @@ pub struct PaneInner {
     job: Option<loader::Job>,
     pending: loader::Pending,
     spec: Option<ViewSpec>,
+    /// Coloured tags of all items, as this window knows them.
+    pub(crate) tags: Arc<Tags>,
     fail: Option<loader::Failure>,
     ghost: Option<Ghost>,
     /// Folder and kind of the listing in `entries` (which may lag behind the history for a moment).
@@ -156,6 +161,8 @@ pub struct PaneInner {
     reveal: Option<u32>,
     collapsed: HashSet<String>,
     list_chars: Option<usize>,
+    /// Room for the dots of tags beside the names in the List and Small views.
+    dots: Option<f32>,
     /// Columns of the List view.
     columns: Option<columns::Columns>,
     marks: Option<(String, Vec<String>)>,
@@ -223,7 +230,7 @@ fn tidy_temporary_files(ctx: &egui::Context, tx: Sender<Then>) {
     pool::run(move || {
         for dir in temps::clean_up(&temps::base()).into_iter().take(3) {
             let text =
-                tr("Files you saved while looking at something from a .zip are still in a temporary folder. Move them to a safe place.")
+                tr("Files you saved while looking at something from an archive are still in a temporary folder. Move them to a safe place.")
                     .to_owned();
             let action = Box::new(Action::ShowKept(dir));
             let offer = Action::Offer {
@@ -320,7 +327,7 @@ pub fn set_engine(app: &mut App, engine: Engine) {
     app.panes.engine = engine;
 }
 
-/// Something that `Action::Paste` could paste: files on the clipboard, or items copied inside a .zip.
+/// Something that `Action::Paste` could paste: files on the clipboard, or items copied inside an archive.
 pub fn can_paste(app: &App) -> bool {
     app.panes
         .archive_clip

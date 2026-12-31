@@ -22,6 +22,9 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, Interface, PCWSTR};
 
+pub use crate::types::Program;
+
+const ONLY_MAC: &str = "This is only there on macOS.";
 const NO_THREAD: &str = "Windows could not start another thread.";
 
 /// For calls whose windows need a thread that keeps pumping messages after the call returned.
@@ -257,6 +260,24 @@ pub fn eject(drive_root: &Path) -> Result<(), String> {
     }
     // Still busy after that: the system reports problems itself.
     rx.recv_timeout(Duration::from_secs(2)).unwrap_or(Ok(()))
+}
+
+/// Windows shows a choice of its own: `open_with`.
+pub fn programs_for(_: &Path) -> Result<Vec<Program>, String> {
+    Err(ONLY_MAC.into())
+}
+
+pub fn all_programs() -> Vec<Program> {
+    Vec::new()
+}
+
+pub fn open_with_program(_: &Path, _: &Path) -> Result<(), String> {
+    Err(ONLY_MAC.into())
+}
+
+/// Windows asks for the address itself: `map_network_drive`.
+pub fn connect(_: &str) -> Result<(), String> {
+    Err(ONLY_MAC.into())
 }
 
 fn load_shortcut(lnk: &Path) -> Option<IShellLinkW> {

@@ -8,8 +8,10 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod damaged;
+mod large;
 #[cfg(target_os = "macos")]
 mod macos;
+mod sevenzip;
 
 fn extract(zip: &Path, dest: &Path, entries: Option<&[&str]>) -> OpOutcome {
     let entries = entries.map(|e| e.iter().map(|s| s.to_string()).collect());
@@ -70,6 +72,7 @@ fn names_in_a_code_page_are_extracted() {
         &index.items,
         Some(&["При/вет.txt".into()]),
         Default::default(),
+        true,
         &|| false,
     );
     assert_eq!(
@@ -602,7 +605,7 @@ fn many_small_files_and_name_races() {
     assert_eq!(contents, expected);
 }
 
-/// Runs `action` once, in the middle of the first file: after its first chunk has been written.
+/// Runs `action` once, in the middle of the first file: after its first chunk has been read, and before the next one is.
 fn in_the_middle(action: impl Fn() + Send + Sync + 'static) -> Wake {
     let calls = AtomicUsize::new(0);
     Arc::new(move || match calls.fetch_add(1, Ordering::Relaxed) {
@@ -619,7 +622,7 @@ fn overwrite(mut file: &File, at: u64) {
     file.write_all(b"new").unwrap();
 }
 
-/// Compressed in memory, and directly into the archive.
+/// Compressed in memory, and in blocks.
 #[test]
 fn files_that_change_while_they_are_compressed_are_left_out_and_reported() {
     let t = tempfile::tempdir().unwrap();

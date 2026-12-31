@@ -1,23 +1,26 @@
 //! Single file-system steps, each of which either happens completely or changes nothing. All paths are literal ones
 //! (`\\?\`), so every name means itself.
-use super::NOT_FOUND;
+use super::{NOT_FOUND, held};
 use crate::places::attributes;
 use crate::util::{from_buf, message, verbatim};
 use fx_core::entry::{ATTR_DIRECTORY, ATTR_READONLY};
+use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::ffi::{OsString, c_void};
 use std::fs::{File, OpenOptions};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::ptr::null_mut;
+use std::sync::LazyLock;
 use std::sync::atomic::AtomicI32;
 use windows::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_DIR_NOT_EMPTY, ERROR_DISK_FULL,
     ERROR_ELEVATION_REQUIRED, ERROR_ENCRYPTION_FAILED, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND,
     ERROR_HANDLE_DISK_FULL, ERROR_HANDLE_EOF, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER,
     ERROR_LOCK_VIOLATION, ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND, ERROR_PRIVILEGE_NOT_HELD,
-    ERROR_REQUEST_ABORTED, ERROR_SHARING_VIOLATION, FILETIME, HANDLE, HLOCAL, LocalFree,
-    WIN32_ERROR,
+    ERROR_REQUEST_ABORTED, ERROR_SHARING_VIOLATION, FILETIME, GENERIC_READ, HANDLE, HLOCAL,
+    LocalFree, WIN32_ERROR,
 };
 use windows::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW,
@@ -37,13 +40,14 @@ use windows::Win32::Storage::FileSystem::{
     FILE_ADD_FILE, FILE_ATTRIBUTE_NORMAL, FILE_DISPOSITION_FLAG_DELETE,
     FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
     FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_WRITE_ATTRIBUTES, FileDispositionInfo, FileDispositionInfoEx, FindClose, FindFirstFileW,
-    FindFirstStreamW, FindNextFileW, FindNextStreamW, FindStreamInfoStandard, GetDiskFreeSpaceExW,
-    GetDriveTypeW, GetVolumeInformationW, GetVolumePathNameW, MOVE_FILE_FLAGS,
-    MOVEFILE_REPLACE_EXISTING, MoveFileExW, PCOPYFILE2_PROGRESS_ROUTINE, SetFileAttributesW,
-    SetFileInformationByHandle, SetFileTime, WIN32_FIND_DATAW, WIN32_FIND_STREAM_DATA,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_NO_BUFFERING, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_FLAGS_AND_ATTRIBUTES, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FileDispositionInfo, FileDispositionInfoEx, FindClose,
+    FindFirstFileW, FindFirstStreamW, FindNextFileW, FindNextStreamW, FindStreamInfoStandard,
+    GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeInformationByHandleW, GetVolumePathNameW,
+    MOVE_FILE_FLAGS, MOVEFILE_REPLACE_EXISTING, MoveFileExW, PCOPYFILE2_PROGRESS_ROUTINE,
+    SetFileAttributesW, SetFileInformationByHandle, SetFileTime, WIN32_FIND_DATAW,
+    WIN32_FIND_STREAM_DATA,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{
@@ -52,7 +56,7 @@ use windows::Win32::System::Ioctl::{
     STORAGE_PROPERTY_ID, STORAGE_PROPERTY_QUERY, StorageAdapterProperty,
     StorageDeviceSeekPenaltyProperty,
 };
-use windows::Win32::System::WindowsProgramming::{DRIVE_FIXED, DRIVE_REMOVABLE};
+use windows::Win32::System::WindowsProgramming::{DRIVE_FIXED, DRIVE_REMOTE, DRIVE_REMOVABLE};
 use windows::core::{BOOL, Error, HSTRING, PWSTR};
 
 /// Why a step did not happen.
@@ -165,6 +169,10 @@ pub fn flush(path: &Path) -> Step {
 
 /// Same, and the file stays open, so that it can be done once more later, whatever may be allowed by then.
 pub fn flush_open(path: &Path) -> std::result::Result<File, Trouble> {
+    Ok(try_flush(path)??)
+}
+
+fn try_flush(path: &Path) -> std::result::Result<std::io::Result<File>, Trouble> {
     let attrs = attributes(path).unwrap_or_default();
     let read_only = attrs & ATTR_READONLY != 0;
     if read_only {
@@ -175,7 +183,31 @@ pub fn flush_open(path: &Path) -> std::result::Result<File, Trouble> {
     if read_only {
         set_attributes(path, attrs)?;
     }
-    Ok(result?)
+    Ok(result)
+}
+
+/// Has the data written, and makes the system drop what it has of the file in memory: whoever reads it next gets what is on
+/// the drive. False if the drive or its rights do not allow that. An error if the data could not be written.
+pub fn forget(path: &Path) -> std::result::Result<bool, Trouble> {
+    const UNKNOWN: [WIN32_ERROR; 3] = [
+        ERROR_INVALID_FUNCTION,
+        ERROR_NOT_SUPPORTED,
+        ERROR_INVALID_PARAMETER,
+    ];
+    let is_unknown =
+        |e: &std::io::Error| UNKNOWN.iter().any(|u| e.raw_os_error() == Some(u.0 as i32));
+    match try_flush(path) {
+        Ok(Err(e)) if is_unknown(&e) => return Ok(false),
+        Ok(Err(e)) => match e.into() {
+            Trouble::Denied => return Ok(false),
+            other => return Err(other),
+        },
+        Err(Trouble::Denied) => return Ok(false),
+        other => drop(other?),
+    }
+    // Opening it past the cache does that, unless another program has it open as well.
+    let _ = open(path, GENERIC_READ.0, FILE_FLAG_NO_BUFFERING.0);
+    Ok(true)
 }
 
 /// Same for a folder and the names in it. Some drives cannot do that, and FAT only claims to have done it.
@@ -772,6 +804,8 @@ pub struct Volume {
     pub max_file: u64,
     /// Number of files to work on at the same time.
     pub threads: usize,
+    /// See `is_fast`.
+    pub fast: bool,
     /// Nothing else should be written at the same time as a larger file.
     pub one_by_one: bool,
     /// Has new names and all other changes of that kind on the disk in the order in which they were made.
@@ -781,35 +815,58 @@ pub struct Volume {
 impl Volume {
     pub fn of(folder: &Path) -> Self {
         const FILE_NAMED_STREAMS: u32 = 0x4_0000;
+        let drive = Drive::of(folder);
         let mut this = Self {
             free: u64::MAX,
             streams: true,
             max_file: u64::MAX,
-            threads: threads(folder),
-            one_by_one: one_by_one(folder),
+            threads: threads_for(drive.as_ref()),
+            fast: drive.as_ref().is_some_and(|d| d.fast),
+            one_by_one: drive.as_ref().is_some_and(Drive::is_one_by_one),
             in_order: false,
         };
-        let (mut free, mut flags, mut name) = (0u64, 0u32, [0u16; 64]);
-        // SAFETY: pointers to live locals; the buffer is passed with its length.
-        unsafe {
-            if GetDiskFreeSpaceExW(&HSTRING::from(folder), Some(&mut free), None, None).is_ok() {
-                this.free = free;
-            }
-            if let Some(root) = root_of(folder)
-                && GetVolumeInformationW(&root, None, None, None, Some(&mut flags), Some(&mut name))
-                    .is_ok()
-            {
-                this.streams = flags & FILE_NAMED_STREAMS != 0;
-                // Not a server, which may have anything behind it that calls itself NTFS.
-                this.in_order = from_buf(&name) == "NTFS"
-                    && [DRIVE_FIXED, DRIVE_REMOVABLE].contains(&GetDriveTypeW(&root));
-                if from_buf(&name) == "FAT32" {
-                    this.max_file = u64::from(u32::MAX);
-                }
+        let mut free = 0u64;
+        // SAFETY: valid string, pointer to a live local.
+        if unsafe { GetDiskFreeSpaceExW(&HSTRING::from(folder), Some(&mut free), None, None) }
+            .is_ok()
+        {
+            this.free = free;
+        }
+        if let Some((name, flags)) = system_of(folder) {
+            this.streams = flags & FILE_NAMED_STREAMS != 0;
+            // Not a server, which may have anything behind it that calls itself NTFS.
+            this.in_order = name == "NTFS"
+                && drive.is_some_and(|d| [DRIVE_FIXED, DRIVE_REMOVABLE].contains(&d.kind));
+            if name == "FAT32" {
+                this.max_file = u64::from(u32::MAX);
             }
         }
         this
     }
+}
+
+fn kind_of(root: &HSTRING) -> u32 {
+    // SAFETY: valid string.
+    unsafe { GetDriveTypeW(root) }
+}
+
+/// Name of the file system and what it can do.
+fn system_of(folder: &Path) -> Option<(OsString, u32)> {
+    let (mut flags, mut name) = (0u32, [0u16; 64]);
+    let folder = open(folder, FILE_READ_ATTRIBUTES.0, 0).ok()?;
+    // SAFETY: pointers to live locals; the buffer is passed with its length.
+    unsafe {
+        GetVolumeInformationByHandleW(
+            handle(&folder),
+            None,
+            None,
+            None,
+            Some(&mut flags),
+            Some(&mut name),
+        )
+    }
+    .ok()?;
+    Some((from_buf(&name), flags))
 }
 
 fn root_of(path: &Path) -> Option<HSTRING> {
@@ -819,65 +876,135 @@ fn root_of(path: &Path) -> Option<HSTRING> {
     Some(HSTRING::from(from_buf(&buf).as_os_str()))
 }
 
+/// On another computer, or on this one by way of the network.
+pub fn is_remote(folder: &Path) -> bool {
+    root_of(folder).is_none_or(|root| kind_of(&root) == DRIVE_REMOTE)
+}
+
 /// Whether files in this folder get their times from the clock of this computer, and in a way that is known. Not on a
 /// server, and maybe not with drivers for drives of other kinds.
 pub fn uses_our_clock(folder: &Path) -> bool {
-    let Some(volume) = root_of(folder) else {
-        return false;
-    };
-    let mut name = [0u16; 64];
-    // SAFETY: valid string; the buffer is passed with its length.
-    unsafe {
-        [DRIVE_FIXED, DRIVE_REMOVABLE].contains(&GetDriveTypeW(&volume))
-            && GetVolumeInformationW(&volume, None, None, None, None, Some(&mut name)).is_ok()
-            && ["NTFS", "ReFS", "FAT", "FAT32", "exFAT"]
-                .contains(&&*from_buf(&name).to_string_lossy())
-    }
+    Drive::of(folder).is_some_and(|d| [DRIVE_FIXED, DRIVE_REMOVABLE].contains(&d.kind))
+        && system_of(folder).is_some_and(|(name, _)| {
+            ["NTFS", "ReFS", "FAT", "FAT32", "exFAT"].contains(&&*name.to_string_lossy())
+        })
 }
 
-/// Working on many files at once only helps where reading and writing at several places costs nothing. More than six
-/// threads gained nothing in measurements (small files, NVMe): the virus scanner seems to set the pace then, and other
-/// programs need the processor as well.
+/// Working on many files at once only helps where reading and writing at several places costs nothing. Measured with small
+/// files on NVMe and 16 logical processors: twelve threads instead of six delete in three quarters of the time and copy 5 %
+/// faster, although the virus scanner takes most of the processor then. More than that gained nothing, or took longer.
+/// Other drives, external ones among them, may be slower than they say.
 pub fn threads(path: &Path) -> usize {
-    let Some(volume) = root_of(path) else {
+    threads_for(Drive::of(path).as_ref())
+}
+
+fn threads_for(drive: Option<&Drive>) -> usize {
+    let Some(drive) = drive.filter(|d| d.kind == DRIVE_FIXED && !d.seeks) else {
         return 2;
     };
-    // SAFETY: valid string.
-    if unsafe { GetDriveTypeW(&volume) } != DRIVE_FIXED || seek_penalty(&volume) {
-        return 2;
+    let processors = std::thread::available_parallelism().map_or(8, usize::from);
+    if drive.fast {
+        (processors * 3 / 4).clamp(2, 12)
+    } else {
+        (processors / 2).clamp(2, 6)
     }
-    std::thread::available_parallelism().map_or(4, |n| (n.get() / 2).clamp(2, 6))
 }
 
 /// USB sticks and memory cards become much slower when they have to change between a large file and others, and mechanical
 /// disks have to move their head each time. Small files alone are faster two at a time even there.
-fn one_by_one(path: &Path) -> bool {
-    root_of(path).is_some_and(|volume| {
-        // SAFETY: valid string.
-        let kind = unsafe { GetDriveTypeW(&volume) };
-        kind == DRIVE_REMOVABLE || kind == DRIVE_FIXED && seek_penalty(&volume)
-    })
-}
-
-/// Mechanical disk. Unknown counts as no.
-fn seek_penalty(volume: &HSTRING) -> bool {
-    ask_drive::<DEVICE_SEEK_PENALTY_DESCRIPTOR>(volume, StorageDeviceSeekPenaltyProperty)
-        .is_some_and(|answer| answer.IncursSeekPenalty != 0)
+pub fn one_by_one(path: &Path) -> bool {
+    Drive::of(path).is_some_and(|d| d.is_one_by_one())
 }
 
 /// Whether `folder` is on a drive inside of this computer that takes in data about as fast as memory does. Also said of
 /// several drives behind one controller, where their kind is not known.
 pub fn is_fast(folder: &Path) -> bool {
-    let Some(volume) = root_of(folder) else {
-        return false;
-    };
-    // SAFETY: valid string.
-    let kind = unsafe { GetDriveTypeW(&volume) };
-    kind == DRIVE_FIXED
-        && !seek_penalty(&volume)
-        && ask_drive::<STORAGE_ADAPTER_DESCRIPTOR>(&volume, StorageAdapterProperty).is_some_and(
-            |answer| [BusTypeNvme.0, BusTypeRAID.0].contains(&i32::from(answer.BusType)),
-        )
+    Drive::of(folder).is_some_and(|d| d.fast)
+}
+
+/// How a drive works best.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Drive {
+    root: HSTRING,
+    /// As `GetDriveTypeW` has it. The rest is only known of `DRIVE_FIXED`, and false for all others.
+    kind: u32,
+    /// Mechanical disk. Unknown counts as no.
+    seeks: bool,
+    /// See `is_fast`.
+    fast: bool,
+}
+
+/// By the beginning of the path and the number of the volume: another drive can get the same letter.
+type Known = HashMap<(OsString, u64), Drive>;
+
+impl Drive {
+    /// Finding out takes long: 1.7 ms for the root of a folder, and 1 ms for each answer of the drive. That was done again
+    /// and again, 12 to 15 ms for every copy, however small. So for drives in this computer it is remembered.
+    fn of(folder: &Path) -> Option<Self> {
+        static KNOWN: LazyLock<Mutex<Known>> = LazyLock::new(Mutex::default);
+        let volume = held::facts(folder, true)
+            .ok()
+            .map(|f| f.id)
+            .filter(held::Id::is_known)
+            .map(|id| id.volume);
+        Self::known_in(&KNOWN, folder, volume, Self::find_out)
+    }
+
+    fn known_in(
+        known: &Mutex<Known>,
+        folder: &Path,
+        volume: Option<u64>,
+        find_out: impl FnOnce(&Path) -> Option<(Self, bool)>,
+    ) -> Option<Self> {
+        let start = held::drive(folder).map(|d| d.as_os_str().to_owned());
+        let key = start.zip(volume.filter(|v| *v != 0));
+        if let Some(key) = &key
+            && let Some(drive) = known.lock().get(key)
+            // The same volume could be reached by way of the network now.
+            && kind_of(&drive.root) == drive.kind
+        {
+            return Some(drive.clone());
+        }
+        let (drive, is_certain) = find_out(folder)?;
+        if let Some(key) = key
+            && is_certain
+            && drive.kind == DRIVE_FIXED
+        {
+            known.lock().insert(key, drive.clone());
+        }
+        Some(drive)
+    }
+
+    fn is_one_by_one(&self) -> bool {
+        self.kind == DRIVE_REMOVABLE || self.seeks
+    }
+
+    /// Also whether the drive has answered.
+    fn find_out(folder: &Path) -> Option<(Self, bool)> {
+        let root = root_of(folder)?;
+        let kind = kind_of(&root);
+        if kind != DRIVE_FIXED {
+            let drive = Self {
+                root,
+                kind,
+                seeks: false,
+                fast: false,
+            };
+            return Some((drive, true));
+        }
+        let seeks =
+            ask_drive::<DEVICE_SEEK_PENALTY_DESCRIPTOR>(&root, StorageDeviceSeekPenaltyProperty)
+                .map(|answer| answer.IncursSeekPenalty != 0);
+        let fast = ask_drive::<STORAGE_ADAPTER_DESCRIPTOR>(&root, StorageAdapterProperty)
+            .map(|answer| [BusTypeNvme.0, BusTypeRAID.0].contains(&i32::from(answer.BusType)));
+        let drive = Self {
+            root,
+            kind,
+            seeks: seeks == Some(true),
+            fast: seeks != Some(true) && fast == Some(true),
+        };
+        Some((drive, seeks.is_some() && fast.is_some()))
+    }
 }
 
 /// `property` has to be the one that is answered with a `T`.
@@ -917,6 +1044,7 @@ mod tests {
     use super::*;
     use crate::ops::held::{self, facts};
     use std::fs;
+    use windows::Win32::Storage::FileSystem::GetVolumeInformationW;
 
     #[test]
     fn failed_steps_change_nothing() {
@@ -976,5 +1104,69 @@ mod tests {
             Err(Trouble::Cancelled)
         );
         assert!(!dir.join("c").exists());
+    }
+
+    /// Another drive can get the letter of the one before.
+    #[test]
+    fn what_is_known_of_a_drive_belongs_to_that_drive() {
+        let (_t, dir) = crate::ops::tests::temp();
+        let root = root_of(&dir).unwrap();
+        let real = kind_of(&root);
+        let known = Mutex::default();
+        let asked = std::cell::Cell::new(0);
+        let look = |volume: Option<u64>, kind: u32, seeks: bool, is_certain: bool| {
+            let before = asked.get();
+            let drive = Drive::known_in(&known, &dir, volume, |_| {
+                asked.set(before + 1);
+                let (root, fast) = (root.clone(), !seeks);
+                let drive = Drive {
+                    root,
+                    kind,
+                    seeks,
+                    fast,
+                };
+                Some((drive, is_certain))
+            });
+            (drive.unwrap().seeks, asked.get() > before)
+        };
+        if real == DRIVE_FIXED {
+            assert_eq!(look(Some(1), real, true, true), (true, true));
+            assert_eq!(look(Some(1), real, false, true), (true, false));
+            // Another one, and then the first one again.
+            assert_eq!(look(Some(2), real, false, true), (false, true));
+            assert_eq!(look(Some(2), real, true, true), (false, false));
+            assert_eq!(look(Some(1), real, false, true), (true, false));
+        }
+        // Without a number, without an answer, and what can be taken out.
+        for (volume, kind, is_certain) in [
+            (None, real, true),
+            (Some(0), real, true),
+            (Some(3), real, false),
+            (Some(4), DRIVE_REMOVABLE, true),
+            (Some(5), DRIVE_REMOTE, true),
+        ] {
+            for _ in 0..2 {
+                assert!(look(volume, kind, true, is_certain).1);
+            }
+        }
+        // As the system tells it.
+        assert_eq!(Drive::of(&dir), Drive::find_out(&dir).map(|d| d.0));
+        assert_eq!(Drive::of(&dir), Drive::of(&dir));
+        let (name, flags) = system_of(&dir).unwrap();
+        let mut theirs = (0u32, [0u16; 64]);
+        // SAFETY: valid string, pointers to live locals.
+        unsafe {
+            GetVolumeInformationW(
+                &root,
+                None,
+                None,
+                None,
+                Some(&mut theirs.0),
+                Some(&mut theirs.1),
+            )
+        }
+        .unwrap();
+        assert_eq!((name, flags), (from_buf(&theirs.1), theirs.0));
+        assert!(system_of(&dir.join("missing")).is_none());
     }
 }

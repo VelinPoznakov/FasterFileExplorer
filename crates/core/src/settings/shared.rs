@@ -1,6 +1,6 @@
 //! Several windows (processes) use one settings file. Saving therefore brings only what has changed in this window into
 //! the file as it is now, and nobody writes over a file that could not be read.
-use super::{MAX_RECENT, Settings, with_suffix};
+use super::{MAX_RECENT, SavedSearch, Settings, with_suffix};
 use crate::location::same_path;
 use parking_lot::Mutex;
 use serde_json::{Map, Value};
@@ -45,7 +45,7 @@ impl PartialEq for Origin {
 }
 
 /// `None`: there is no such file.
-pub(super) fn read(file: &Path) -> io::Result<Option<Vec<u8>>> {
+pub(crate) fn read(file: &Path) -> io::Result<Option<Vec<u8>>> {
     let begin = Instant::now();
     loop {
         match std::fs::read(file) {
@@ -59,7 +59,7 @@ pub(super) fn read(file: &Path) -> io::Result<Option<Vec<u8>>> {
 
 /// Keeps other windows from saving between our reading and writing. Without it after a while: saving matters more. Too early
 /// would be a loss, though, since the other window then writes over what we have saved.
-pub(super) fn take_turn(file: &Path) -> Option<Turn> {
+pub fn take_turn(file: &Path) -> Option<Turn> {
     let lock = with_suffix(file, ".lock");
     let begin = Instant::now();
     // While a lock is being removed the system says "denied" for a moment, so only that alone for a while counts.
@@ -78,6 +78,11 @@ pub(super) fn take_turn(file: &Path) -> Option<Turn> {
     }
 }
 
+/// The same without waiting.
+pub fn try_turn(file: &Path) -> Option<Turn> {
+    exclusive(&with_suffix(file, ".lock")).ok()
+}
+
 /// Another window has the lock.
 fn is_taken(e: &io::Error) -> bool {
     const ERROR_SHARING_VIOLATION: i32 = 32;
@@ -87,7 +92,7 @@ fn is_taken(e: &io::Error) -> bool {
 
 /// The lock file, which the system deletes when it is closed.
 #[cfg(windows)]
-type Turn = File;
+pub type Turn = File;
 
 #[cfg(windows)]
 fn exclusive(lock: &Path) -> io::Result<File> {
@@ -104,7 +109,7 @@ fn exclusive(lock: &Path) -> io::Result<File> {
 
 /// The lock file; it goes when this is dropped.
 #[cfg(unix)]
-pub(super) struct Turn {
+pub struct Turn {
     path: PathBuf,
     _file: File,
 }
@@ -162,7 +167,20 @@ pub(super) fn merge(
     );
 
     let mut lists = theirs.clone();
-    lists.pinned = pins(&base.pinned, &mine.pinned, &theirs.pinned);
+    let folders = |base: &[PathBuf], mine: &[PathBuf], theirs: &[PathBuf]| {
+        joined(base, mine, theirs, |a, b| same_path(a, b))
+    };
+    lists.pinned = folders(&base.pinned, &mine.pinned, &theirs.pinned);
+    lists.content_folders = folders(
+        &base.content_folders,
+        &mine.content_folders,
+        &theirs.content_folders,
+    );
+    lists.saved_searches = searches(
+        &base.saved_searches,
+        &mine.saved_searches,
+        &theirs.saved_searches,
+    );
     lists.recent_folders = recent(
         &base.recent_folders,
         &mine.recent_folders,
@@ -191,7 +209,9 @@ pub(super) fn merge(
     let mut lists = fields(&lists)?;
     for name in [
         "pinned",
+        "content_folders",
         "recent_folders",
+        "saved_searches",
         "folder_views",
         "folder_view_order",
     ] {
@@ -204,24 +224,46 @@ fn has(list: &[PathBuf], path: &Path) -> bool {
     list.iter().any(|p| same_path(p, path))
 }
 
-fn pins(base: &[PathBuf], mine: &[PathBuf], theirs: &[PathBuf]) -> Vec<PathBuf> {
-    let kept = |list: &[PathBuf], other: &[PathBuf]| -> Vec<PathBuf> {
-        list.iter().filter(|p| has(other, p)).cloned().collect()
+/// One list out of what two windows have made of `base`.
+fn joined<T: Clone>(base: &[T], mine: &[T], theirs: &[T], same: impl Fn(&T, &T) -> bool) -> Vec<T> {
+    let has = |list: &[T], item: &T| list.iter().any(|i| same(i, item));
+    let kept = |list: &[T], other: &[T]| -> Vec<T> {
+        list.iter().filter(|i| has(other, i)).cloned().collect()
     };
     let (before, after) = (kept(base, mine), kept(mine, base));
-    let reordered = before.iter().zip(&after).any(|(a, b)| !same_path(a, b));
+    let reordered = before.iter().zip(&after).any(|(a, b)| !same(a, b));
     // The order comes from whoever has changed it, the members from both.
     let (lead, follow) = if reordered {
         (mine, theirs)
     } else {
         (theirs, mine)
     };
-    let mut out: Vec<PathBuf> = Vec::new();
-    for p in lead.iter().chain(follow) {
+    let mut out: Vec<T> = Vec::new();
+    for item in lead.iter().chain(follow) {
         // Removed on one side: it was there, and one of them doesn't have it any more.
-        let removed = has(base, p) && !(has(mine, p) && has(theirs, p));
-        if !removed && !has(&out, p) {
-            out.push(p.clone());
+        let removed = has(base, item) && !(has(mine, item) && has(theirs, item));
+        if !removed && !has(&out, item) {
+            out.push(item.clone());
+        }
+    }
+    out
+}
+
+fn searches(
+    base: &[SavedSearch],
+    mine: &[SavedSearch],
+    theirs: &[SavedSearch],
+) -> Vec<SavedSearch> {
+    let mut out = joined(base, mine, theirs, SavedSearch::is_same);
+    for search in &mut out {
+        let name = |list: &[SavedSearch]| {
+            let found = list.iter().find(|s| s.is_same(search));
+            found.map(|s| s.name.clone())
+        };
+        let here = name(mine);
+        // Named in this window since.
+        if let Some(here) = here.filter(|here| name(base).as_ref() != Some(here)) {
+            search.name = here;
         }
     }
     out
@@ -249,7 +291,7 @@ fn recent(base: &[PathBuf], mine: &[PathBuf], theirs: &[PathBuf]) -> Vec<PathBuf
 }
 
 /// Fields of a settings file; `None` if it is damaged.
-pub(super) fn parse(bytes: &[u8]) -> Option<Map<String, Value>> {
+pub(crate) fn parse(bytes: &[u8]) -> Option<Map<String, Value>> {
     let json = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     match serde_json::from_slice(json) {
         Ok(Value::Object(fields)) => Some(fields),
@@ -286,7 +328,9 @@ mod tests {
 
     #[test]
     fn pins_of_both_windows() {
-        let merged = |base, mine, theirs| text(&pins(&list(base), &list(mine), &list(theirs)));
+        let same = |a: &PathBuf, b: &PathBuf| same_path(a, b);
+        let merged =
+            |base, mine, theirs| text(&joined(&list(base), &list(mine), &list(theirs), same));
         assert_eq!(merged("ab", "abc", "abd"), "abdc", "both added one");
         assert_eq!(merged("abc", "ab", "abcd"), "abd", "mine removed one");
         assert_eq!(merged("abc", "abcd", "ac"), "acd", "theirs removed one");
@@ -322,6 +366,8 @@ mod tests {
         one.remember_view(Path::new(r"C:\one"), view(ViewMode::Tiles));
         two.compact = true;
         two.pinned.remove(0);
+        one.content_folders = list("x");
+        two.content_folders = list("y");
         two.note_recent(Path::new(r"C:\two"));
         two.remember_view(Path::new(r"C:\two"), view(ViewMode::List));
         one.save(&file).unwrap();
@@ -329,6 +375,7 @@ mod tests {
         let both = Settings::load(&file);
         assert!(both.theme == ThemeChoice::Dark && both.compact);
         assert_eq!(text(&both.pinned), "bc");
+        assert_eq!(text(&both.content_folders), "xy");
         assert_eq!(both.recent_folders.len(), 1);
         assert_eq!(both.view_for(Path::new(r"C:\one")).mode, ViewMode::Tiles);
         assert_eq!(both.view_for(Path::new(r"C:\two")).mode, ViewMode::List);
@@ -340,6 +387,38 @@ mod tests {
         let both = Settings::load(&file);
         assert!(both.theme == ThemeChoice::Light && both.show_hidden);
         assert_eq!(text(&both.pinned), "bc", "\"a\" does not come back");
+    }
+
+    #[test]
+    fn searches_of_both_windows() {
+        let search = |name: &str, query: &str| SavedSearch {
+            name: name.into(),
+            root: None,
+            query: query.into(),
+        };
+        let (_dir, file) = start(Settings {
+            saved_searches: vec![search("a", "a"), search("b", "b"), search("c", "c")],
+            ..Settings::default()
+        });
+        let (mut one, mut two) = (Settings::load(&file), Settings::load(&file));
+        assert!(one.save_search(search("mine", "x")));
+        one.saved_searches.remove(0);
+        assert!(one.save_search(search("photos", "b")));
+        assert!(two.save_search(search("theirs", "y")));
+        assert!(two.save_search(search("music", "c")));
+        two.save(&file).unwrap();
+        one.save(&file).unwrap();
+        let both = Settings::load(&file).saved_searches;
+        let both: Vec<_> = both.iter().map(|s| (&*s.name, &*s.query)).collect();
+        assert_eq!(
+            both,
+            [
+                ("photos", "b"),
+                ("music", "c"),
+                ("theirs", "y"),
+                ("mine", "x")
+            ]
+        );
     }
 
     #[test]

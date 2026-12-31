@@ -6,12 +6,14 @@ use super::places::Places;
 use super::toolbar::{VIEW_MODES, can};
 use super::widgets;
 use crate::Action;
+use crate::action::ToolKind;
 use crate::state::App;
 use eframe::egui::{
     self, Id, Key, Modal, Modifiers, Sense, TextEdit, Ui, accesskit::Role, pos2, vec2,
 };
 use fx_core::i18n::{in_english, msg, tr, tr_msg, trf};
 use fx_core::settings::{SidePane, ThemeChoice};
+use fx_core::tags::Tag;
 use fx_core::view::{Column, GroupBy};
 use fx_core::{Location, location::same_path};
 use std::path::PathBuf;
@@ -162,7 +164,7 @@ fn commands(app: &App) -> Vec<Command> {
         Action::OpenSelectionNewTab,
     );
     add(
-        cfg!(windows) && c.disk && c.items == 1,
+        c.disk && c.items == 1,
         Icon::OpenWith,
         msg("Open with..."),
         "",
@@ -200,6 +202,27 @@ fn commands(app: &App) -> Vec<Command> {
         msg("Bulk rename"),
         "",
         Action::ShowBulkRename,
+    );
+    add(
+        true,
+        Icon::Drive,
+        msg("What takes up the space"),
+        "",
+        Action::ShowTool(ToolKind::DriveMap),
+    );
+    add(
+        true,
+        Icon::Copy,
+        msg("Find duplicate files"),
+        "",
+        Action::ShowTool(ToolKind::Duplicates),
+    );
+    add(
+        true,
+        Icon::DualPane,
+        msg("Compare folders"),
+        "",
+        Action::ShowTool(ToolKind::Compare),
     );
     add(
         c.delete,
@@ -272,7 +295,7 @@ fn commands(app: &App) -> Vec<Command> {
         Action::RestoreAll,
     );
     add(
-        app.chrome.places.bin.0 > 0,
+        app.chrome.places.bin_may_be_full(),
         Icon::Delete,
         msg("Empty Recycle Bin"),
         "",
@@ -347,6 +370,35 @@ fn commands(app: &App) -> Vec<Command> {
         "Ctrl+F",
         Action::FocusSearch,
     );
+    add(
+        matches!(app.pane().location(), Location::Search { .. }),
+        Icon::Search,
+        msg("Save this search"),
+        "",
+        Action::SaveSearch,
+    );
+    let tags = app.tags.now();
+    for tag in Tag::ALL {
+        add(
+            c.disk && any,
+            Icon::Color,
+            &in_english("Set or remove tag: {name}", &[("name", &tags.name(tag))]),
+            "",
+            Action::ToggleTag(tag),
+        );
+    }
+    for tag in tags.in_use().iter() {
+        add(
+            true,
+            Icon::Color,
+            &in_english(
+                "Show everything with tag: {name}",
+                &[("name", &tags.name(tag))],
+            ),
+            "",
+            Action::Navigate(tag.location()),
+        );
+    }
     for (n, (mode, label, icon)) in VIEW_MODES.into_iter().enumerate() {
         add(
             c.list,
@@ -465,7 +517,7 @@ fn commands(app: &App) -> Vec<Command> {
         add(true, Icon::Color, label, "", Action::SetTheme(theme));
     }
     add(
-        cfg!(windows),
+        true,
         Icon::MapDrive,
         msg("Map network drive"),
         "",

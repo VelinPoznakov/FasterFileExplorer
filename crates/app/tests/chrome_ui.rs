@@ -2,7 +2,7 @@
 use eframe::egui::accesskit::Role;
 use eframe::egui::{self, Event, Key, Modifiers, Pos2, Vec2, vec2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use fx_app::panes::Engine;
 use fx_app::state::{LoadState, RunningOp};
 use fx_app::{Action, App};
@@ -1294,6 +1294,38 @@ fn finished_operations_keep_their_line_under_the_pointer() {
     assert!(ui.query_by_label("Copy B").is_some() && b.is_finite());
 }
 
+#[test]
+fn folders_whose_contents_are_indexed() {
+    let dir = temp();
+    let deep = dir.path().join("alpha");
+    let mut ui = open_with(settings(), &[&deep], vec2(1000.0, 800.0));
+    assert!(!app(&ui).settings.content_index, "off unless asked for");
+    push(&mut ui, Action::ShowSettings);
+    let add = "Add the current folder";
+    // It is further down than the dialog is high.
+    let click = |ui: &mut Ui, label: &str| {
+        ui.get_by_role_and_label(Role::Button, label).scroll_to_me();
+        ui.run_steps(20);
+        ui.get_by_role_and_label(Role::Button, label).click();
+        ui.run_steps(3);
+    };
+    click(&mut ui, add);
+    let folders = |ui: &Ui| app(ui).settings.content_folders.clone();
+    assert_eq!(folders(&ui), std::slice::from_ref(&deep));
+    assert!(app(&ui).settings.content_index);
+    // It is on the list already: nothing happens.
+    click(&mut ui, add);
+    assert_eq!(folders(&ui).len(), 1);
+    // The folder above contains it.
+    push(&mut ui, Action::Navigate(folder(dir.path())));
+    push(&mut ui, Action::ShowSettings);
+    click(&mut ui, add);
+    assert_eq!(folders(&ui), [dir.path().to_path_buf()]);
+    let remove = format!("Remove {} from the list", dir.path().display());
+    click(&mut ui, &remove);
+    assert!(folders(&ui).is_empty());
+}
+
 // ---- repaints ----
 
 fn repaint_delay(ui: &Ui) -> Duration {
@@ -1830,4 +1862,300 @@ fn the_address_bar_has_the_names_of_the_drives() {
     push(&mut ui, Action::FocusAddress);
     let field = ui.get_by_role(Role::TextInput).value().unwrap_or_default();
     assert!(field.starts_with(&format!("{letter}\\")), "{field}");
+}
+
+/// Opens the menu of a row of the sidebar.
+fn side_menu(ui: &mut Ui, row: &str) {
+    ui.get_by_role_and_label(Role::TreeItem, row)
+        .click_secondary();
+    ui.run_steps(4);
+}
+
+fn saved(ui: &Ui) -> Vec<(String, String)> {
+    let all = app(ui).settings.saved_searches.iter();
+    all.map(|s| (s.name.clone(), s.query.clone())).collect()
+}
+
+#[test]
+fn a_search_is_saved_opened_renamed_and_removed() {
+    let dir = temp();
+    let mut ui = open_with(settings(), &[dir.path()], vec2(1300.0, 700.0));
+    assert!(ui.query_by_label("Save this search").is_none());
+    push(&mut ui, Action::Search("ext:log".into()));
+    loaded(&mut ui, 1);
+
+    click(&mut ui, "Save this search");
+    // The proposal is selected, so that typing replaces it.
+    let field = ui.get_by_role_and_label(Role::TextInput, "Name");
+    assert_eq!(field.value().unwrap(), "ext:log");
+    type_text(&mut ui, "Logs");
+    press(&mut ui, Modifiers::NONE, Key::Enter);
+    assert!(!fx_app::chrome::dialog_open(app(&ui)));
+    assert_eq!(saved(&ui), [("Logs".into(), "ext:log".into())]);
+
+    push(&mut ui, Action::Navigate(folder(dir.path())));
+    loaded(&mut ui, 1);
+    ui.get_by_role_and_label(Role::TreeItem, "Logs").click();
+    wait(&mut ui, "search", |a| {
+        let wanted = Location::Search {
+            root: Some(dir.path().to_path_buf()),
+            query: "ext:log".into(),
+        };
+        *a.pane().location() == wanted && a.pane().view.order.len() == 1
+    });
+
+    side_menu(&mut ui, "Logs");
+    ui.get_by_role_and_label(Role::MenuItem, "Rename").click();
+    ui.run_steps(3);
+    type_text(&mut ui, "Protocols");
+    press(&mut ui, Modifiers::NONE, Key::Escape);
+    assert_eq!(saved(&ui)[0].0, "Logs", "given up");
+
+    // The keyboard does the same.
+    ui.get_by_role_and_label(Role::TreeItem, "Logs").focus();
+    ui.run_steps(2);
+    press(&mut ui, Modifiers::NONE, Key::F2);
+    ui.run_steps(2);
+    type_text(&mut ui, "Protocols");
+    press(&mut ui, Modifiers::NONE, Key::Enter);
+    assert_eq!(saved(&ui), [("Protocols".into(), "ext:log".into())]);
+
+    side_menu(&mut ui, "Protocols");
+    ui.get_by_role_and_label(Role::MenuItem, "Remove").click();
+    ui.run_steps(3);
+    assert!(saved(&ui).is_empty());
+    let row = ui.query_by_role_and_label(Role::TreeItem, "Protocols");
+    assert!(row.is_none());
+}
+
+#[test]
+fn delete_on_a_saved_search_removes_it_and_no_file() {
+    let dir = temp();
+    let mut settings = settings();
+    settings.save_search(fx_core::settings::SavedSearch {
+        name: "Logs".into(),
+        root: None,
+        query: "ext:log".into(),
+    });
+    let mut ui = open(&[dir.path()]);
+    ui.state_mut().as_mut().unwrap().settings = settings;
+    press(&mut ui, CTRL, Key::A);
+    ui.get_by_role_and_label(Role::TreeItem, "Logs").focus();
+    ui.run_steps(2);
+    press(&mut ui, Modifiers::NONE, Key::Delete);
+    ui.run_steps(5);
+    assert!(saved(&ui).is_empty());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 5);
+}
+
+#[test]
+fn a_saved_search_on_a_missing_drive_says_so_and_runs_when_it_is_back() {
+    let dir = temp();
+    let root = dir.path().join("stick");
+    let mut ui = open(&[dir.path()]);
+    push(
+        &mut ui,
+        Action::Navigate(Location::Search {
+            root: Some(root.clone()),
+            query: "*.txt".into(),
+        }),
+    );
+    wait(&mut ui, "message", |a| {
+        matches!(a.pane().load, LoadState::Failed(_))
+    });
+    assert!(ui.query_by_label("Folder not found").is_some());
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("back.txt"), "x").unwrap();
+    wait(&mut ui, "drive", |a| {
+        a.pane().load == LoadState::Ready && a.pane().view.order.len() == 1
+    });
+}
+
+/// A window with its own memory, which shares the settings and the tags with the others.
+fn window(dir: &Path, settings_file: &Path) -> Ui {
+    let file = Some(settings_file.to_path_buf());
+    let mut ui = start(settings(), &[dir], vec2(1000.0, 700.0), file);
+    loaded(&mut ui, 1);
+    ui
+}
+
+#[test]
+fn two_windows_share_the_tags() {
+    use fx_core::tags::{Stored, Tag, Tags};
+    let (dir, own) = (temp(), tempfile::tempdir().unwrap());
+    let settings = own.path().join("settings.json");
+    let (one, two) = (dir.path().join("one.txt"), dir.path().join("two.txt"));
+    let on_disk = || match Tags::load(&own.path().join("tags.json")).unwrap() {
+        Stored::Tags(tags) => *tags,
+        _ => Tags::default(),
+    };
+    let mut a = window(dir.path(), &settings);
+    let mut b = window(dir.path(), &settings);
+    for (ui, path, tag) in [(&mut a, &one, Tag::Red), (&mut b, &two, Tag::Blue)] {
+        push(ui, Action::Reveal(path.clone()));
+        let file = path.clone();
+        wait(ui, "selection", move |a| {
+            a.pane().selected_paths() == [file.clone()]
+        });
+        push(ui, Action::ToggleTag(tag));
+        let before = on_disk;
+        wait_ui(ui, "saved", |_| before().of(path).contains(tag));
+    }
+    assert_eq!(on_disk().len(), 2);
+    // The other one learns about it as soon as it is used again.
+    a.event(Event::WindowFocused(false));
+    a.input_mut().focused = false;
+    a.run_steps(2);
+    a.input_mut().focused = true;
+    a.event(Event::WindowFocused(true));
+    wait(&mut a, "tags of the other window", |a| {
+        a.tags.now().of(&two).contains(Tag::Blue)
+    });
+    // What was done last before the end is saved as well.
+    push(&mut a, Action::ToggleTag(Tag::Red));
+    a.state_mut().as_mut().unwrap().shutdown();
+    b.state_mut().as_mut().unwrap().shutdown();
+    assert!(on_disk().of(&one).is_empty());
+    assert!(on_disk().of(&two).contains(Tag::Blue));
+}
+
+#[test]
+fn a_damaged_file_with_tags_is_kept_and_reported() {
+    let (dir, own) = (temp(), tempfile::tempdir().unwrap());
+    std::fs::write(own.path().join("tags.json"), "{ damaged").unwrap();
+    // Not after waiting for the folder: by then a slow computer may have shown the message long enough.
+    let file = Some(own.path().join("settings.json"));
+    let ui = &mut start(settings(), &[dir.path()], vec2(1000.0, 700.0), file);
+    wait_ui(ui, "message", |ui| {
+        ui.query_all_by_label_contains("The file with your tags was damaged.")
+            .next()
+            .is_some()
+    });
+    let kept = own.path().join("tags.json.bad");
+    assert_eq!(std::fs::read_to_string(kept).unwrap(), "{ damaged");
+}
+
+/// Waits for a page of a dialog, which then moves to the middle of the window.
+fn wait_page(ui: &mut Ui, label: &str) {
+    wait_ui(ui, label, |ui| ui.query_by_label(label).is_some());
+    ui.run_steps(4);
+}
+
+/// Not the button of the toolbar with the same name.
+fn click_enabled(ui: &mut Ui, label: &str) {
+    let button = ui
+        .get_all_by_label(label)
+        .find(|b| !b.accesskit_node().is_disabled());
+    button.expect(label).click();
+    ui.run_steps(4);
+}
+
+fn compared(left: &Path, right: &Path) -> Ui {
+    let mut ui = open(&[left]);
+    push(&mut ui, Action::ShowTool(fx_app::action::ToolKind::Compare));
+    // The keyboard is where something is missing.
+    type_text(&mut ui, &right.to_string_lossy());
+    click(&mut ui, "Compare");
+    wait_page(&mut ui, "Copy to the right");
+    ui
+}
+
+/// `alpha` and `beta` with a difference of each kind.
+fn different() -> tempfile::TempDir {
+    let dir = temp();
+    let write = |name: &str, text: &str| {
+        let path = dir.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        // Days, because the file system is not known here.
+        let time = 1_700_000_000 + 5_000_000 * u64::from(text == "changed");
+        let time = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(time);
+        file.set_modified(time).unwrap();
+    };
+    write("alpha/inside.txt", "changed");
+    write("beta/inside.txt", "old");
+    write("alpha/same.txt", "same");
+    write("beta/same.txt", "same");
+    write("alpha/new/file.txt", "new");
+    write("beta/surplus.txt", "surplus");
+    dir
+}
+
+#[test]
+fn folders_are_compared_and_copied() {
+    let dir = different();
+    let (alpha, beta) = (dir.path().join("alpha"), dir.path().join("beta"));
+    let mut ui = compared(&alpha, &beta);
+    for row in [
+        "inside.txt, Newer on the left",
+        "new, Only on the left",
+        "surplus.txt, Only on the right",
+    ] {
+        assert!(ui.query_by_label(row).is_some(), "{row}");
+    }
+    assert!(ui.query_by_label("same.txt, The same").is_none());
+    click(&mut ui, "The same (1)");
+    assert!(ui.query_by_label("same.txt, The same").is_some());
+
+    // Without what is not ticked.
+    click(&mut ui, "inside.txt, Newer on the left");
+    click(&mut ui, "Copy to the right");
+    wait_page(&mut ui, "Copied:");
+    assert!(ui.query_by_label("Replaced:").is_none());
+    assert!(!beta.join("new").exists());
+    click_enabled(&mut ui, "Back");
+    click(&mut ui, "inside.txt, Newer on the left");
+    click(&mut ui, "Copy to the right");
+    wait_page(&mut ui, "Replaced:");
+    click_enabled(&mut ui, "Copy");
+    wait(&mut ui, "copying", |a| a.undo.undo_label().is_some());
+    let read = |path: &Path| std::fs::read_to_string(path).unwrap();
+    assert_eq!(read(&beta.join("inside.txt")), "changed");
+    assert_eq!(read(&beta.join("new/file.txt")), "new");
+    assert!(beta.join("surplus.txt").exists());
+    assert!(!app(&ui).chrome.captures_keyboard(&ui.ctx), "closed");
+}
+
+#[test]
+fn a_mirror_has_to_be_asked_for() {
+    let dir = different();
+    let (alpha, beta) = (dir.path().join("alpha"), dir.path().join("beta"));
+    let mut ui = compared(&alpha, &beta);
+    click(&mut ui, "Copy to the right");
+    let mirror = format!("Also move to the {BIN} what is only in \"beta\" (1)");
+    wait_page(&mut ui, "Copied:");
+    if ui.query_by_label(&mirror).is_none() {
+        println!("not tested: the drive with the test folders has no Recycle Bin");
+        return;
+    }
+    click(&mut ui, &mirror);
+    let button = format!("Copy and move to the {BIN}");
+    wait_page(&mut ui, &button);
+    // It says which.
+    assert!(ui.query_by_label("surplus.txt").is_some());
+    assert!(beta.join("surplus.txt").exists());
+    click(&mut ui, &button);
+    wait(&mut ui, "copying", |a| a.undo.undo_label().is_some());
+    assert!(!beta.join("surplus.txt").exists());
+    assert!(beta.join("new/file.txt").exists());
+}
+
+#[test]
+fn folders_that_cannot_be_compared() {
+    let dir = temp();
+    let mut ui = open(&[dir.path()]);
+    push(&mut ui, Action::ShowTool(fx_app::action::ToolKind::Compare));
+    let inner = dir.path().join("alpha");
+    type_text(&mut ui, &inner.to_string_lossy());
+    press(&mut ui, Modifiers::NONE, Key::Enter);
+    wait_ui(&mut ui, "refusal", |ui| {
+        ui.query_by_label_contains("inside the other one").is_some()
+    });
+    ui.run_steps(4);
+    click(&mut ui, "Swap left and right");
+    let left = ui.get_by_role_and_label(Role::TextInput, "Left folder");
+    assert_eq!(left.value().unwrap_or_default(), inner.to_string_lossy());
+    press(&mut ui, Modifiers::NONE, Key::Escape);
+    assert!(ui.query_by_label("Swap left and right").is_none());
 }

@@ -194,3 +194,10 @@ pub(crate) fn yield_to_other_programs() {
     // SAFETY: concerns the current thread only.
     let _ = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0) };
 }
+
+/// For work that nobody is waiting for. Also puts what the thread reads and writes behind that of others.
+pub(crate) fn work_in_background() {
+    const QOS_CLASS_BACKGROUND: c_uint = 0x09;
+    // SAFETY: concerns the current thread only.
+    let _ = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0) };
+}

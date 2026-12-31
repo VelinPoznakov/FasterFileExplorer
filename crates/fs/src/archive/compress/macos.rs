@@ -5,6 +5,7 @@ use fx_core::entry::ATTR_DIRECTORY;
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io;
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
@@ -16,6 +17,29 @@ use zip::write::{FullFileOptions, SimpleFileOptions};
 /// Ordinary files only: a pipe would let us wait forever.
 pub(super) fn open(path: &Path) -> io::Result<File> {
     read::open(path)
+}
+
+/// Wait until the disk or the server has everything. Some cannot tell, which is no error.
+pub(super) fn flush(file: &File) -> io::Result<()> {
+    let unsupported = |e: &io::Error| {
+        matches!(
+            e.raw_os_error(),
+            Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::EINVAL | libc::ENOTTY | libc::ENOSYS)
+        )
+    };
+    match file.sync_all() {
+        Err(e) if unsupported(&e) => {}
+        result => return result,
+    }
+    // Servers know only the simple way.
+    // SAFETY: plain call with a valid descriptor.
+    if unsafe { libc::fsync(file.as_raw_fd()) } == 0 {
+        return Ok(());
+    }
+    match io::Error::last_os_error() {
+        e if unsupported(&e) => Ok(()),
+        e => Err(e),
+    }
 }
 
 /// Whether this holds nothing but the attributes of the file next to it, with which they are stored anyway.
@@ -45,6 +69,11 @@ impl Details {
             companion: apple_double::read(item)?,
             state: Some((metadata.len(), metadata.modified()?)),
         })
+    }
+
+    /// When it was opened.
+    pub fn size(&self) -> u64 {
+        self.state.map_or(0, |(size, _)| size)
     }
 
     /// Whether the item is still as it was. If not, what has been read may be a mixture that never existed.
