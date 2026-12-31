@@ -29,7 +29,7 @@ pub fn begin(settings: &Settings) {
     // Whoever has switched it off must not get it back because the settings cannot be read.
     if !settings.origin.is_unread() {
         apply(settings);
-        apply_content(settings, FIRST);
+        apply_content(settings, None, FIRST);
     }
 }
 
@@ -38,7 +38,7 @@ pub(super) fn changed(settings: &Settings, before: &Settings) {
         apply(settings);
     }
     if folders(settings) != folders(before) {
-        apply_content(settings, Duration::ZERO);
+        apply_content(settings, Some(before), Duration::ZERO);
     }
 }
 
@@ -50,23 +50,38 @@ fn folders(settings: &Settings) -> &[PathBuf] {
     }
 }
 
-fn apply_content(settings: &Settings, first: Duration) {
+/// `before`: what this window had until now, or nothing at the start of the program.
+fn apply_content(settings: &Settings, before: Option<&Settings>, first: Duration) {
+    /// What was applied last.
+    type Applied = Option<Vec<PathBuf>>;
     static WANTED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
-    static TURN: Mutex<()> = Mutex::new(());
+    static TURN: Mutex<Applied> = Mutex::new(None);
     let Some(dir) = CONTENT_DIR.get() else { return };
     *WANTED.lock() = folders(settings).to_vec();
+    let is_on = settings.content_index;
+    let before = before.map(|b| folders(b).to_vec());
     let _ = std::thread::Builder::new()
         .name("fx-index-switch".into())
         .spawn(move || {
             // See `apply`.
-            let _turn = TURN.lock();
+            let mut applied = TURN.lock();
             let folders = WANTED.lock().clone();
             fx_fs::content_index::stop();
-            if folders.is_empty() {
-                fx_fs::content_index::forget(dir);
+            if is_on {
+                let before = applied.take().or(before);
+                fx_fs::content_index::choose(dir, before.as_deref(), &folders);
             } else {
-                fx_fs::content_index::start(dir.clone(), folders, first);
+                // Also what other windows have added.
+                fx_fs::content_index::forget(dir);
             }
+            if !folders.is_empty() {
+                // Settings and indexes change all the time.
+                let ours = dir.parent().map(PathBuf::from);
+                let settings = crate::settings_file().and_then(|f| Some(f.parent()?.into()));
+                let own = ours.into_iter().chain(settings).collect();
+                fx_fs::content_index::start(dir.clone(), folders.clone(), own, first);
+            }
+            *applied = Some(folders);
         });
 }
 

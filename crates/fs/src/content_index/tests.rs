@@ -23,7 +23,7 @@ impl Fixture {
         let root = tmp.path().join("root");
         fs::create_dir(&root).unwrap();
         let store = Self::store(&tmp.path().join("index"), &root);
-        fs::create_dir(&store.dir).unwrap();
+        choose(&store.dir, None, std::slice::from_ref(&root));
         Self {
             _tmp: tmp,
             root,
@@ -232,12 +232,12 @@ fn random_texts_and_needles() {
     let mut index = f.store.open(system::place(&f.root).unwrap()).unwrap();
     index
         .read(&|| false, &mut |r| {
-            known.insert(r.id, r.bits.to_vec());
+            known.insert(r.id, r.bits.unwrap().to_vec());
         })
         .unwrap();
     let known: Vec<&Vec<u8>> = files
         .iter()
-        .map(|(path, _)| &known[&system::state(&File::open(path).unwrap()).unwrap().0])
+        .map(|(path, _)| &known[&system::id(&File::open(path).unwrap()).unwrap()])
         .collect();
     let (mut cases, mut hits, mut avoided) = (0, 0, 0);
     let mut buffers = Buffers::new();
@@ -480,9 +480,150 @@ fn very_large_files_are_read() {
     f.write("binary", b"\0elephant");
     f.write("empty", b"");
     f.build(Trust::Nothing);
-    assert_eq!((f.header().files, f.header().skipped), (2, 0));
+    // On the large one there is a note at most.
+    let files = if system::FOLLOWS { 3 } else { 2 };
+    assert_eq!((f.header().files, f.header().skipped), (files, 0));
     assert_eq!(f.find("word word"), ["large"]);
     assert!(f.find("elephant").is_empty());
+}
+
+/// Texts with too many different parts are read by every search, and not tried again before they change.
+#[test]
+fn what_is_of_no_use_is_not_tried_again() {
+    let f = Fixture::new();
+    let mut random = Random(5);
+    let mut strange = || -> String {
+        let letter = |c: u64| char::from_u32(0x4E00 + (c % 20_000) as u32).unwrap();
+        (0..700_000)
+            .map(|_| letter(random.below(20_000) as u64))
+            .collect()
+    };
+    let path = f.write("strange", strange());
+    f.write("other", "some words");
+    f.build(Trust::Nothing);
+    let known = |f: &Fixture| {
+        f.find("some words");
+        let state = f.store.folders[0].state.lock();
+        let state = state.as_ref().unwrap();
+        (
+            state.files.len(),
+            state.always.len(),
+            state.changed.len() + state.new.len(),
+        )
+    };
+    assert_eq!(known(&f), (1, 1, 0));
+    f.build(Trust::Changes);
+    f.build(Trust::Nothing);
+    assert_eq!(known(&f), (1, 1, 0));
+    // Nobody needs a new index because of it.
+    fs::write(&path, strange() + "elephant").unwrap();
+    assert_eq!(known(&f), (1, 1, 0));
+    assert_eq!(f.find("elephant"), ["strange"]);
+    fs::write(&path, "short").unwrap();
+    assert_eq!(f.find("short"), ["strange"]);
+    f.build(Trust::Changes);
+    assert_eq!(known(&f), (2, 0, 0));
+    assert_eq!(f.find("short"), ["strange"]);
+}
+
+/// However often it is made anew, and whatever comes from the one before.
+#[test]
+fn all_index_files_have_one_limit() {
+    const ROOM: u64 = 20_000;
+    let f = Fixture::new();
+    let store = |f: &Fixture| {
+        Arc::new(Store {
+            room: ROOM,
+            too_fresh: 0,
+            ..Store::new(f.store.dir.clone(), vec![f.root.clone()])
+        })
+    };
+    let mut random = Random(6);
+    let mut f = Fixture {
+        store: store(&f),
+        ..f
+    };
+    let mut write = |f: &Fixture, i: usize| {
+        let text = random.text(900);
+        f.write(&format!("{i}"), format!("{text} number {i} end"));
+    };
+    (0..60).for_each(|i| write(&f, i));
+    let mut sizes = Vec::new();
+    for round in 0..6 {
+        f.build(if round % 3 == 0 {
+            Trust::Nothing
+        } else {
+            Trust::Changes
+        });
+        sizes.push(f.store.size(None));
+        // Those with a record change, or others do.
+        (round * 7..round * 7 + 20).for_each(|i| write(&f, i));
+        for i in [0, 30, 59] {
+            assert_eq!(f.find(&format!("number {i} end")).len(), 1);
+        }
+    }
+    assert!(
+        sizes.iter().all(|s| (ROOM / 2..=ROOM).contains(s)),
+        "{sizes:?}"
+    );
+    // The index of another folder leaves less.
+    let other = f.root.join("0-other");
+    fs::create_dir(&other).unwrap();
+    let place = system::place(&other).unwrap();
+    fs::write(f.store.path(place), vec![0; 15_000]).unwrap();
+    f.store = store(&f);
+    for trust in [Trust::Changes, Trust::Nothing] {
+        f.build(trust);
+        assert!(f.store.size(None) <= ROOM, "{}", f.store.size(None));
+    }
+    assert_eq!(f.find("number 59 end").len(), 1);
+}
+
+#[test]
+fn folders_of_the_program_are_left_out() {
+    let f = Fixture::new();
+    f.write("a", "some words");
+    f.write("Program/settings", "an elephant");
+    f.write("other/program/b", "other words");
+    let store = Arc::new(Store {
+        too_fresh: 0,
+        own: vec![f.root.join("Program")],
+        ..Store::new(f.store.dir.clone(), vec![f.root.clone()])
+    });
+    let f = Fixture { store, ..f };
+    f.build(Trust::Nothing);
+    assert_eq!(f.header().files, 2);
+    assert_eq!(f.find("elephant"), ["settings"]);
+    f.write("Program/settings", "a tiger");
+    assert_eq!(f.find("tiger"), ["settings"]);
+    let state = f.store.folders[0].state.lock();
+    assert!(state.as_ref().unwrap().new.is_empty());
+}
+
+/// Another window takes the folder from the list while the index is being made.
+#[test]
+fn an_index_that_is_not_wanted_any_more() {
+    let f = Fixture::new();
+    f.write("a", "some words");
+    f.build(Trust::Nothing);
+    let place = system::place(&f.root).unwrap();
+    let build = || {
+        let turn = f.store.turn().unwrap();
+        let folder = &f.store.folders[0];
+        f.store
+            .build(folder, Trust::Nothing, &CancelToken::new(), &turn)
+    };
+    let other = f.root.with_file_name("other");
+    fs::create_dir(&other).unwrap();
+    choose(
+        &f.store.dir,
+        Some(std::slice::from_ref(&f.root)),
+        std::slice::from_ref(&other),
+    );
+    assert!(!f.store.path(place).exists());
+    assert_eq!(build().unwrap_err().kind(), io::ErrorKind::Interrupted);
+    assert!(!f.store.path(place).exists() && !f.store.dir.join(UNFINISHED).exists());
+    assert_eq!(f.find("some words"), ["a"]);
 }
 
 #[test]
@@ -556,6 +697,9 @@ fn only_searches_that_it_can_help_use_it() {
     );
     assert!(!filter(&f.root.with_file_name("root2"), &["words"]));
 }
+
+#[cfg(windows)]
+mod windows;
 
 /// `cargo test -p fx_fs --release -- --ignored --nocapture --test-threads 1 bench_content_index`, with a folder in
 /// `FX_BENCH_DIR`, or the sources of all libraries that cargo has loaded. Nothing in it is changed.

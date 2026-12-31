@@ -72,10 +72,15 @@ impl Grams {
         self.numbers.len() > MOST
     }
 
+    /// How many bytes `write` appends.
+    pub fn len(&self) -> usize {
+        (self.numbers.len() * ROOM).div_ceil(64) * 8
+    }
+
     /// Appends the bits. None at all for a text that has no three characters.
     pub fn write(&self, out: &mut Vec<u8>) {
         let start = out.len();
-        out.resize(start + (self.numbers.len() * ROOM).div_ceil(64) * 8, 0);
+        out.resize(start + self.len(), 0);
         let bits = &mut out[start..];
         for &number in &self.numbers {
             let (at, bit) = place(number, bits.len());

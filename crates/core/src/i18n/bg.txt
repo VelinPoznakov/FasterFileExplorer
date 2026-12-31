@@ -2332,8 +2332,8 @@ tr: Търсене в съдържанието на файлове
 en: Index the contents of these folders
 tr: Индексиране на съдържанието на тези папки
 
-en: Searches for text inside the files of these folders get faster. The index is stored only on this computer. It does not hold the texts, but numbers made from groups of three letters.
-tr: Търсенето на текст във файловете в тези папки става по-бързо. Индексът се пази само на този компютър. В него няма текстове, а числа, получени от групи от по три букви.
+en: Searches for text inside the files of these folders get faster. The index is stored only on this computer. It does not hold the texts, but numbers made from groups of three letters. It lies in your user folder and is not encrypted; encrypted files are left out.
+tr: Търсенето на текст във файловете в тези папки става по-бързо. Индексът се пази само на този компютър. В него няма текстове, а числа, получени от групи от по три букви. Намира се в потребителската ви папка и не е шифрован; шифрованите файлове се пропускат.
 
 en: Add the current folder
 tr: Добавяне на текущата папка

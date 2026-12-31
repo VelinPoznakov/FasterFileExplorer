@@ -3,14 +3,16 @@
 //!
 //! It only ever says which files *cannot* contain what is wanted. All others are read as they are without it, and so is
 //! every file of which it is not certain that it still is as it was when it was indexed. So the results are the same with
-//! and without it. How a changed file is noticed depends on the system: see `system`.
+//! and without it, but for one thing: what a program writes to a file by way of its memory (a mapping) is noticed only when
+//! the system writes it to the drive. How a changed file is noticed depends on the system: see `system`.
 //!
 //! For each file there is a number for every three characters in a row (see `grams`), and no text. Names are not needed
 //! either: files are known by the numbers that the file system gives them.
 //!
 //! The index is read from its file when a search begins, one piece at a time. What stays in memory is 8 bytes for each file
-//! and folder, about 0.1 MB for 10,000 files; during a search it is up to 0.3 MB more, and during an update up to 1 MB.
+//! and folder, about 0.1 MB for 10,000 files; during a search it is up to 0.3 MB more, and during an update up to 2 MB.
 mod build;
+mod chosen;
 mod file;
 mod grams;
 mod keeper;
@@ -18,14 +20,10 @@ mod keeper;
 #[cfg_attr(target_os = "macos", path = "content_index/macos.rs")]
 mod system;
 
-pub use keeper::{Status, forget, start, status, stop};
-
-#[cfg(target_os = "macos")]
-use system::Identity;
+pub use chosen::{choose, forget};
+pub use keeper::{Status, start, status, stop};
 
 use crate::content::Needles;
-#[cfg(windows)]
-use crate::index::Identity;
 use crate::list;
 use file::{Header, Index, Stamp};
 use fx_core::Entry;
@@ -38,6 +36,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, OnceLock};
+use system::Identity;
 
 /// The index files in one folder.
 pub(crate) struct Store {
@@ -45,6 +44,10 @@ pub(crate) struct Store {
     folders: Vec<Folder>,
     /// Files changed in this time before now are left for later: two changes one after the other may have the same date.
     too_fresh: u64,
+    /// Bytes for all index files.
+    room: u64,
+    /// Folders of the program itself, which are not indexed.
+    own: Vec<PathBuf>,
 }
 
 /// One that the user has chosen.
@@ -63,6 +66,8 @@ struct State {
     len: u64,
     /// Sorted.
     files: Vec<u64>,
+    /// Those that are read anyway, so that it does not matter whether they change. Sorted.
+    always: Vec<u64>,
     /// Sorted.
     folders: Vec<u64>,
     /// Up to here the changes are known.
@@ -76,13 +81,19 @@ struct State {
 impl State {
     fn load(index: &mut Index, stop: &dyn Fn() -> bool) -> io::Result<Self> {
         let mut files = Vec::with_capacity(index.header.files.min(1 << 20) as usize);
-        let mut folders = index.read(stop, &mut |record| files.push(record.id))?;
+        let mut always = Vec::new();
+        let mut folders = index.read(stop, &mut |record| match record.bits {
+            Some(_) => files.push(record.id),
+            None => always.push(record.id),
+        })?;
         files.sort_unstable();
+        always.sort_unstable();
         folders.sort_unstable();
         Ok(Self {
             header: index.header,
             len: index.len,
             files,
+            always,
             folders,
             next: index.header.next,
             changed: Arc::default(),
@@ -96,7 +107,9 @@ impl State {
         let mut each = |item: u64, parent: u64, is_folder: bool| {
             if !is_folder && self.files.binary_search(&item).is_ok() {
                 changed.insert(item);
-            } else if self.folders.binary_search(&parent).is_ok() {
+            } else if self.folders.binary_search(&parent).is_ok()
+                && self.always.binary_search(&item).is_err()
+            {
                 self.new.insert(item);
             }
         };
@@ -117,12 +130,13 @@ impl Store {
             dir,
             folders: folders.into_iter().map(folder).collect(),
             too_fresh: 2 * system::SECOND,
+            room: build::ROOM,
+            own: Vec::new(),
         }
     }
 
     fn path(&self, place: Identity) -> PathBuf {
-        let Identity { volume, id } = place;
-        self.dir.join(format!("{volume:016x}-{id:016x}.{INDEX}"))
+        path(&self.dir, place)
     }
 
     /// The index file of a folder, if it is a good one.
@@ -186,6 +200,11 @@ impl Store {
 
 /// The ending of index files.
 const INDEX: &str = "text";
+
+fn path(dir: &Path, place: Identity) -> PathBuf {
+    let Identity { volume, id } = place;
+    dir.join(format!("{volume:016x}-{id:016x}.{INDEX}"))
+}
 
 struct RuledOut {
     volume: u64,

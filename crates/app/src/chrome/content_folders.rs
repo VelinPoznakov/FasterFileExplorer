@@ -29,7 +29,7 @@ pub(super) fn settings_section(ui: &mut Ui, app: &mut App, t: &Theme) {
         ui,
         t,
         tr(
-            "Searches for text inside the files of these folders get faster. The index is stored only on this computer. It does not hold the texts, but numbers made from groups of three letters.",
+            "Searches for text inside the files of these folders get faster. The index is stored only on this computer. It does not hold the texts, but numbers made from groups of three letters. It lies in your user folder and is not encrypted; encrypted files are left out.",
         ),
     );
     let mut removed = None;
