@@ -241,7 +241,7 @@ fn random_texts_and_needles() {
         .collect();
     let (mut cases, mut hits, mut avoided) = (0, 0, 0);
     let mut buffers = Buffers::new();
-    for round in 0..3000 {
+    for round in 0..4000 {
         let from = random.below(files.len());
         let mut texts = vec![random.needle(&files[from].1)];
         if random.below(4) == 0 {

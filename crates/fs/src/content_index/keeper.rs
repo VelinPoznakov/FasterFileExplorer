@@ -171,6 +171,8 @@ impl Store {
         kept.had_one = is_there;
         self.look(folder, place, cancel);
         let Ok((_, first, next)) = system::position(&folder.path) else {
+            // The list of changes has been switched off for this drive.
+            *folder.status.lock() = Status::Impossible;
             return;
         };
         let need = need(folder.state.lock().as_ref(), (first, next), system::now());
