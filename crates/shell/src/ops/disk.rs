@@ -52,7 +52,7 @@ use windows::Win32::System::Ioctl::{
     STORAGE_PROPERTY_ID, STORAGE_PROPERTY_QUERY, StorageAdapterProperty,
     StorageDeviceSeekPenaltyProperty,
 };
-use windows::Win32::System::WindowsProgramming::{DRIVE_FIXED, DRIVE_REMOVABLE};
+use windows::Win32::System::WindowsProgramming::{DRIVE_FIXED, DRIVE_REMOTE, DRIVE_REMOVABLE};
 use windows::core::{BOOL, Error, HSTRING, PWSTR};
 
 /// Why a step did not happen.
@@ -848,6 +848,12 @@ fn root_of(path: &Path) -> Option<HSTRING> {
     // SAFETY: the buffer is passed with its length.
     unsafe { GetVolumePathNameW(&verbatim(path), &mut buf) }.ok()?;
     Some(HSTRING::from(from_buf(&buf).as_os_str()))
+}
+
+/// On another computer, or on this one by way of the network.
+pub fn is_remote(folder: &Path) -> bool {
+    // SAFETY: valid string.
+    root_of(folder).is_none_or(|root| unsafe { GetDriveTypeW(&root) } == DRIVE_REMOTE)
 }
 
 /// Whether files in this folder get their times from the clock of this computer, and in a way that is known. Not on a

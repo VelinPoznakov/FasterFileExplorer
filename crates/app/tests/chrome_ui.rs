@@ -2,7 +2,7 @@
 use eframe::egui::accesskit::Role;
 use eframe::egui::{self, Event, Key, Modifiers, Pos2, Vec2, vec2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use fx_app::panes::Engine;
 use fx_app::state::{LoadState, RunningOp};
 use fx_app::{Action, App};
@@ -1999,4 +1999,129 @@ fn a_damaged_file_with_tags_is_kept_and_reported() {
     });
     let kept = own.path().join("tags.json.bad");
     assert_eq!(std::fs::read_to_string(kept).unwrap(), "{ damaged");
+}
+
+/// Waits for a page of a dialog, which then moves to the middle of the window.
+fn wait_page(ui: &mut Ui, label: &str) {
+    wait_ui(ui, label, |ui| ui.query_by_label(label).is_some());
+    ui.run_steps(4);
+}
+
+/// Not the button of the toolbar with the same name.
+fn click_enabled(ui: &mut Ui, label: &str) {
+    let button = ui
+        .get_all_by_label(label)
+        .find(|b| !b.accesskit_node().is_disabled());
+    button.expect(label).click();
+    ui.run_steps(4);
+}
+
+fn compared(left: &Path, right: &Path) -> Ui {
+    let mut ui = open(&[left]);
+    push(&mut ui, Action::ShowTool(fx_app::action::ToolKind::Compare));
+    // The keyboard is where something is missing.
+    type_text(&mut ui, &right.to_string_lossy());
+    click(&mut ui, "Compare");
+    wait_page(&mut ui, "Copy to the right");
+    ui
+}
+
+/// `alpha` and `beta` with a difference of each kind.
+fn different() -> tempfile::TempDir {
+    let dir = temp();
+    let write = |name: &str, text: &str| {
+        let path = dir.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        // Days, because the file system is not known here.
+        let time = 1_700_000_000 + 5_000_000 * u64::from(text == "changed");
+        let time = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(time);
+        file.set_modified(time).unwrap();
+    };
+    write("alpha/inside.txt", "changed");
+    write("beta/inside.txt", "old");
+    write("alpha/same.txt", "same");
+    write("beta/same.txt", "same");
+    write("alpha/new/file.txt", "new");
+    write("beta/surplus.txt", "surplus");
+    dir
+}
+
+#[test]
+fn folders_are_compared_and_copied() {
+    let dir = different();
+    let (alpha, beta) = (dir.path().join("alpha"), dir.path().join("beta"));
+    let mut ui = compared(&alpha, &beta);
+    for row in [
+        "inside.txt, Newer on the left",
+        "new, Only on the left",
+        "surplus.txt, Only on the right",
+    ] {
+        assert!(ui.query_by_label(row).is_some(), "{row}");
+    }
+    assert!(ui.query_by_label("same.txt, The same").is_none());
+    click(&mut ui, "The same (1)");
+    assert!(ui.query_by_label("same.txt, The same").is_some());
+
+    // Without what is not ticked.
+    click(&mut ui, "inside.txt, Newer on the left");
+    click(&mut ui, "Copy to the right");
+    wait_page(&mut ui, "Copied:");
+    assert!(ui.query_by_label("Replaced:").is_none());
+    assert!(!beta.join("new").exists());
+    click_enabled(&mut ui, "Back");
+    click(&mut ui, "inside.txt, Newer on the left");
+    click(&mut ui, "Copy to the right");
+    wait_page(&mut ui, "Replaced:");
+    click_enabled(&mut ui, "Copy");
+    wait(&mut ui, "copying", |a| a.undo.undo_label().is_some());
+    let read = |path: &Path| std::fs::read_to_string(path).unwrap();
+    assert_eq!(read(&beta.join("inside.txt")), "changed");
+    assert_eq!(read(&beta.join("new/file.txt")), "new");
+    assert!(beta.join("surplus.txt").exists());
+    assert!(!app(&ui).chrome.captures_keyboard(&ui.ctx), "closed");
+}
+
+#[test]
+fn a_mirror_has_to_be_asked_for() {
+    let dir = different();
+    let (alpha, beta) = (dir.path().join("alpha"), dir.path().join("beta"));
+    let mut ui = compared(&alpha, &beta);
+    click(&mut ui, "Copy to the right");
+    let mirror = format!("Also move to the {BIN} what is only in \"beta\" (1)");
+    wait_page(&mut ui, "Copied:");
+    if ui.query_by_label(&mirror).is_none() {
+        println!("not tested: the drive with the test folders has no Recycle Bin");
+        return;
+    }
+    click(&mut ui, &mirror);
+    let button = format!("Copy and move to the {BIN}");
+    wait_page(&mut ui, &button);
+    // It says which.
+    assert!(ui.query_by_label("surplus.txt").is_some());
+    assert!(beta.join("surplus.txt").exists());
+    click(&mut ui, &button);
+    wait(&mut ui, "copying", |a| a.undo.undo_label().is_some());
+    assert!(!beta.join("surplus.txt").exists());
+    assert!(beta.join("new/file.txt").exists());
+}
+
+#[test]
+fn folders_that_cannot_be_compared() {
+    let dir = temp();
+    let mut ui = open(&[dir.path()]);
+    push(&mut ui, Action::ShowTool(fx_app::action::ToolKind::Compare));
+    let inner = dir.path().join("alpha");
+    type_text(&mut ui, &inner.to_string_lossy());
+    press(&mut ui, Modifiers::NONE, Key::Enter);
+    wait_ui(&mut ui, "refusal", |ui| {
+        ui.query_by_label_contains("inside the other one").is_some()
+    });
+    ui.run_steps(4);
+    click(&mut ui, "Swap left and right");
+    let left = ui.get_by_role_and_label(Role::TextInput, "Left folder");
+    assert_eq!(left.value().unwrap_or_default(), inner.to_string_lossy());
+    press(&mut ui, Modifiers::NONE, Key::Escape);
+    assert!(ui.query_by_label("Swap left and right").is_none());
 }

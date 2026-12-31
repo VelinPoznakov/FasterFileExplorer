@@ -1,9 +1,10 @@
 //! Feedback from the copy engine: progress, cancel, pause and what happened to each item.
 use super::names::{exact, key, leaf};
+use super::sync::CHANGED;
 use crate::places::attributes;
 use crate::util::{hresult_message, item_path, pump_pending};
 use fx_core::ops::{
-    Conflict, OpControl, OpError, OpOutcome, OpProgress, OpRecord, Resolution, Wake,
+    Conflict, OpControl, OpError, OpOutcome, OpProgress, OpRecord, Replace, Resolution, Wake,
 };
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
@@ -11,6 +12,7 @@ use std::ffi::OsStr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{E_ABORT, ERROR_CANCELLED};
 use windows::Win32::UI::Shell::*;
@@ -81,6 +83,20 @@ pub struct Shared {
     control: Arc<OpControl>,
     wake: Wake,
     state: Mutex<State>,
+    /// By the place where they are.
+    agreed: Mutex<HashMap<PathBuf, Replace>>,
+    whole: Mutex<Option<Whole>>,
+    /// Nothing may be deleted that the Recycle Bin does not take, whoever agrees to it.
+    only_recycle: AtomicBool,
+}
+
+/// Progress of several copies together.
+#[derive(Default)]
+struct Whole {
+    total: u64,
+    /// When the current one began.
+    before: u64,
+    reached: u64,
 }
 
 struct State {
@@ -156,6 +172,9 @@ impl Shared {
             control,
             wake,
             state: Mutex::new(state),
+            agreed: Mutex::default(),
+            whole: Mutex::default(),
+            only_recycle: AtomicBool::new(false),
         }
     }
 
@@ -236,12 +255,20 @@ impl Shared {
         &self.control
     }
 
+    /// Items for which an error has been reported.
+    pub fn failed(&self) -> HashSet<PathBuf> {
+        let errors = &self.state.lock().out.errors;
+        errors.iter().map(|e| e.path.clone()).collect()
+    }
     pub fn error_count(&self) -> usize {
         self.state.lock().out.errors.len()
     }
 
     /// Has the user decide about collisions. `None` = cancelled.
     pub fn ask(&self, conflicts: Vec<Conflict>) -> Option<Vec<Resolution>> {
+        if self.whole.lock().is_some() {
+            return Some(self.as_agreed(&conflicts));
+        }
         let answers = self.control.ask(conflicts, &self.wake);
         if answers.is_none() {
             self.set_cancelled();
@@ -249,11 +276,62 @@ impl Shared {
         answers
     }
 
+    /// What nobody could have expected when it was agreed to is left alone.
+    fn as_agreed(&self, conflicts: &[Conflict]) -> Vec<Resolution> {
+        let agreed = self.agreed.lock();
+        let answer = |conflict: &Conflict| {
+            if conflict.is_agreed(&agreed) {
+                return Resolution::Replace;
+            }
+            self.error(&conflict.target.path, CHANGED);
+            Resolution::Skip
+        };
+        conflicts.iter().map(answer).collect()
+    }
+
+    /// These files may be replaced without another question, as long as nothing has changed.
+    pub fn agree(&self, files: &[Replace]) {
+        let place = |r: &Replace| Some((r.dest_dir.join(r.source.path.file_name()?), r.clone()));
+        self.agreed.lock().extend(files.iter().filter_map(place));
+    }
+
+    /// Several copies follow that are to look like a single one, and about which there are no questions.
+    pub fn begin_whole(&self, bytes: u64) {
+        *self.whole.lock() = Some(Whole {
+            total: bytes,
+            ..Whole::default()
+        });
+    }
+    pub fn next_part(&self) {
+        if let Some(whole) = &mut *self.whole.lock() {
+            whole.before = whole.reached;
+        }
+    }
+    pub fn end_whole(&self) {
+        *self.whole.lock() = None;
+    }
+
+    /// See the field.
+    pub fn only_recycle(&self, on: bool) {
+        self.only_recycle.store(on, Ordering::Relaxed);
+    }
+
     /// Progress of our own engine.
     pub fn show(&self, current: Option<&OsStr>, done: u64, total: u64, in_bytes: bool) {
         {
             let mut progress = self.progress.lock();
-            (progress.done, progress.total, progress.in_bytes) = (done.min(total), total, in_bytes);
+            match &mut *self.whole.lock() {
+                Some(whole) if in_bytes => {
+                    whole.reached = whole.before + done.min(total);
+                    let all = whole.total.max(whole.before + total);
+                    (progress.done, progress.total, progress.in_bytes) = (whole.reached, all, true);
+                }
+                Some(_) => {}
+                None => {
+                    (progress.done, progress.total, progress.in_bytes) =
+                        (done.min(total), total, in_bytes);
+                }
+            }
             if let Some(name) = current {
                 progress.current = name.to_string_lossy().into_owned();
             }
@@ -529,7 +607,13 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
             });
         Ok(())
     }
-    fn PreDeleteItem(&self, _: u32, item: Ref<IShellItem>) -> Result<()> {
+    fn PreDeleteItem(&self, flags: u32, item: Ref<IShellItem>) -> Result<()> {
+        // Without this flag the item would be deleted for good.
+        if self.shared.only_recycle.load(Ordering::Relaxed)
+            && flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 == 0
+        {
+            return Err(COPYENGINE_E_RECYCLE_BIN_NOT_FOUND.into());
+        }
         self.shared.before(item, None, &PCWSTR::null())
     }
     fn PostDeleteItem(
@@ -591,7 +675,7 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         Ok(())
     }
     fn UpdateProgress(&self, total: u32, done: u32) -> Result<()> {
-        {
+        if self.shared.whole.lock().is_none() {
             let mut progress = self.shared.progress.lock();
             progress.in_bytes = false;
             (progress.total, progress.done) = (u64::from(total), u64::from(done.min(total)));

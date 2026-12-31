@@ -12,6 +12,8 @@ mod guard;
 mod names;
 mod removing;
 mod shared;
+#[path = "../ops/sync.rs"]
+mod sync;
 mod transfer;
 mod trash;
 mod tree;
@@ -22,6 +24,9 @@ mod emptying_tests;
 mod model_tests;
 #[cfg(test)]
 mod safety_tests;
+#[cfg(test)]
+#[path = "../ops/sync_tests.rs"]
+mod sync_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -83,6 +88,9 @@ struct Knobs {
     /// The folder with the Trash that may be emptied. Without it, no test can empty any.
     #[cfg(test)]
     home: Option<PathBuf>,
+    /// Stands for the Trash.
+    #[cfg(test)]
+    bin: Option<PathBuf>,
 }
 
 /// Called at the moments below with the name of the item. An error number makes the step fail.
@@ -247,6 +255,7 @@ impl Engine {
             OpRequest::Restore { items } => self.restore(&items),
             OpRequest::MoveExact { pairs } => self.move_exact(&pairs),
             OpRequest::EmptyTrash { items, seen } => emptying::run(self, &items, &seen),
+            OpRequest::Sync(plan) => self.sync(*plan),
             // Nobody has said what would be lost.
             OpRequest::EmptyRecycleBin => self.shared.error(
                 Path::new(""),
@@ -257,7 +266,7 @@ impl Engine {
                 self.shared.error(&zip, text);
             }
             OpRequest::Batch(steps) => {
-                for step in steps {
+                for step in self.with_successors_kept(steps) {
                     if self.shared.cancelled() {
                         break;
                     }
@@ -642,7 +651,16 @@ impl Engine {
         !self.knobs.other_volume && item.facts.device == dest.facts.device
     }
 
+    /// What cannot go to the Trash stays: the system deletes nothing for good.
+    fn recycle(&self, paths: &[PathBuf]) {
+        self.delete(paths, false);
+    }
+
     fn delete(&self, paths: &[PathBuf], permanent: bool) {
+        #[cfg(test)]
+        if let Some(bin) = self.knobs.bin.as_ref().filter(|_| !permanent) {
+            return sync_tests::recycle(&self.shared, paths, bin);
+        }
         let mut items = self.select(paths, true, WHOLE_DRIVE);
         items.retain(|item| match self.refusal(item) {
             Some(refusal) => {

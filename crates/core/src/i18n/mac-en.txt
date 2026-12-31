@@ -100,3 +100,45 @@ tr: Connect to server...
 
 en: Nothing found. Network discovery may be switched off. You can type \\server\share in the address bar.
 tr: This app does not look for computers by itself on a Mac. Connect to a server with its address.
+
+en: Also move to the Recycle Bin what is only in "{folder}" ({n})
+tr: Also move to the Trash what is only in "{folder}" ({n})
+
+en: What is only in "{folder}" stays, because this drive has no Recycle Bin.
+tr: What is only in "{folder}" stays, because this drive has no Trash.
+
+en: Copy and move to the Recycle Bin
+tr: Copy and move to the Trash
+
+en: Moved to the Recycle Bin:
+tr: Moved to the Trash:
+
+en: The old versions of replaced files go to the Recycle Bin.
+tr: The old versions of replaced files go to the Trash.
+
+en: This drive has no Recycle Bin. The old versions of replaced files cannot be brought back.
+tr: This drive has no Trash. The old versions of replaced files cannot be brought back.
+
+en: These go to the Recycle Bin
+tr: These go to the Trash
+
+msg: Not everything could be copied. So nothing superfluous was moved to the Recycle Bin.
+tr: Not everything could be copied. So nothing superfluous was moved to the Trash.
+
+en: What is only in "{folder}" stays, because all of this may be too much for the Recycle Bin.
+tr: What is only in "{folder}" stays, because all of this may be too much for the Trash.
+
+en: This may be too much for the Recycle Bin. The old versions of replaced files cannot be brought back.
+tr: This may be too much for the Trash. The old versions of replaced files cannot be brought back.
+
+msg: The old item is gone, but it has not arrived in the Recycle Bin.
+tr: The old item is gone, but it has not arrived in the Trash.
+
+msg: The old item could not be put back. It is in the Recycle Bin.
+tr: The old item could not be put back. It is in the Trash.
+
+msg: The old version is not in the Recycle Bin any more. So the new one was left where it is.
+tr: The old version is not in the Trash any more. So the new one was left where it is.
+
+msg: It is not certain that one of these folders is not inside the other one. So nothing was moved to the Recycle Bin.
+tr: It is not certain that one of these folders is not inside the other one. So nothing was moved to the Trash.

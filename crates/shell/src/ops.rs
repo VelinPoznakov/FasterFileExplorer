@@ -27,6 +27,9 @@ mod same;
 mod sink;
 #[cfg(test)]
 mod speed_tests;
+mod sync;
+#[cfg(test)]
+mod sync_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -160,6 +163,9 @@ struct Engine {
     check: bool,
     guard: OnceCell<Guard>,
     items: RefCell<Items>,
+    /// Stands for the Recycle Bin (for tests).
+    #[cfg(test)]
+    bin: Option<PathBuf>,
     /// Only entered when Windows' engine is needed. Last, because COM objects must be gone before it is left.
     com: OnceCell<Apartment>,
 }
@@ -207,6 +213,8 @@ impl Engine {
             no_streams: false,
             no_order: false,
             check: false,
+            #[cfg(test)]
+            bin: None,
             guard: OnceCell::new(),
             items: RefCell::default(),
             com: OnceCell::new(),
@@ -238,12 +246,13 @@ impl Engine {
             OpRequest::EmptyTrash { .. } => {
                 self.shared.error(Path::new(""), "Only macOS has a Trash.");
             }
+            OpRequest::Sync(plan) => self.sync(*plan),
             OpRequest::Compress { zip, .. } | OpRequest::Extract { zip, .. } => {
                 self.shared
                     .error(&zip, "Archives are not handled by this engine.");
             }
             OpRequest::Batch(steps) => {
-                for step in steps {
+                for step in self.with_successors_kept(steps) {
                     if self.shared.cancelled() {
                         break;
                     }
@@ -559,7 +568,18 @@ impl Engine {
             }
     }
 
+    /// What cannot go to the Recycle Bin stays.
+    fn recycle(&self, paths: &[PathBuf]) {
+        self.shared.only_recycle(true);
+        self.delete(paths, false);
+        self.shared.only_recycle(false);
+    }
+
     fn delete(&self, paths: &[PathBuf], permanent: bool) {
+        #[cfg(test)]
+        if let Some(bin) = self.bin.as_ref().filter(|_| !permanent) {
+            return sync_tests::recycle(&self.shared, paths, bin);
+        }
         let mut wanted = Vec::new();
         for path in without_nested(paths) {
             if let Some(refusal) = self.guard().refusal(&path) {

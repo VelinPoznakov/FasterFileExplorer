@@ -155,6 +155,12 @@ fn changed_by(request: &OpRequest) -> Vec<&Path> {
             OpRequest::EmptyTrash { items, .. } => {
                 out.extend(items.iter().map(|i| i.path.as_path()));
             }
+            OpRequest::Sync(plan) => {
+                out.extend(plan.folders.iter().map(PathBuf::as_path));
+                out.extend(plan.copies.iter().map(|c| c.0.as_path()));
+                out.extend(plan.replace.iter().map(|r| r.target.path.as_path()));
+                out.extend(plan.recycle.iter().map(|s| s.path.as_path()));
+            }
             OpRequest::EmptyRecycleBin => {}
         }
     }

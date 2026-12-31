@@ -83,6 +83,8 @@ pub(crate) fn identity(path: &Path) -> Vec<Vec<u8>> {
     key
 }
 
+pub(super) use super::os_key as name_identity;
+
 /// Lower-cased text form of a path, without trailing separator: the key for per-folder settings.
 pub(crate) fn storage_key(path: &Path) -> String {
     let clean = Absolute::of(path).map(|p| p.to_path());
