@@ -221,6 +221,11 @@ pub fn is_same_or_inside(child: &Path, ancestor: &Path) -> bool {
     identity(child).starts_with(&identity(ancestor))
 }
 
+/// Equal for names that cannot both be in one folder, except where a drive tells upper and lower case apart.
+pub fn name_identity(name: &OsStr) -> Vec<u8> {
+    system::name_identity(name)
+}
+
 /// Folds the valid parts of a name and keeps invalid bytes, so distinct broken names stay distinct.
 pub(crate) fn os_key(name: &OsStr) -> Vec<u8> {
     let mut key = Vec::with_capacity(name.len());

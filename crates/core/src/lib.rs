@@ -1,6 +1,7 @@
 //! Platform-neutral model of the file explorer: data types and pure logic only.
 //! Nothing in this crate touches the shell or blocks on slow I/O (settings load/save excepted).
 pub mod cancel;
+pub mod compare;
 pub mod date;
 pub mod entry;
 pub mod format;
