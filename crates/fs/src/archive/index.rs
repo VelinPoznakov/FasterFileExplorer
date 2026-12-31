@@ -1,4 +1,5 @@
 //! The directory of an archive in a form that is quick to browse, with a small cache.
+use super::sevenzip::{self, Blocks};
 use super::time;
 use crate::list;
 use crate::text::{self, CodePage};
@@ -28,6 +29,8 @@ pub(super) struct Item {
     pub path: String,
     pub is_dir: bool,
     pub is_symlink: bool,
+    /// Only says that something is to be deleted when a backup is restored.
+    pub is_deletion: bool,
     pub encrypted: bool,
     pub size: u64,
     pub modified: u64,
@@ -52,9 +55,15 @@ impl Item {
 /// Of folders about which the archive says nothing.
 pub(super) const NEW_DIR_MODE: u32 = 0o777;
 
+/// Where the content of the items is.
+pub(super) enum Content {
+    Zip(Arc<ZipArchiveMetadata>),
+    SevenZip(Box<Blocks>),
+}
+
 pub(super) struct Index {
-    pub metadata: Arc<ZipArchiveMetadata>,
-    /// Same order and indices as in `metadata`.
+    pub content: Content,
+    /// Same order and indices as in `content`.
     pub items: Vec<Item>,
     folders: OnceLock<HashMap<String, Vec<Entry>>>,
 }
@@ -75,7 +84,7 @@ static CACHE: Mutex<Vec<(Key, Arc<Index>)>> = Mutex::new(Vec::new());
 
 pub(super) fn open(zip: &Path) -> io::Result<Arc<Index>> {
     let path = list::verbatim(zip);
-    let file = File::open(&path)?;
+    let mut file = File::open(&path)?;
     let meta = file.metadata()?;
     let key = Key {
         path,
@@ -89,7 +98,19 @@ pub(super) fn open(zip: &Path) -> io::Result<Arc<Index>> {
             return Ok(cache[0].1.clone());
         }
     }
-    let index = Arc::new(Index::read(file, key.len, text::oem())?);
+    // The content decides, not the name.
+    let mut start = Vec::new();
+    file.by_ref()
+        .take(sevenzip::SIGNATURE.len() as u64)
+        .read_to_end(&mut start)?;
+    file.rewind()?;
+    let index = if start == sevenzip::SIGNATURE {
+        let (blocks, items) = sevenzip::read(file)?;
+        Index::new(Content::SevenZip(Box::new(blocks)), items)
+    } else {
+        Index::read(file, key.len, text::oem())?
+    };
+    let index = Arc::new(index);
     let mut cache = CACHE.lock();
     cache.retain(|(k, _)| k.path != key.path);
     cache.insert(0, (key, index.clone()));
@@ -136,6 +157,15 @@ pub(super) fn normalize(name: &str, separators: &[char]) -> String {
 }
 
 impl Index {
+    fn new(content: Content, items: Vec<Item>) -> Self {
+        Self {
+            content,
+            items,
+            folders: OnceLock::new(),
+        }
+    }
+
+    /// Of a .zip file.
     pub fn read(file: File, len: u64, page: &CodePage) -> io::Result<Self> {
         let archive = ZipArchive::new(BufReader::with_capacity(256 * 1024, file))?;
         let metadata = archive.metadata();
@@ -173,6 +203,7 @@ impl Index {
                 path: normalize(&name, separators),
                 is_dir,
                 is_symlink,
+                is_deletion: false,
                 encrypted: entry.encrypted(),
                 size: if is_dir { 0 } else { entry.size() },
                 modified: modified
@@ -184,11 +215,7 @@ impl Index {
                 name,
             });
         }
-        Ok(Self {
-            metadata,
-            items,
-            folders: OnceLock::new(),
-        })
+        Ok(Self::new(Content::Zip(metadata), items))
     }
 
     pub fn folder(&self, inner: &str) -> io::Result<Vec<Entry>> {
@@ -213,7 +240,7 @@ impl Index {
                 depth += 1;
                 p == ".."
             });
-            if item.path.is_empty() || unsafe_path || depth > MAX_DEPTH {
+            if item.path.is_empty() || item.is_deletion || unsafe_path || depth > MAX_DEPTH {
                 continue;
             }
             let (parent, leaf) = split(&item.path);

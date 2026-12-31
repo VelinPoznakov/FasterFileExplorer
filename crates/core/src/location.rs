@@ -20,7 +20,7 @@ pub enum Location {
     RecycleBin,
     Network,
     Folder(PathBuf),
-    /// Inside a .zip: `inner` uses '/' separators, "" is the archive root.
+    /// Inside a .zip or .7z file: `inner` uses '/' separators, "" is the archive root.
     Archive {
         zip: PathBuf,
         inner: String,
@@ -183,18 +183,14 @@ impl Location {
         }
     }
 
-    /// Turn a path that leads into a .zip *file* (`C:\x.zip`, `C:\x.zip\inner`) into the matching `Archive`.
-    /// `is_file` is only asked about path prefixes ending in ".zip". May touch the disk: call it on a worker.
+    /// Turn a path that leads into an archive *file* (`C:\x.zip`, `C:\x.zip\inner`) into the matching `Archive`.
+    /// `is_file` is only asked about path prefixes that look like one. May touch the disk: call it on a worker.
     pub fn resolve_archive(self, is_file: &dyn Fn(&Path) -> bool) -> Self {
         let Self::Folder(path) = &self else {
             return self;
         };
         for zip in path.ancestors() {
-            if zip
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
-                && is_file(zip)
-            {
+            if is_archive(zip) && is_file(zip) {
                 let inner = path.strip_prefix(zip).unwrap_or(Path::new(""));
                 let inner: Vec<_> = inner.iter().map(OsStr::to_string_lossy).collect();
                 return Self::Archive {
@@ -209,6 +205,13 @@ impl Location {
     fn has_name(&self) -> bool {
         self.folder().is_some_and(system::has_name)
     }
+}
+
+/// Whether a file of this name is an archive that is looked into like a folder. More kinds are known as archives, but only
+/// these can be read.
+pub fn is_archive(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| ["zip", "7z"].iter().any(|a| e.eq_ignore_ascii_case(a)))
 }
 
 /// Case-insensitive Windows path equality ignoring a trailing separator (roots keep theirs).
@@ -658,6 +661,19 @@ mod tests {
         assert_eq!(
             folder(r"C:\y.zip\a").resolve_archive(&is_file),
             folder(r"C:\y.zip\a")
+        );
+        assert_eq!(
+            folder(r"C:\x\P.7Z\a").resolve_archive(&|p| p == Path::new(r"C:\x\P.7Z")),
+            Location::Archive {
+                zip: r"C:\x\P.7Z".into(),
+                inner: "a".into(),
+            }
+        );
+        assert!(is_archive(Path::new("a.b.zip")) && is_archive(Path::new("a.7z")));
+        assert!(
+            !["zip", "7z", "a.rar", "a.7z.001", "a.zipx"]
+                .iter()
+                .any(|n| is_archive(Path::new(n)))
         );
         assert_eq!(Location::Home.resolve_archive(&is_file), Location::Home);
     }

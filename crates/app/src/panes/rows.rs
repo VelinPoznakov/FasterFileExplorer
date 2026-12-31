@@ -20,7 +20,7 @@ use std::sync::Arc;
 #[derive(Clone, Copy)]
 pub struct Source<'a> {
     pub dir: Option<&'a Path>,
-    /// Items inside a .zip have no path of their own.
+    /// Items inside an archive have no path of their own.
     pub archive: bool,
     pub show_ext: bool,
     /// Icon edge in physical pixels.

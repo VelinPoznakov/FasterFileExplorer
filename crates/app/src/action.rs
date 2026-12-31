@@ -20,7 +20,7 @@ pub enum Action {
     HistoryJump(isize),
     Up,
     Refresh,
-    /// Enter / double click: folders navigate, files open, zips browse.
+    /// Enter / double click: folders navigate, files open, archives browse.
     OpenSelection,
     OpenPath(PathBuf),
     OpenSelectionNewTab,
@@ -64,7 +64,7 @@ pub enum Action {
     Rename,
     /// Default .zip name derived from the selection.
     CompressToZip,
-    /// Extract the selected zips into a sub-folder each / the items selected inside an archive.
+    /// Extract the selected archives into a sub-folder each / the items selected inside an archive.
     ExtractAll,
     RestoreSelection,
     RestoreAll,

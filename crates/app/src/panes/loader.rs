@@ -42,7 +42,7 @@ pub enum FailKind {
 pub struct Failure {
     pub kind: FailKind,
     pub text: String,
-    /// The path leads into a .zip: show this instead.
+    /// The path leads into an archive: show this instead.
     pub redirect: Option<Location>,
 }
 

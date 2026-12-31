@@ -1,4 +1,4 @@
-//! Clipboard: cut, copy, paste, including items inside .zip archives.
+//! Clipboard: cut, copy, paste, including items inside archives.
 use super::ops::{self, OpInner, toast};
 use super::{input, merge};
 use crate::state::App;

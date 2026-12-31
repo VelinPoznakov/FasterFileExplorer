@@ -1,5 +1,5 @@
 use super::folder::Folder;
-use super::index::{self, Index, Item, NEW_DIR_MODE};
+use super::index::{self, Content, Index, Item, NEW_DIR_MODE};
 use super::job::Job;
 use super::output::{Unfinished, create_unique, is_disk_full, message};
 use super::plan::{self, Plan};
@@ -27,6 +27,9 @@ use zip::ZipReadOptions;
 #[cfg_attr(target_os = "macos", path = "extract/macos.rs")]
 mod system;
 
+mod blocks;
+
+use blocks::Work;
 use system::Mark;
 
 const CHUNK: usize = 256 * 1024;
@@ -38,7 +41,9 @@ pub(super) fn run(job: &Job, zip: &Path, dest_dir: &Path, entries: Option<&[Stri
         Ok(index) => index,
         Err(e) => return job.error(zip, e.to_string()),
     };
-    if index.metadata.has_duplicate_names() {
+    if let Content::Zip(metadata) = &index.content
+        && metadata.has_duplicate_names()
+    {
         job.error(zip, "The archive has several items of the same name; only the last one of each is extracted");
     }
     if let Ok(dest) = Folder::open(dest_dir) {
@@ -49,7 +54,13 @@ pub(super) fn run(job: &Job, zip: &Path, dest_dir: &Path, entries: Option<&[Stri
         Err(e) if e.kind() == io::ErrorKind::NotFound => HashSet::new(),
         Err(e) => return job.error(dest_dir, e.to_string()),
     };
-    let mut plan = plan::plan(&index.items, entries, existing, &|| !job.go_on());
+    let mut plan = plan::plan(
+        &index.items,
+        entries,
+        existing,
+        matches!(index.content, Content::Zip(_)),
+        &|| !job.go_on(),
+    );
     if !job.go_on() {
         return;
     }
@@ -82,7 +93,15 @@ pub(super) fn run(job: &Job, zip: &Path, dest_dir: &Path, entries: Option<&[Stri
             format!("There is not enough space: {need} needed, {free} free"),
         );
     }
-    job.set_total(plan.bytes);
+    let work = match &index.content {
+        Content::SevenZip(blocks) => {
+            let work = Work::new(&plan, blocks, |item| index.items[item].size);
+            Some((blocks, work))
+        }
+        Content::Zip(_) => None,
+    };
+    let skipped = work.as_ref().map_or(0, |(_, work)| work.skipped);
+    job.set_total(plan.bytes.saturating_add(skipped));
     let run = Run {
         job,
         zip,
@@ -94,7 +113,10 @@ pub(super) fn run(job: &Job, zip: &Path, dest_dir: &Path, entries: Option<&[Stri
         can_keep: OnceLock::new(),
     };
     let (dirs, mut created) = run.create_dirs();
-    created.extend(run.extract_files(&dirs));
+    created.extend(match &work {
+        Some((blocks, work)) => run.extract_blocks(blocks, work, &dirs),
+        None => run.extract_files(&dirs),
+    });
     created.extend(run.complete_dirs(&dirs));
     if created_dest.is_none() {
         created.sort_by_key(|(order, _)| *order);
@@ -170,6 +192,17 @@ struct Run<'a> {
     /// `Vanishing::can_keep`: everything is extracted to the same disk.
     #[cfg(windows)]
     can_keep: OnceLock<bool>,
+}
+
+/// Error text and whether the disk is full.
+type Failure = (String, bool);
+
+fn read_error(e: io::Error) -> Failure {
+    (e.to_string(), false)
+}
+
+fn write_error(e: io::Error) -> Failure {
+    (e.to_string(), is_disk_full(&e))
 }
 
 /// A new top-level item: position in the archive (for a stable order) and name.
@@ -262,6 +295,45 @@ impl Run<'_> {
         }
     }
 
+    /// Run `work` with the folder of this file. `None` = there is none, which has been reported.
+    fn in_folder<T>(
+        &self,
+        dirs: &[Option<PathBuf>],
+        file: &plan::File,
+        work: impl FnOnce(&Folder) -> T,
+    ) -> Option<T> {
+        let Some(parent) = file.parent else {
+            return Some(work(self.dest));
+        };
+        match self.dest.below(dirs[parent].as_ref()?) {
+            Ok(folder) => Some(work(&folder)),
+            Err(e) => {
+                self.failed(&self.index.items[file.item].name, &e);
+                None
+            }
+        }
+    }
+
+    /// The item could not be extracted. `done`: how much of it has been counted as progress.
+    fn report(&self, item: usize, (message, full): Failure, done: u64) {
+        let meta = &self.index.items[item];
+        let path = self.zip.join(shown(&meta.name));
+        if full {
+            self.job.fail(path, message)
+        } else {
+            self.job.error(path, message)
+        }
+        // Count it as dealt with, so that the bar gets to its end.
+        self.job.advance(meta.size.saturating_sub(done), "");
+    }
+
+    /// For archives read with `Source`, where reading fails once the operation is cancelled.
+    fn report_unless_cancelled(&self, item: usize, failure: Failure, done: u64) {
+        if self.job.go_on() {
+            self.report(item, failure, done);
+        }
+    }
+
     fn extract_files(&self, dirs: &[Option<PathBuf>]) -> Vec<Created> {
         let files = &self.plan.files;
         let order = across_folders(files.iter().map(|f| f.parent));
@@ -274,26 +346,11 @@ impl Run<'_> {
                     break;
                 };
                 let file = &files[at];
-                let below;
-                let dir = match file.parent {
-                    None => self.dest,
-                    Some(parent) => {
-                        let Some(path) = &dirs[parent] else {
-                            continue;
-                        };
-                        match self.dest.below(path) {
-                            Ok(folder) => {
-                                below = folder;
-                                &below
-                            }
-                            Err(e) => {
-                                self.failed(&self.index.items[file.item].name, &e);
-                                continue;
-                            }
-                        }
-                    }
+                let Some(names) = self.in_folder(dirs, file, |dir| {
+                    worker.extract_whole(dir, &file.name, file.item)
+                }) else {
+                    continue;
                 };
-                let names = worker.extract_whole(dir, &file.name, file.item);
                 if file.parent.is_none() {
                     created.extend(names.map(|name| (dirs.len() + file.item, name)));
                 }
@@ -440,102 +497,143 @@ impl<'a> Worker<'a> {
 
     /// The name of the new file, or `None` after a failure (already reported) or cancellation.
     fn extract(&mut self, dir: &Folder, name: &str, item: usize) -> Option<String> {
-        let meta = &self.run.index.items[item];
         let mut done = 0;
         let result = self.try_extract(dir, name, item, &mut done);
-        match result {
-            Ok(name) => name,
-            Err((e, full)) => {
-                let path = self.run.zip.join(shown(&meta.name));
-                if full {
-                    self.run.job.fail(path, e)
-                } else {
-                    self.run.job.error(path, e)
-                }
-                // Count it as dealt with, so that the bar gets to its end.
-                self.run.job.advance(meta.size.saturating_sub(done), name);
-                None
-            }
-        }
+        result.unwrap_or_else(|failure| {
+            self.run.report(item, failure, done);
+            None
+        })
     }
 
-    /// An error comes with its text and whether the disk is full.
     fn try_extract(
         &mut self,
         dir: &Folder,
         name: &str,
         item: usize,
         done: &mut u64,
-    ) -> Result<Option<String>, (String, bool)> {
-        let run = self.run;
-        let buffer = &mut self.buffer;
-        let meta = &run.index.items[item];
-        let read_error = |e: io::Error| (e.to_string(), false);
-        let write_error = |e: io::Error| (e.to_string(), is_disk_full(&e));
-        let mut source = open_item(run, &mut self.archive, item)?;
-
-        let output = Output::create(run, dir, name, meta).map_err(write_error)?;
-        if let Some(mark) = &run.mark {
-            mark.begin(output.file(), name).map_err(write_error)?;
-        }
-        let copied = (|| {
-            loop {
-                let len = fill(&mut source, buffer).map_err(read_error)?;
-                if len > 0 {
-                    // The declared size is only a claim, but a wrong one means that the archive is damaged or a trap.
-                    if *done + len as u64 > meta.size {
-                        return Err(("The item is larger than the archive says".into(), false));
-                    }
-                    output
-                        .file()
-                        .write_all(&buffer[..len])
-                        .map_err(write_error)?;
-                    *done += len as u64;
-                    run.job.advance(len as u64, name);
-                }
-                if len < buffer.len() {
-                    break;
-                }
-                if !run.job.go_on() {
-                    return Ok(false);
-                }
-            }
-            if *done != meta.size {
-                return Err(("The item is incomplete".into(), false));
-            }
-            Ok(true)
-        })();
-        if !copied? {
+    ) -> Result<Option<String>, Failure> {
+        let source = open_item(self.run, &mut self.archive, item)?;
+        let Some(output) = self
+            .run
+            .copy(dir, name, item, source, &mut self.buffer, done)?
+        else {
             return Ok(None);
-        }
-        drop(source);
+        };
         #[cfg(target_os = "macos")]
         self.attach_companion(item, output.file());
-        if let Some(mark) = &run.mark {
+        self.run.complete(output, dir, name, item).map(Some)
+    }
+
+    /// Create the planned file with the content from `source`. Returns it if it is a top-level one.
+    fn write(
+        &mut self,
+        dirs: &[Option<PathBuf>],
+        file: usize,
+        source: impl Read,
+    ) -> Option<Created> {
+        let run = self.run;
+        let file = &run.plan.files[file];
+        let mut done = 0;
+        let name = run.in_folder(dirs, file, |dir| {
+            let output = run.copy(
+                dir,
+                &file.name,
+                file.item,
+                source,
+                &mut self.buffer,
+                &mut done,
+            )?;
+            output
+                .map(|output| run.complete(output, dir, &file.name, file.item))
+                .transpose()
+        })?;
+        let name = name.unwrap_or_else(|failure| {
+            run.report_unless_cancelled(file.item, failure, done);
+            None
+        })?;
+        let top_level = file.parent.is_none();
+        top_level.then_some((dirs.len() + file.item, name))
+    }
+}
+
+impl Run<'_> {
+    /// Everything from `source` into a new file. `None` = cancelled.
+    fn copy<'a>(
+        &self,
+        dir: &'a Folder,
+        name: &str,
+        item: usize,
+        mut source: impl Read,
+        buffer: &mut [u8],
+        done: &mut u64,
+    ) -> Result<Option<Output<'a>>, Failure> {
+        let meta = &self.index.items[item];
+        let output = Output::create(self, dir, name, meta).map_err(write_error)?;
+        if let Some(mark) = &self.mark {
+            mark.begin(output.file(), name).map_err(write_error)?;
+        }
+        loop {
+            let len = fill(&mut source, buffer).map_err(read_error)?;
+            if len > 0 {
+                // The declared size is only a claim, but a wrong one means that the archive is damaged or a trap.
+                if *done + len as u64 > meta.size {
+                    return Err(("The item is larger than the archive says".into(), false));
+                }
+                output
+                    .file()
+                    .write_all(&buffer[..len])
+                    .map_err(write_error)?;
+                *done += len as u64;
+                self.job.advance(len as u64, name);
+            }
+            if len < buffer.len() {
+                break;
+            }
+            if !self.job.go_on() {
+                return Ok(None);
+            }
+        }
+        if *done != meta.size {
+            return Err(("The item is incomplete".into(), false));
+        }
+        Ok(Some(output))
+    }
+
+    /// The content is there. Returns the final name.
+    fn complete(
+        &self,
+        output: Output,
+        dir: &Folder,
+        name: &str,
+        item: usize,
+    ) -> Result<String, Failure> {
+        if let Some(mark) = &self.mark {
             mark.complete(&output.path());
         }
         output
-            .finish(dir, name, meta)
-            .map(Some)
+            .finish(dir, name, &self.index.items[item])
             .map_err(write_error)
     }
 }
 
-/// An error comes with its text and whether the disk is full, as for `try_extract`.
+/// For archives whose items can be read in any order.
 fn open_item<'a>(
     run: &'a Run,
     archive: &'a mut Option<BufReader<File>>,
     item: usize,
-) -> Result<impl Read + 'a, (String, bool)> {
+) -> Result<impl Read + 'a, Failure> {
     let zip_error = |e| (message(&e), false);
+    let Content::Zip(metadata) = &run.index.content else {
+        return Err(("The compression method is not supported".into(), false));
+    };
     let archive = match archive {
         Some(open) => open,
         None => {
-            let file = File::open(list::verbatim(run.zip)).map_err(|e| (e.to_string(), false))?;
+            let file = File::open(list::verbatim(run.zip)).map_err(read_error)?;
             archive.insert(BufReader::with_capacity(64 * 1024, file))
         }
     };
-    let entry = run.index.metadata.entry(item).map_err(zip_error)?;
+    let entry = metadata.entry(item).map_err(zip_error)?;
     entry
         .with_reader(archive, ZipReadOptions::new())
         .map_err(zip_error)

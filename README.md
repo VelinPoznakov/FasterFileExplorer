@@ -15,7 +15,7 @@ A fast, native desktop file explorer for Windows 11 and macOS, written in Rust. 
 - Details, list, tiles, content and four icon sizes, with sorting, grouping and instant filtering
 - Parallel search by name, type, size, date and file content
 - Own copy, move and delete engine with pause, cancel, conflict handling and undo
-- Browse, extract and create zip archives; preview pane; bulk rename; live refresh
+- Browse and extract zip and 7z archives; create zip archives; preview pane; bulk rename; live refresh
 
 ## Layout
 

@@ -223,7 +223,7 @@ fn tidy_temporary_files(ctx: &egui::Context, tx: Sender<Then>) {
     pool::run(move || {
         for dir in temps::clean_up(&temps::base()).into_iter().take(3) {
             let text =
-                tr("Files you saved while looking at something from a .zip are still in a temporary folder. Move them to a safe place.")
+                tr("Files you saved while looking at something from an archive are still in a temporary folder. Move them to a safe place.")
                     .to_owned();
             let action = Box::new(Action::ShowKept(dir));
             let offer = Action::Offer {
@@ -320,7 +320,7 @@ pub fn set_engine(app: &mut App, engine: Engine) {
     app.panes.engine = engine;
 }
 
-/// Something that `Action::Paste` could paste: files on the clipboard, or items copied inside a .zip.
+/// Something that `Action::Paste` could paste: files on the clipboard, or items copied inside an archive.
 pub fn can_paste(app: &App) -> bool {
     app.panes
         .archive_clip

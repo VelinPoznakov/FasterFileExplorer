@@ -69,6 +69,9 @@ fn refuse(item: &Item) -> Option<String> {
     if item.is_symlink {
         return Some("Skipped: symbolic links are not extracted".into());
     }
+    if item.is_deletion {
+        return Some("Skipped: the archive only says that this item is to be deleted".into());
+    }
     if item.encrypted {
         return Some("The item is password-protected".into());
     }
@@ -92,17 +95,23 @@ fn refuse(item: &Item) -> Option<String> {
     None
 }
 
-/// `existing`: `key`s of the names already present in the destination folder.
+/// `existing`: `key`s of the names already present in the destination folder. `in_any_order`: whether the content of an item
+/// can be read when it is needed. Otherwise all companions remain files of their own.
+#[cfg_attr(windows, allow(unused_variables))]
 pub(super) fn plan(
     items: &[Item],
     wanted: Option<&[String]>,
     existing: HashSet<String>,
+    in_any_order: bool,
     cancelled: &dyn Fn() -> bool,
 ) -> Plan {
     let mut planner = Planner {
         plan: Plan {
             #[cfg(target_os = "macos")]
-            companions: companions(items),
+            companions: match in_any_order {
+                true => companions(items),
+                false => HashMap::new(),
+            },
             ..Plan::default()
         },
         #[cfg(target_os = "macos")]
@@ -325,6 +334,7 @@ mod tests {
             path: normalize(name, &['/', '\\']),
             is_dir: name.ends_with(['/', '\\']),
             is_symlink: false,
+            is_deletion: false,
             encrypted: false,
             size: 1,
             modified: 0,
@@ -343,7 +353,7 @@ mod tests {
         let items: Vec<Item> = names.iter().map(|n| item(n)).collect();
         let wanted: Option<Vec<String>> = wanted.map(|w| w.iter().map(|s| s.to_string()).collect());
         let existing = existing.iter().map(|s| name_key(s)).collect();
-        let plan = plan(&items, wanted.as_deref(), existing, &|| false);
+        let plan = plan(&items, wanted.as_deref(), existing, true, &|| false);
         let mut dirs: Vec<String> = Vec::new();
         for d in &plan.dirs {
             let base = d.parent.map_or("", |p| &dirs[p]);

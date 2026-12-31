@@ -17,6 +17,7 @@ use fx_core::entry::{
     ATTR_SYSTEM,
 };
 use fx_core::i18n::{tr, tr_msg, trc, trf, trn};
+use fx_core::location::is_archive;
 use fx_core::settings::SidePane;
 use fx_core::{Entry, FileKind, Location, format};
 use fx_fs::size::DirSize;
@@ -26,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const MAX_TEXT: usize = 256 * 1024;
-const MAX_ZIP_ITEMS: usize = 500;
+const MAX_ITEMS: usize = 500;
 /// The selection must rest this long before anything is read, so holding an arrow key stays smooth.
 const SETTLE: Duration = Duration::from_millis(120);
 
@@ -48,7 +49,7 @@ enum Loaded {
         truncated: bool,
         encoding: &'static str,
     },
-    Zip {
+    Archive {
         items: Vec<(String, bool, u64)>,
         more: usize,
     },
@@ -166,8 +167,10 @@ impl SideState {
         } else if preview {
             let ext = entry.ext().to_lowercase();
             let name_only = ext.is_empty();
-            if ext == "zip" {
-                self.content_job = Some(Job::spawn(ctx, "zip-preview", move |_| read_zip(&path)));
+            if is_archive(&path) {
+                self.content_job = Some(Job::spawn(ctx, "archive-preview", move |_| {
+                    read_archive(&path)
+                }));
             } else if FileKind::is_texty(&ext) || (name_only && subject.size < 1 << 20) {
                 self.content_job = Some(Job::spawn(ctx, "text-preview", move |_| read_text(&path)));
             }
@@ -190,7 +193,7 @@ fn read_text(path: &Path) -> Loaded {
 }
 
 /// WORKER.
-fn read_zip(path: &Path) -> Loaded {
+fn read_archive(path: &Path) -> Loaded {
     match fx_fs::archive::list(path, "") {
         Ok(mut list) => {
             list.sort_by(|a, b| {
@@ -198,9 +201,9 @@ fn read_zip(path: &Path) -> Loaded {
                     .cmp(&a.is_dir())
                     .then_with(|| fx_core::view::natural_cmp(&a.name, &b.name))
             });
-            let more = list.len().saturating_sub(MAX_ZIP_ITEMS);
-            list.truncate(MAX_ZIP_ITEMS);
-            Loaded::Zip {
+            let more = list.len().saturating_sub(MAX_ITEMS);
+            list.truncate(MAX_ITEMS);
+            Loaded::Archive {
                 items: list
                     .into_iter()
                     .map(|e| (e.name.to_string(), e.is_dir(), e.size))
@@ -395,7 +398,7 @@ fn preview(ui: &mut Ui, app: &mut App, t: &Theme, entry: &Entry, path: &Path) {
             let marked = &mut state.marked;
             text(ui, t, entry, lines, *truncated, encoding, marked)
         }
-        Some(Loaded::Zip { items, more }) => zip(ui, app, t, entry, items, *more),
+        Some(Loaded::Archive { items, more }) => archive(ui, app, t, entry, items, *more),
         Some(Loaded::Failed(e)) => {
             header(ui, app, t, entry, Some(path));
             widgets::dim(ui, t, trf("No preview: {error}", &[("error", &tr_msg(e))]));
@@ -488,7 +491,7 @@ fn text(
         .show(ui, |ui| text_view::show(ui, t, &entry.name, lines, marked));
 }
 
-fn zip(
+fn archive(
     ui: &mut Ui,
     app: &mut App,
     t: &Theme,
@@ -510,7 +513,7 @@ fn zip(
     let row = t.row_height;
     ui.spacing_mut().item_spacing.y = 0.0;
     egui::ScrollArea::vertical()
-        .id_salt("zip-preview")
+        .id_salt("archive-preview")
         .auto_shrink([false, false])
         .show_rows(ui, row, items.len() + usize::from(more > 0), |ui, range| {
             for n in range {
@@ -726,7 +729,7 @@ mod tests {
             read_text(&dir.path().join("missing")),
             Loaded::Failed(_)
         ));
-        assert!(matches!(read_zip(&file), Loaded::Failed(_)));
+        assert!(matches!(read_archive(&file), Loaded::Failed(_)));
     }
 
     #[test]
