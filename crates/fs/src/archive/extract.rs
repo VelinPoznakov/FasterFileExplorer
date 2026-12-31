@@ -3,6 +3,7 @@ use super::index::{self, Content, Index, Item, NEW_DIR_MODE};
 use super::job::Job;
 use super::output::{Unfinished, create_unique, is_disk_full, message};
 use super::plan::{self, Plan};
+use super::sevenzip::TOO_MUCH_MEMORY;
 #[cfg(windows)]
 use super::temporary::Vanishing;
 use super::temporary::{self, Temporary};
@@ -63,6 +64,9 @@ pub(super) fn run(job: &Job, zip: &Path, dest_dir: &Path, entries: Option<&[Stri
     );
     if !job.go_on() {
         return;
+    }
+    if plan.too_large {
+        return job.error(zip, TOO_MUCH_MEMORY);
     }
     for (name, reason) in plan.errors.drain(..) {
         job.error(zip.join(shown(&name)), reason);
@@ -130,7 +134,7 @@ pub(super) fn run(job: &Job, zip: &Path, dest_dir: &Path, entries: Option<&[Stri
 }
 
 /// For error messages only: hostile names must not look like other places.
-fn shown(name: &str) -> String {
+pub(super) fn shown(name: &str) -> String {
     #[cfg(windows)]
     let name = name.replace('/', "\\").replace(':', "\u{A789}");
     name.trim_start_matches(std::path::MAIN_SEPARATOR)

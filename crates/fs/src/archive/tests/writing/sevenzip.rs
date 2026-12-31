@@ -1,11 +1,13 @@
 //! .7z files: some written by the library with all of its methods, others by hand, to have every byte under control.
 use super::*;
-use crate::archive::sevenzip::SIGNATURE;
+use crate::archive::sevenzip::tests::PANIC;
+use crate::archive::sevenzip::{SIGNATURE, TOO_MUCH_MEMORY};
 use fx_core::entry::{ATTR_ARCHIVE, ATTR_HIDDEN, ATTR_READONLY, ATTR_REPARSE_POINT};
 use sevenz_rust2::encoder_options::{DeltaOptions, Lzma2Options};
 use sevenz_rust2::{
     ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMethod, NtTime, SourceReader,
 };
+use std::io::Read;
 use std::ops::Range;
 
 const COPY: &[u8] = &[0x01, 0x00];
@@ -682,20 +684,115 @@ fn a_huge_directory_is_refused() {
     let mut directory = vec![0x01, 0x05];
     number(&mut directory, count);
     directory.resize(count + 100, 0);
-    let packed = by_library(&lzma2(), &[&[("x", &directory)]]);
+    let t = tempfile::tempdir().unwrap();
+    let archive = saved(&t, &with_packed_directory(&directory));
+    let error = list(&archive, "").unwrap_err().to_string();
+    assert_eq!(error, TOO_MUCH_MEMORY);
+}
+
+/// Without content.
+fn with_packed_directory(directory: &[u8]) -> Vec<u8> {
+    let packed = by_library(&lzma2(), &[&[("x", directory)]]);
     let at = u64::from_le_bytes(packed[12..20].try_into().unwrap()) as usize;
     // Behind the content comes the directory, itself packed.
-    let content = &packed[32..];
-    assert!(at < 100_000);
+    let content = &packed[32..32 + at];
     let mut encoded = vec![0x17, 0x06, 0, 1, 0x09];
-    number(&mut encoded, content.len().min(at));
+    number(&mut encoded, content.len());
     encoded.extend([0, 0x07, 0x0B, 1, 0, 1, 0x21, 0x21, 1, 24, 0x0C]);
     number(&mut encoded, directory.len());
     encoded.extend([0, 0]);
+    wrapped(content, &encoded)
+}
+
+/// All of these folders would need many gigabytes.
+#[test]
+fn very_many_folders_are_refused() {
+    let names: Vec<String> = (0..12_000)
+        .map(|i| format!("{i}{}/x", "/a".repeat(250)))
+        .collect();
+    let items: Vec<Raw> = names.iter().map(|n| file(n, b"")).collect();
+    // Without content the directory is all there is.
+    let data = with_packed_directory(&by_hand(COPY, &[&items])[32..]);
+    assert!(data.len() < 1_000_000, "{}", data.len());
     let t = tempfile::tempdir().unwrap();
-    let archive = saved(&t, &wrapped(&content[..content.len().min(at)], &encoded));
-    let error = list(&archive, "").unwrap_err().to_string();
-    assert_eq!(error, "Unpacking the archive would need too much memory");
+    let archive = saved(&t, &data);
+    for _ in 0..2 {
+        let error = list(&archive, "").unwrap_err().to_string();
+        assert_eq!(error, TOO_MUCH_MEMORY);
+    }
+    let dest = t.path().join("dest");
+    let out = extract(&archive, &dest, None);
+    assert_eq!(messages(&out), [("test.7z".to_owned(), TOO_MUCH_MEMORY)]);
+    assert!(!dest.exists());
+    // Far more than in any archive that somebody uses.
+    let mut budget = index::Budget::default();
+    assert!((0..2_000_000).all(|_| budget.take(100)));
+}
+
+/// The library has bugs like everything else, and what it was reading must not just be missing.
+#[test]
+fn a_panic_is_an_error_of_the_item() {
+    let large = vec![5; 2 << 20];
+    let bad = |raw: Raw<'static>| Raw {
+        checksum: Some(PANIC),
+        ..raw
+    };
+    let bad_large = Raw {
+        checksum: Some(PANIC),
+        ..file("large", &large)
+    };
+    let (good, small) = (file("good", b"1"), bad(file("small", b"2")));
+    let damaged = "The item is damaged";
+    let unreachable = "The archive is damaged, and the item cannot be reached";
+    let cases: [(&[Raw], &[(&str, &str)]); 5] = [
+        (&[small], &[("small", damaged)]),
+        (&[bad_large], &[("large", damaged)]),
+        (&[good, small], &[("small", damaged)]),
+        (&[good, bad_large], &[("large", damaged)]),
+        (
+            &[good, small, file("z", b"3")],
+            &[("small", damaged), ("z", unreachable)],
+        ),
+    ];
+    for (items, expected) in cases {
+        let t = tempfile::tempdir().unwrap();
+        let archive = saved(&t, &by_hand(COPY, &[items]));
+        let dest = t.path().join("dest");
+        let out = extract(&archive, &dest, None);
+        let expected: Vec<_> = expected.iter().map(|(n, m)| (n.to_string(), *m)).collect();
+        assert_eq!(messages(&out), expected);
+        let left: &[&str] = if items.len() > 1 { &["good"] } else { &[] };
+        assert_eq!(keys(&dest), left);
+    }
+}
+
+/// Not the same as damage: the drive may have been removed.
+#[cfg(windows)]
+#[test]
+fn an_archive_that_cannot_be_read_any_more() {
+    let content = noise(400_000);
+    let files: [(&str, &[u8]); 3] = [("a", &content), ("b", b"2"), ("c", b"3")];
+    for method in [
+        EncoderMethod::COPY,
+        EncoderMethod::LZMA,
+        EncoderMethod::LZMA2,
+        EncoderMethod::PPMD,
+        EncoderMethod::BZIP2,
+        EncoderMethod::DEFLATE,
+    ] {
+        let t = tempfile::tempdir().unwrap();
+        let archive = saved(&t, &by_library(&[method.into()], &[&files, &files[1..]]));
+        // From here on the directory is known.
+        list(&archive, "").unwrap();
+        let file = File::open(&archive).unwrap();
+        file.lock().unwrap();
+        let locked = File::open(&archive).unwrap().read(&mut [0]).unwrap_err();
+        let out = extract(&archive, &t.path().join("dest"), None);
+        file.unlock().unwrap();
+        let locked = locked.to_string();
+        let expected = ["a", "b", "b", "c", "c"].map(|n| (n.to_owned(), locked.as_str()));
+        assert_eq!(messages(&out), expected, "{method:?}");
+    }
 }
 
 #[test]
