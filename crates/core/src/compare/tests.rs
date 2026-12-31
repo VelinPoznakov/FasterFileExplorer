@@ -155,6 +155,14 @@ fn a_clock_on_the_wall_does_not_tell_which_one_is_newer() {
     let base = 1000 * DAY;
     for system in ["FAT32", "", "smbfs"] {
         let clock = Clock::of("NTFS", system);
+        // An hour is only taken for no difference where it is known that this happens.
+        let expected = match system {
+            "FAT32" => State::Same,
+            _ => State::Different(Newer::Neither),
+        };
+        let (a, b) = (file(1, base + HOUR), file(1, base));
+        assert_eq!(clock.state(Some(&a), Some(&b)), expected, "{system}");
+        assert_eq!(clock.state(Some(&b), Some(&a)), expected, "{system}");
         for apart in [HOUR / 2, HOUR - 3 * SECOND, 2 * HOUR, 5 * HOUR + HOUR / 2] {
             let (a, b) = (file(1, base + apart), file(1, base));
             let expected = State::Different(Newer::Neither);
@@ -351,13 +359,15 @@ fn a_mirror_keeps_folders_with_something_unknown() {
 #[test]
 fn only_what_fits_goes_to_the_recycle_bin() {
     let all = example();
-    // The file that is replaced has 11 bytes, what is superfluous 40.
-    for (bin, keep_old, can_mirror) in [
-        (0, false, false),
-        (10, false, false),
-        (11, true, false),
-        (50, true, false),
-        (51, true, true),
+    // The file that is replaced has 11 bytes, the new one 10, what is superfluous 40.
+    for (bin, keep_old, fits_bin, can_mirror) in [
+        (0, false, false, false),
+        // Also then the old version goes there.
+        (1, true, false, false),
+        (20, true, false, false),
+        (21, true, true, false),
+        (60, true, true, false),
+        (61, true, true, true),
     ] {
         let how = How {
             mirror: true,
@@ -367,8 +377,8 @@ fn only_what_fits_goes_to_the_recycle_bin() {
         let plan = all.plan(how, |_| true);
         assert_eq!(plan.replaced.rows, 1);
         assert_eq!(
-            (plan.sync.keep_old, plan.can_mirror),
-            (keep_old, can_mirror)
+            (plan.sync.keep_old, plan.fits_bin, plan.can_mirror),
+            (keep_old, fits_bin, can_mirror)
         );
         assert_eq!(plan.sync.recycle.len(), usize::from(can_mirror), "{bin}");
     }
@@ -397,4 +407,27 @@ fn what_is_only_in_the_cloud_is_left_alone() {
     assert_eq!((plan.online, plan.kept), (3, 0));
     // It can still be copied from there.
     assert_eq!(all.plan(how(Side::Left), |_| true).copied.files, 3);
+}
+
+#[test]
+fn only_empty_files_of_ours_are_marks() {
+    for name in [
+        "~copy-000000ab-1234-000001dc00000000-1.tmp",
+        ".~compare-00112233aabbccdd-0.tmp",
+    ] {
+        assert!(is_mark(OsStr::new(name), 0), "{name}");
+        assert!(!is_mark(OsStr::new(name), 1), "{name}");
+    }
+    for name in [
+        "",
+        "~copy-.tmp",
+        "~copy-1.tmp",
+        "~copy-my-notes.tmp",
+        "~copy-1--2.tmp",
+        "~rename-1-2.tmp",
+        "copy-1-2.tmp",
+        "~copy-1-2",
+    ] {
+        assert!(!is_mark(OsStr::new(name), 0), "{name}");
+    }
 }

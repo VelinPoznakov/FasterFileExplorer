@@ -104,14 +104,17 @@ tr: Not everything could be copied. So nothing superfluous was moved to the Tras
 en: What is only in "{folder}" stays, because all of this may be too much for the Recycle Bin.
 tr: What is only in "{folder}" stays, because all of this may be too much for the Trash.
 
-en: This may be too much for the Recycle Bin. The old versions of replaced files cannot be brought back.
-tr: This may be too much for the Trash. The old versions of replaced files cannot be brought back.
+en: This may be too much for the Recycle Bin. Windows may then delete the oldest things in it for good, among them old versions of these files.
+tr: This may be too much for the Trash. The oldest things in it may then be deleted for good, among them old versions of these files.
 
 msg: The old item is gone, but it has not arrived in the Recycle Bin.
 tr: The old item is gone, but it has not arrived in the Trash.
 
 msg: The old item could not be put back. It is in the Recycle Bin.
 tr: The old item could not be put back. It is in the Trash.
+
+msg: The old version is not in the Recycle Bin any more. So the new one was left where it is, and nothing more was undone.
+tr: The old version is not in the Trash any more. So the new one was left where it is, and nothing more was undone.
 
 msg: The old version is not in the Recycle Bin any more. So the new one was left where it is.
 tr: The old version is not in the Trash any more. So the new one was left where it is.

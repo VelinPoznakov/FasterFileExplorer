@@ -84,7 +84,7 @@ pub(super) fn has_name(path: &Path) -> bool {
 
 /// Components of a path, folded so that equal vectors mean the same path. Upper and lower case are the same, as on
 /// nearly every volume of a Mac, and so are both ways to store letters with marks.
-pub(crate) fn identity(path: &Path) -> Vec<Vec<u8>> {
+pub fn identity(path: &Path) -> Vec<Vec<u8>> {
     let Some(names) = names(path) else {
         return path.components().map(|c| os_key(c.as_os_str())).collect();
     };

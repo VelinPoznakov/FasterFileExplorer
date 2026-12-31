@@ -105,7 +105,7 @@ impl Preview {
         };
         let is_current = (how.newer, how.mirror) == (self.newer, self.mirror);
         let has_bin = place.bin > 0;
-        summary(ui, t, plan, has_bin);
+        summary(ui, t, plan);
         ui.add_space(6.0);
         if plan.newer > 0 {
             widgets::check(
@@ -151,7 +151,7 @@ impl Preview {
         notes(ui, t, plan, place.free);
 
         let ready = is_current && !plan.is_empty();
-        let is_risky = plan.recycled.rows > 0 || (plan.replaced.rows > 0 && !plan.sync.keep_old);
+        let is_risky = plan.recycled.rows > 0 || (plan.replaced.rows > 0 && !plan.fits_bin);
         let (ok, back) = buttons(ui, |ui| {
             let back = plain_button(ui, tr("Back"), true);
             let ok = if plan.recycled.rows > 0 {
@@ -179,7 +179,7 @@ impl Preview {
     }
 }
 
-fn summary(ui: &mut Ui, t: &Theme, plan: &Plan, has_bin: bool) {
+fn summary(ui: &mut Ui, t: &Theme, plan: &Plan) {
     if plan.is_empty() {
         ui.label(tr("There is nothing to copy in this direction."));
         return;
@@ -214,10 +214,11 @@ fn summary(ui: &mut Ui, t: &Theme, plan: &Plan, has_bin: bool) {
             t,
             tr("The old versions of replaced files go to the Recycle Bin."),
         );
-    } else {
-        let text = if has_bin {
+    }
+    if !plan.fits_bin {
+        let text = if plan.sync.keep_old {
             tr(
-                "This may be too much for the Recycle Bin. The old versions of replaced files cannot be brought back.",
+                "This may be too much for the Recycle Bin. Windows may then delete the oldest things in it for good, among them old versions of these files.",
             )
         } else {
             tr(

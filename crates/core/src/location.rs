@@ -5,7 +5,8 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 pub use system::file_url;
-pub(crate) use system::{identity, storage_key};
+pub use system::identity;
+pub(crate) use system::storage_key;
 
 /// What paths look like: with drives and shares on Windows, with a single root elsewhere.
 #[cfg_attr(windows, path = "location/windows.rs")]
