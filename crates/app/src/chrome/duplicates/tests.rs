@@ -95,7 +95,7 @@ impl Test {
     }
     fn wait(&mut self, label: &str) {
         let start = Instant::now();
-        while self.ui.query_by_label_contains(label).is_none() {
+        while self.ui.query_all_by_label_contains(label).next().is_none() {
             assert!(start.elapsed().as_secs() < 20, "no \"{label}\"");
             std::thread::sleep(Duration::from_millis(5));
             self.ui.run_steps(2);
@@ -105,7 +105,6 @@ impl Test {
     }
     fn search(&mut self) {
         self.click(SEARCH);
-        self.wait("can be freed");
         self.wait("looked at");
     }
     fn mark(&self, name: &str) -> String {
