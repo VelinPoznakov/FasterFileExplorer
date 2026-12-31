@@ -34,7 +34,7 @@ pub(super) fn settings_section(ui: &mut Ui, app: &mut App, t: &Theme) {
     );
     let mut removed = None;
     for (at, folder) in s.content_folders.iter().enumerate() {
-        ui.push_id(("content folder", at), |ui| {
+        ui.push_id(folder, |ui| {
             if row(ui, t, folder, s.content_index) {
                 removed = Some(at);
             }
