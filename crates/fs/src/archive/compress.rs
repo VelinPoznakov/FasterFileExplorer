@@ -10,7 +10,7 @@ use fx_core::text::name_key;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{self, BufWriter, Read, Seek, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use zip::result::{ZipError, ZipResult};
@@ -29,7 +29,7 @@ const CHUNK: usize = 256 * 1024;
 /// Files up to this size are compressed in memory by several threads, bigger ones directly into the archive.
 const IN_MEMORY: u64 = 4 * 1024 * 1024;
 const MAX_GROWTH: u64 = 128 * 1024 * 1024;
-const MAX_THREADS: usize = 8;
+const MAX_THREADS: usize = 16;
 /// From this size on the 64-bit format is used; well below 4 GB as the file may still grow.
 const LARGE: u64 = 2 * 1024 * 1024 * 1024;
 
@@ -146,7 +146,7 @@ pub(super) fn run(job: &Job, sources: &[PathBuf], zip: &Path) {
     job.set_total(found.iter().fold(0, |sum, s| s.size.saturating_add(sum)));
     let mut writer = Writer {
         job,
-        zip: ZipWriter::new(BufWriter::with_capacity(CHUNK, file)),
+        zip: ZipWriter::new(Output::new(file)),
         added: 0,
         large: HashMap::new(),
     };
@@ -184,9 +184,45 @@ pub(super) fn run(job: &Job, sources: &[PathBuf], zip: &Path) {
     }
 }
 
+/// The archive. The library asks for the position several times for each item, which would write out what little there is.
+struct Output {
+    writer: BufWriter<File>,
+    position: u64,
+}
+
+impl Output {
+    fn new(file: File) -> Self {
+        Self {
+            writer: BufWriter::with_capacity(CHUNK, file),
+            position: 0,
+        }
+    }
+}
+
+impl Write for Output {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let len = self.writer.write(data)?;
+        self.position += len as u64;
+        Ok(len)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
+}
+
+impl Seek for Output {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        if !matches!(to, SeekFrom::Current(0)) && to != SeekFrom::Start(self.position) {
+            self.position = self.writer.seek(to)?;
+        }
+        Ok(self.position)
+    }
+}
+
 /// Flush, and cut off what an item that could not be completed may have left behind the end.
-fn close(writer: BufWriter<File>) -> io::Result<()> {
-    let mut file = writer.into_inner().map_err(|e| e.into_error())?;
+fn close(output: Output) -> io::Result<()> {
+    let mut file = output.writer.into_inner().map_err(|e| e.into_error())?;
     let end = file.stream_position()?;
     file.set_len(end)
 }
@@ -274,17 +310,16 @@ fn scan(job: &Job, sources: &[PathBuf], temporary: Option<&OsStr>) -> Vec<Source
 
 struct Writer<'a> {
     job: &'a Job,
-    zip: ZipWriter<BufWriter<File>>,
+    zip: ZipWriter<Output>,
     added: usize,
     /// The larger files in it, by name.
     large: HashMap<String, large::Written>,
 }
 
+/// Leaves a little of a larger processor to other programs, which costs no time that can be measured.
 fn threads(tasks: usize) -> usize {
-    std::thread::available_parallelism()
-        .map_or(4, usize::from)
-        .min(MAX_THREADS)
-        .min(tasks)
+    let all = std::thread::available_parallelism().map_or(4, usize::from);
+    (all - all / 8).min(MAX_THREADS).min(tasks)
 }
 
 /// Why the content of a file did not make it into the archive.
