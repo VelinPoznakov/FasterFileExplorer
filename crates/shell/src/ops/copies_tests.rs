@@ -375,6 +375,10 @@ fn bench_copies() {
             remove: vec![t.file(&format!("{n} copy"), &content)],
         })
         .collect();
+    // As the search has done before. The first time takes long, as virus scanners look at new files then.
+    for file in groups.iter().flat_map(|g| g.keep.iter().chain(&g.remove)) {
+        assert_eq!(fs::read(&file.path).unwrap().len(), content.len());
+    }
     let start = std::time::Instant::now();
     assert_eq!(t.run(groups).0.len(), 4000);
     println!(
