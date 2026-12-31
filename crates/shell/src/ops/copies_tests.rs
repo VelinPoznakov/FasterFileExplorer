@@ -12,6 +12,11 @@ const REFUSED: &str = "The item cannot be moved to the Recycle Bin.";
 const GONE: &str = "It is gone, but it has not arrived in the Recycle Bin.";
 const FOREVER: &str = "It was deleted for good instead of being moved to the Recycle Bin.";
 
+/// The clock of some computers moves on only every 16 ms. The date does not tell apart what happens to a file within that time.
+fn wait_for_clock() {
+    std::thread::sleep(std::time::Duration::from_millis(40));
+}
+
 /// What the engine calls instead of recycling. Items get into trouble that is named at the beginning of their names.
 pub(super) fn recycle(shared: &Shared, paths: &[PathBuf], bin: &Path) {
     static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -90,15 +95,20 @@ impl Test {
     }
     fn file(&self, name: &str, content: &[u8]) -> Compared {
         let path = self.dir.join(name);
+        if path.exists() {
+            wait_for_clock();
+        }
         fs::write(&path, content).unwrap();
         compared(&path)
     }
     /// "kept" and these, all equal.
     fn group(&self, names: &[&str]) -> EqualFiles {
-        EqualFiles {
+        let group = EqualFiles {
             keep: vec![self.file("kept", b"content")],
             remove: names.iter().map(|n| self.file(n, b"content")).collect(),
-        }
+        };
+        wait_for_clock();
+        group
     }
     fn has(&self, name: &str) -> bool {
         self.dir.join(name).exists()
@@ -381,8 +391,7 @@ fn a_change_during_a_pause_is_noticed() {
 fn the_one_that_stays_is_looked_at_again_as_well() {
     let t = Test::new();
     let [a, b, kept] = ["a", "b", "kept"].map(|n| t.file(n, b"content"));
-    // The clock of some computers moves on only every 16 ms. Nobody can tell apart what happens to a file within that time.
-    std::thread::sleep(std::time::Duration::from_millis(50));
+    wait_for_clock();
     let expected = copies::Expected::default();
     assert_eq!(expected.allows(Some(&b.path)), Ok(()));
     expected.set(&[(&a, &kept)]);

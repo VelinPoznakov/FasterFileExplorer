@@ -23,6 +23,8 @@ impl Fixture {
         let root = tmp.path().join("root");
         fs::create_dir(&root).unwrap();
         let store = Self::store(&tmp.path().join("index"), &root);
+        // With the rights of an administrator, as on GitHub, it would not be made.
+        fs::create_dir(&store.dir).unwrap();
         choose(&store.dir, None, std::slice::from_ref(&root));
         Self {
             _tmp: tmp,
