@@ -622,6 +622,67 @@ tr: Вече има елемент с това име
 en: What takes up the space
 tr: Какво заема място
 
+en: Which drive do you want to look at?
+tr: Кой диск искате да разгледате?
+
+en: Choose a drive
+tr: Избор на диск
+
+en: Adding up sizes...
+tr: Събиране на размерите...
+
+en: Found so far: {found}
+tr: Намерено досега: {found}
+
+en: {size} in {items}
+tr: {size} в {items}
+
+en: {size} of it is only in the cloud
+tr: {size} от това са само в облака
+
+en: {name}: {size}, {share} of {folder}
+tr: {name}: {size}, {share} от {folder}
+
+en1: {n} other file
+en: {n} other files
+tr1: {n} друг файл
+tr: {n} други файла
+
+en1: {n} small item
+en: {n} small items
+tr1: {n} малък елемент
+tr: {n} малки елемента
+
+en: Largest files and folders
+tr: Най-големи файлове и папки
+
+en: Map of the sizes. The list has the same contents.
+tr: Карта на размерите. Списъкът има същото съдържание.
+
+en: Nothing here takes up space.
+tr: Нищо тук не заема място.
+
+en: The folder could not be read.
+tr: Папката не можа да бъде прочетена.
+
+en: This folder could not be read.
+tr: Тази папка не можа да бъде прочетена.
+
+en: Look inside
+tr: Поглед вътре
+
+en: Look inside {folder}
+tr: Поглед вътре в {folder}
+
+en: Show in the file list
+tr: Показване в списъка
+
+en: Program code
+tr: Програмен код
+
+en: Other files
+tr: Други файлове
+
 en: Find duplicate files
 tr: Намиране на еднакви файлове
 

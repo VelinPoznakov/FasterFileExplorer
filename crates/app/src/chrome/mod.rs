@@ -662,6 +662,7 @@ pub fn handle(ctx: &egui::Context, app: &mut App, action: Action) {
             undo,
         } => {
             app.chrome.refresh_places = true;
+            app.chrome.dialogs.op_finished(&outcome);
             toasts::op_finished(app, &label, &outcome, was_undo, undo);
             ctx.request_repaint();
         }

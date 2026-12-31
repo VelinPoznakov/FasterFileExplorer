@@ -8,6 +8,7 @@ pub mod preview;
 pub mod search;
 pub mod size;
 mod text;
+pub mod usage;
 pub mod watch;
 
 mod content;

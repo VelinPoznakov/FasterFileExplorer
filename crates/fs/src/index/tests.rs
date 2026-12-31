@@ -120,6 +120,40 @@ fn unchanged_folders_come_from_the_index() {
     );
 }
 
+#[test]
+fn a_tree_of_sizes_is_the_same_with_and_without_the_index() {
+    use crate::usage::{Item, Progress, ROOT, scan, scan_in};
+    let f = Fixture::new();
+    f.write("a/one.txt", "1");
+    f.write("a/b/two.txt", "22");
+    f.write("c/Три.txt", "333");
+    junction(&f.root.join("c/loop"), &f.root);
+    f.build(false);
+    f.write("a/b/new.txt", "4444");
+    let cancel = CancelToken::new();
+    let mut from_index = 0;
+    let known = |roots: &[PathBuf]| {
+        let (known, places) = Known::below_with(&f.store, roots, true);
+        from_index = f.walk(&known, places[0]).1;
+        (known, places)
+    };
+    let with = scan_in(known, &f.root, &Progress::default(), &cancel).unwrap();
+    assert_eq!(from_index, 3, "all but the changed folder");
+    let without = scan(&f.root, &Progress::default(), &cancel).unwrap();
+    assert_eq!(with.total(ROOT), without.total(ROOT));
+    assert_eq!(with.total(ROOT).bytes, 10);
+    for name in ["a", "a/b", "a/b/new.txt", "c/Три.txt"] {
+        let path = f.root.join(name);
+        let item = with.find(&path).unwrap();
+        assert_eq!(with.path(item), Some(path.clone()));
+        assert_eq!(
+            with.bytes(item),
+            without.bytes(without.find(&path).unwrap())
+        );
+        assert_eq!(matches!(item, Item::File { .. }), path.is_file());
+    }
+}
+
 /// NTFS may bring the size of an open file up to date without telling. Here the index is not told at all.
 #[test]
 fn searches_show_what_is_on_the_drive_even_if_the_index_is_wrong() {

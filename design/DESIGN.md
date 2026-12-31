@@ -46,6 +46,8 @@ accent colour is only used if the user turns on "Use the Windows accent colour" 
 - Details columns: Name, Date modified, Kind, Size. Kinds are our own friendly names ("Spreadsheet", "Zip archive").
 - Grid views: icon on a 12-radius tile that fills with `selected` when selected; name below, two lines at most.
 - Home and This PC: cards with radius 14, `field` fill, no border.
+- "What takes up the space": blocks in one colour for each kind of file (`Theme::block`, always with `text` on it), folders as
+  frames of `field` and two shades of it. Radius 4, gaps of 1. The colours mean nothing that names and sizes do not say as well.
 - Empty folder, no results, errors: large faint icon, one sentence, one button.
 
 ## Motion
