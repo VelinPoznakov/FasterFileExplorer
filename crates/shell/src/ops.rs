@@ -23,11 +23,11 @@ mod removing;
 mod safety_tests;
 mod same;
 mod sink;
+#[cfg(test)]
+mod speed_tests;
 mod sync;
 #[cfg(test)]
 mod sync_tests;
-#[cfg(test)]
-mod speed_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
