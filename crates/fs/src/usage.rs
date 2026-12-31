@@ -14,7 +14,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// This many files of a folder are always kept one by one,
-const FEW: usize = 16;
+const FEW: usize = 64;
 /// up to this many if they are large. Of the others only number and total are known.
 const MANY: usize = 256;
 const LARGE: u64 = 1 << 20;

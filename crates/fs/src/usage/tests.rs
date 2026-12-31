@@ -167,7 +167,7 @@ fn only_the_largest_files_are_kept_one_by_one() {
 fn large_files_are_kept_beyond_the_first_few() {
     let mut kept = Kept::default();
     let mut all = Vec::new();
-    for i in 0..5000u64 {
+    for i in 0..10_000u64 {
         // Every hundredth is large.
         let size = if i % 100 == 0 { LARGE + i } else { i };
         all.push(size);
@@ -175,9 +175,9 @@ fn large_files_are_kept_beyond_the_first_few() {
     }
     kept.sort_out();
     let sizes: Vec<u64> = kept.files.iter().map(|f| f.0).collect();
-    let expected: Vec<u64> = (0..50).rev().map(|i| LARGE + i * 100).collect();
+    let expected: Vec<u64> = (0..100).rev().map(|i| LARGE + i * 100).collect();
     assert_eq!(sizes, expected);
-    assert_eq!(kept.others, 4950);
+    assert_eq!(kept.others, 9900);
     let sum: u64 = all.iter().sum();
     assert_eq!(kept.others_bytes + sizes.iter().sum::<u64>(), sum);
 }
