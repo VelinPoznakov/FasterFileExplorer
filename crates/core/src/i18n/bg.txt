@@ -65,6 +65,9 @@ tr: Изпразване на кошчето
 en: Ask before moving items to the Recycle Bin
 tr: Питане преди преместване в кошчето
 
+en: Compare every copy with the original (takes longer)
+tr: Сравняване на всяко копие с оригинала (отнема повече време)
+
 # ---- Lists that are still being read ----
 
 en: The list is still growing. Items that turn up later are not included.
@@ -2630,6 +2633,18 @@ tr: Само Finder може да изпразни кошчето. Отворе�
 
 msg: Names that begin with a dot are always hidden. Rename the item to show it.
 tr: Имената, които започват с точка, са винаги скрити. Преименувайте елемента, за да се вижда.
+
+msg: The copy was not the same as the original, so it was removed. Try again, and check the drive if this happens more than once.
+tr: Копието не беше същото като оригинала, затова беше премахнато. Опитайте отново и проверете устройството, ако това се повтори.
+
+msg: The copy is not the same as the original and could not be removed. Do not use it.
+tr: Копието не е същото като оригинала и не можа да бъде премахнато. Не го използвайте.
+
+msg: The copy could not be compared with the original.
+tr: Копието не можа да бъде сравнено с оригинала.
+
+msg: The file was changed while it was copied, so the copy could not be compared with it.
+tr: Файлът беше променен, докато се копираше, затова копието не можа да бъде сравнено с него.
 
 # ---- macOS, where some things are not possible yet ----
 

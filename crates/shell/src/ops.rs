@@ -4,6 +4,8 @@
 //! administrator rights.
 #[cfg(test)]
 mod change_tests;
+#[cfg(test)]
+mod check_tests;
 mod clock;
 mod copying;
 mod crew;
@@ -53,6 +55,7 @@ use std::ffi::{OsStr, OsString};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 use windows::Win32::System::Com::{
     CLSCTX_ALL, CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile,
@@ -81,6 +84,14 @@ pub fn start(req: OpRequest, hwnd: isize, wake: Wake) -> OpHandle {
     start_engine(req, hwnd, wake, false)
 }
 
+static CHECK: AtomicBool = AtomicBool::new(false);
+
+/// Whether operations started from now on read every copy of a file back from its drive and compare it with the original.
+/// Not those that Windows itself has to do because they need administrator rights.
+pub fn check_copies(on: bool) {
+    CHECK.store(on, Ordering::Relaxed);
+}
+
 /// `other_volume`: treat every move as one to another volume (for tests).
 fn start_engine(req: OpRequest, hwnd: isize, wake: Wake, other_volume: bool) -> OpHandle {
     let progress = Arc::new(Mutex::new(OpProgress::default()));
@@ -98,7 +109,9 @@ fn start_engine(req: OpRequest, hwnd: isize, wake: Wake, other_volume: bool) -> 
         .name("fx-op".into())
         .spawn(move || {
             let _ = tx.send(outcome_of(&shared, || {
-                Engine::new(shared.clone(), hwnd, other_volume).run(req);
+                let mut engine = Engine::new(shared.clone(), hwnd, other_volume);
+                engine.check = CHECK.load(Ordering::Relaxed);
+                engine.run(req);
             }));
             wake();
         });
@@ -136,6 +149,8 @@ struct Engine {
     no_streams: bool,
     /// Treat the destination as a file system of which nobody knows in which order it writes (for tests).
     no_order: bool,
+    /// Compare every copy with its original.
+    check: bool,
     guard: OnceCell<Guard>,
     items: RefCell<Items>,
     /// Only entered when Windows' engine is needed. Last, because COM objects must be gone before it is left.
@@ -184,6 +199,7 @@ impl Engine {
             other_volume,
             no_streams: false,
             no_order: false,
+            check: false,
             guard: OnceCell::new(),
             items: RefCell::default(),
             com: OnceCell::new(),

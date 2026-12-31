@@ -4,12 +4,12 @@
 //! What it never does: overwrite anything the user has not agreed to, or that has changed since they did; follow a path
 //! that has come to lead elsewhere; leave a large half-written file under its final name; or delete an original that is
 //! not safely at its new place.
-use super::crew::Crew;
+use super::crew::{Crew, READ_AT_ONCE};
 use super::disk::{self, Trouble, Volume};
 use super::held::{self, Entry, Facts, Holds, Id, Lent, Pinned, Temporary, Unfinished};
 use super::large;
 use super::names::{NameSet, copy_name, free_name, taken_in};
-use super::same;
+use super::same::{self, Side};
 use super::sink::Shared;
 use super::{Engine, How, Leftover, NOT_FOUND, Shown, real};
 use crate::util::{literal, plain, pump_pending};
@@ -31,6 +31,9 @@ use windows::Win32::Storage::FileSystem::{
 
 /// From this size on a file counts as big: at most two of them are copied at the same time.
 const BIG: u64 = 8 << 20;
+/// The same for drives that work at many places at once. Such a file is copied by several threads already. (30 videos of
+/// 20 MB: 0.14 s instead of 0.20 with two at a time.)
+const BIG_FAST: u64 = large::WORTH;
 /// The same for drives that are to write one larger file at a time (`Volume::one_by_one`). On a USB stick files below that
 /// were faster two at a time, pictures of some megabytes one by one.
 const BIG_ALONE: u64 = 1 << 20;
@@ -156,6 +159,8 @@ pub struct Copying<'a> {
     taken: Taken,
     /// Delete the originals afterwards.
     moving: bool,
+    /// Compare each copy with its original.
+    check: bool,
     volume: Volume,
     threads: usize,
     roots: Vec<Root>,
@@ -194,6 +199,7 @@ impl<'a> Copying<'a> {
             },
             taken,
             moving,
+            check: engine.check,
             threads: volume.threads,
             volume,
             roots: Vec::new(),
@@ -219,6 +225,7 @@ impl<'a> Copying<'a> {
     // --- Reading the trees ---
 
     fn scan(&mut self, items: Vec<Item>, dest_id: Id) -> Vec<Collision> {
+        let crew = Crew::new(self.shared, 0, true);
         let mut collisions = Vec::new();
         let mut names = NameSet::default();
         // Once for all the folders the items come from.
@@ -251,6 +258,7 @@ impl<'a> Copying<'a> {
                         }
                     };
                     self.threads = self.threads.min(disk::threads(&from));
+                    self.volume.fast &= disk::is_fast(&from);
                     self.folders.push(Folder {
                         source: from,
                         source_id: id,
@@ -327,48 +335,53 @@ impl<'a> Copying<'a> {
                 shrunk: AtomicBool::new(false),
             });
             collisions.extend(collision);
-            self.walk(first, &mut collisions);
+            self.walk(&crew, first, &mut collisions);
         }
         collisions
     }
 
     /// Reads all folders from index `next` on, including those found on the way.
-    fn walk(&mut self, mut next: usize, collisions: &mut Vec<Collision>) {
+    fn walk(&mut self, crew: &Crew, mut next: usize, collisions: &mut Vec<Collision>) {
         while next < self.folders.len() {
-            let current = next;
-            next += 1;
-            if current.is_multiple_of(64) {
-                pump_pending();
-            }
-            if self.shared.control().is_cancelled() {
-                return;
-            }
-            // Never into links: they may lead out of the tree or in circles.
-            let folder = &self.folders[current];
-            if folder.is_link {
-                continue;
-            }
-            let read = held::pin(&folder.source, Some(&folder.source_id), false)
-                .and_then(|pinned| Ok((pinned.entries(&folder.source)?, pinned)));
-            let (entries, _pinned) = match read {
-                Ok(read) => read,
-                Err(trouble) => {
-                    self.give_up_folder(current, trouble);
-                    continue;
+            pump_pending();
+            let first = next;
+            next = self.folders.len().min(first + READ_AT_ONCE);
+            let results = crew.read(self.threads, next - first, |i| {
+                let folder = &self.folders[first + i];
+                // Never into links: they may lead out of the tree or in circles.
+                if folder.is_link {
+                    return Ok(None);
                 }
-            };
-            if !entries.is_empty() {
-                self.folders[current].modified = None;
-            }
-            let root = self.folders[current].root;
-            if self.folders[current].merge {
-                self.folders[current].names =
-                    held::Listing::names(&self.folders[current].target, entries.len())
-                        .map(Arc::new);
-            }
-            for entry in entries {
-                if let Some((_, Some(collision))) = self.add(current, entry, None, root) {
-                    collisions.push(collision);
+                let pinned = held::pin(&folder.source, Some(&folder.source_id), false)?;
+                let entries = pinned.entries(&folder.source)?;
+                let names = folder
+                    .merge
+                    .then(|| held::Listing::names(&folder.target, entries.len()));
+                Ok(Some((entries, names.flatten(), pinned)))
+            });
+            for (current, result) in (first..next).zip(results) {
+                let (entries, names, _pinned) = match result {
+                    // Cancelled.
+                    None => return,
+                    Some(Ok(Some(read))) => read,
+                    Some(Ok(None)) => continue,
+                    Some(Err(trouble)) => {
+                        self.give_up_folder(current, trouble);
+                        continue;
+                    }
+                };
+                let folder = &mut self.folders[current];
+                if !entries.is_empty() {
+                    folder.modified = None;
+                }
+                if folder.merge {
+                    folder.names = names.map(Arc::new);
+                }
+                let root = folder.root;
+                for entry in entries {
+                    if let Some((_, Some(collision))) = self.add(current, entry, None, root) {
+                        collisions.push(collision);
+                    }
                 }
             }
         }
@@ -709,10 +722,15 @@ impl<'a> Copying<'a> {
             .sum()
     }
 
+    /// What so many bytes count for in the progress: comparing them takes as long as copying.
+    fn effort(&self, bytes: u64) -> u64 {
+        if self.check { 2 * bytes } else { bytes }
+    }
+
     /// Returns what needs more rights than we have.
     fn work(mut self) -> Vec<Leftover> {
         let shared = self.shared;
-        let crew = Crew::new(shared, self.bytes(), true);
+        let crew = Crew::new(shared, self.effort(self.bytes()), true);
         self.make_folders(&crew);
         let mut waiting: Vec<usize> = (0..self.files.len())
             .filter(|&i| self.files[i].fate != Fate::Skip)
@@ -727,11 +745,15 @@ impl<'a> Copying<'a> {
             let failed = Mutex::new(Vec::new());
             let places = self.spread(&mut waiting);
             let alone = self.volume.one_by_one;
-            let queue = Mutex::new(Queue::new(&self.files, &waiting, alone));
-            let big = queue.lock().from;
+            let big = match (alone, self.volume.fast) {
+                (true, _) => BIG_ALONE,
+                (false, true) => BIG_FAST,
+                (false, false) => BIG,
+            };
+            let queue = Mutex::new(Queue::new(&self.files, &waiting, big, alone));
             let board = Board::new(&self, waiting.iter().copied());
             crew.run(
-                self.threads.min(places.max(3)).min(waiting.len()),
+                self.at_once(places, &waiting),
                 || queue.lock().next(),
                 |i| {
                     let file = &self.files[i];
@@ -897,6 +919,19 @@ impl<'a> Copying<'a> {
             .map(|&i| self.place(self.files[i].folder))
             .collect::<HashSet<_>>()
             .len()
+    }
+
+    /// The number of threads for these files, which are in so many folders. Creating files in the same folder means waiting
+    /// for each other, so more than three do not help there, unless the contents take longer than that (200 photos: 0.34 s
+    /// with twelve, 0.45 with three).
+    fn at_once(&self, places: usize, waiting: &[usize]) -> usize {
+        let bytes: u64 = waiting.iter().map(|&i| self.files[i].size).sum();
+        let places = if self.volume.fast && bytes / waiting.len() as u64 >= LARGE {
+            waiting.len()
+        } else {
+            places.max(3)
+        };
+        self.threads.min(places).min(waiting.len())
     }
 
     /// Creates the folders level by level, so that each finds the one it belongs into.
@@ -1088,12 +1123,19 @@ impl<'a> Copying<'a> {
         if file.is_link {
             return Ok(done(self.copy_link(file, &from, &to)?));
         }
+        // A link is copied as what it leads to.
+        let original = if self.check && before.is_link {
+            held::facts(&from, true)?
+        } else {
+            before
+        };
         let shown = file.shown.as_ref().filter(|_| file.fate == Fate::Replace);
         if let Some(shown) = shown {
             held::may_replace(&from, &to, shown)?;
         }
         // A small one as well where nobody could remove it if it stayed incomplete.
-        let is_small = shown.is_none() && before.size < LARGE;
+        // Not if it is to be compared: until then nobody else should come across it.
+        let is_small = shown.is_none() && before.size < LARGE && !self.check;
         let unfinished = if is_small && board.may_clear(file.folder) {
             Unfinished::Removable
         } else {
@@ -1106,14 +1148,26 @@ impl<'a> Copying<'a> {
         };
         if direct {
             self.copy_data(file, &from, &to, crew)?;
-            if self.moving {
-                held::patiently(|| disk::flush(&to)).inspect_err(|_| {
-                    // Created by us just now, and not worth anything if it may be incomplete.
-                    if let Ok(facts) = held::facts(&to, false) {
-                        let _ = held::delete(&to, &facts.id);
+            if self.moving || self.check {
+                let ours = held::facts(&to, false);
+                let is_safe = || {
+                    if self.moving {
+                        held::patiently(|| disk::flush(&to))?;
                     }
+                    self.compare(file, &original, &from, &to, crew)
+                };
+                let problem = is_safe().map_err(|trouble| {
                     crew.take_back(file.size);
+                    // Not worth anything if it may be incomplete, unless somebody else has been at work there already.
+                    let is_removed = ours.is_ok_and(|ours| held::delete_new(&to, &ours).is_ok());
+                    match trouble {
+                        Trouble::Other(text) if text == DIFFERENT && !is_removed => {
+                            Trouble::Other(DIFFERENT_STAYS.into())
+                        }
+                        other => other,
+                    }
                 })?;
+                self.tell(file, problem);
             }
             return Ok(done(false));
         }
@@ -1129,9 +1183,18 @@ impl<'a> Copying<'a> {
                 .map(Some),
             None => self.copy_data(file, &from, &temporary, crew).map(|()| None),
         };
-        let id = copied.inspect_err(|_| {
-            // Normally the system has done this already.
-            let _ = std::fs::remove_file(&temporary);
+        let compared = copied.and_then(|id| {
+            self.compare(file, &original, &from, &temporary, crew)
+                .inspect_err(|_| crew.take_back(file.size))
+                .map(|problem| (id, problem))
+        });
+        let (id, problem) = compared.inspect_err(|_| {
+            // Normally the system has done this already, unless the copy was complete.
+            let removed =
+                held::facts(&temporary, false).and_then(|f| held::delete_new(&temporary, &f));
+            if removed.is_err() {
+                let _ = std::fs::remove_file(&temporary);
+            }
         })?;
         let place = || {
             let temporary = match &id {
@@ -1169,7 +1232,8 @@ impl<'a> Copying<'a> {
             }
             .map(|()| true)
         };
-        let renamed = place().inspect_err(|_| crew.take_back(file.size))?;
+        let renamed = place().inspect_err(|_| crew.take_back(self.effort(file.size)))?;
+        self.tell(file, problem);
         Ok(done(renamed))
     }
 
@@ -1194,7 +1258,74 @@ impl<'a> Copying<'a> {
         copy_by_system(file, from, to, false, crew)
     }
 
-    /// Same with rights to have until the copy is complete. Returns what was created.
+    /// If wanted: reads the copy back from the drive. If that is not possible it is as good as any other, and the user is to
+    /// be told what is returned, except that an original must not go then. `before`: the original before it was copied.
+    fn compare(
+        &self,
+        file: &File,
+        before: &Facts,
+        from: &Path,
+        to: &Path,
+        crew: &Crew,
+    ) -> Result<Option<&'static str>, Trouble> {
+        if !self.check {
+            return Ok(None);
+        }
+        let mut counted = 0;
+        let mut result = self.problem_of(before, from, to, crew, &mut counted);
+        if self.moving
+            && let Ok(Some(problem)) = result
+        {
+            result = Err(Trouble::Other(problem.into()));
+        }
+        if result.is_ok() {
+            // The same for all, whatever has become of the file meanwhile.
+            crew.add(file.size);
+        }
+        crew.take_back(counted);
+        result
+    }
+
+    /// Why nothing can be said about the copy. An error if it is not a good one.
+    fn problem_of(
+        &self,
+        before: &Facts,
+        from: &Path,
+        to: &Path,
+        crew: &Crew,
+        counted: &mut u64,
+    ) -> Result<Option<&'static str>, Trouble> {
+        #[cfg(test)]
+        same::spoil(to, from);
+        match held::patiently(|| disk::forget(to)) {
+            Ok(true) => {}
+            Ok(false) => return Ok(Some(NOT_COMPARED)),
+            Err(e) if e.is_in_use() => return Ok(Some(NOT_COMPARED)),
+            Err(e) => return Err(e),
+        }
+        // Once more if somebody may just have finished writing to the original without leaving a trace.
+        for _ in 0..2 {
+            match same::has_contents_of(to, from, self.volume.streams, crew, counted) {
+                Ok(true) => return Ok(None),
+                Err((_, Trouble::Cancelled)) => return Err(Trouble::Cancelled),
+                Ok(false) | Err((Side::Original, _)) if held::is_in_work(from, before) => {
+                    return Ok(Some(CHANGED_MEANWHILE));
+                }
+                Ok(false) => {}
+                Err((Side::Copy, e)) if e != Trouble::Denied && !e.is_in_use() => return Err(e),
+                Err(_) => return Ok(Some(NOT_COMPARED)),
+            }
+        }
+        Err(Trouble::Other(DIFFERENT.into()))
+    }
+
+    fn tell(&self, file: &File, problem: Option<&str>) {
+        if let Some(problem) = problem {
+            self.shared.error(&self.shown_file(file), problem);
+        }
+    }
+
+    /// Same as `copy_data` with rights to have until the copy is complete. Returns what was created.
     fn copy_lent(
         &self,
         file: &File,
@@ -1330,7 +1461,8 @@ impl<'a> Copying<'a> {
                                 if before.changed != 0 {
                                     crew.expect(file.size);
                                 }
-                                same::has_contents_of(&target, &source, &crew)
+                                same::has_contents_of(&target, &source, true, &crew, &mut 0)
+                                    .map_err(|(_, e)| e)
                             }
                         };
                         held::delete_unchanged(&source, before, sure, is_copied)
@@ -1515,6 +1647,13 @@ impl<'a> Copying<'a> {
     }
 }
 
+const DIFFERENT: &str = "The copy was not the same as the original, so it was removed. Try again, and check the drive if this happens more than once.";
+const DIFFERENT_STAYS: &str =
+    "The copy is not the same as the original and could not be removed. Do not use it.";
+const NOT_COMPARED: &str = "The copy could not be compared with the original.";
+const CHANGED_MEANWHILE: &str =
+    "The file was changed while it was copied, so the copy could not be compared with it.";
+
 struct Made {
     target: PathBuf,
     id: Id,
@@ -1585,21 +1724,17 @@ struct Queue {
     small: Vec<usize>,
     big: Vec<usize>,
     big_active: usize,
-    /// The size from which on a file is big.
-    from: u64,
     /// Big ones after all the others, and one by one.
     alone: bool,
 }
 
 impl Queue {
-    fn new(files: &[File], waiting: &[usize], alone: bool) -> Self {
-        let from = if alone { BIG_ALONE } else { BIG };
+    fn new(files: &[File], waiting: &[usize], from: u64, alone: bool) -> Self {
         let (big, small) = waiting.iter().rev().partition(|&&i| files[i].size >= from);
         Self {
             small,
             big,
             big_active: 0,
-            from,
             alone,
         }
     }
@@ -1608,7 +1743,8 @@ impl Queue {
     fn next(&mut self) -> Option<usize> {
         let limit = match (self.alone, self.small.is_empty()) {
             (false, true) => 2,
-            (false, false) | (true, true) => 1,
+            (false, false) => 1,
+            (true, true) => 1,
             (true, false) => 0,
         };
         if self.big_active < limit
@@ -1706,7 +1842,8 @@ mod tests {
         };
         let files: Vec<File> = sizes.iter().map(file).collect();
         let waiting: Vec<usize> = (0..files.len()).collect();
-        let mut queue = Queue::new(&files, &waiting, alone);
+        let from = if alone { BIG_ALONE } else { BIG };
+        let mut queue = Queue::new(&files, &waiting, from, alone);
         let (mut threads, mut active, mut steps) = (2, Vec::new(), Vec::new());
         loop {
             while active.len() < threads {
@@ -1719,7 +1856,7 @@ mod tests {
                 return steps;
             }
             steps.push(active.clone());
-            if files[active.remove(0)].size >= queue.from {
+            if files[active.remove(0)].size >= from {
                 queue.big_active -= 1;
             }
         }

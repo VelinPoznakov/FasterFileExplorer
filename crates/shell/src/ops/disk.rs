@@ -16,8 +16,8 @@ use windows::Win32::Foundation::{
     ERROR_ELEVATION_REQUIRED, ERROR_ENCRYPTION_FAILED, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND,
     ERROR_HANDLE_DISK_FULL, ERROR_HANDLE_EOF, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER,
     ERROR_LOCK_VIOLATION, ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND, ERROR_PRIVILEGE_NOT_HELD,
-    ERROR_REQUEST_ABORTED, ERROR_SHARING_VIOLATION, FILETIME, HANDLE, HLOCAL, LocalFree,
-    WIN32_ERROR,
+    ERROR_REQUEST_ABORTED, ERROR_SHARING_VIOLATION, FILETIME, GENERIC_READ, HANDLE, HLOCAL,
+    LocalFree, WIN32_ERROR,
 };
 use windows::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW,
@@ -37,11 +37,11 @@ use windows::Win32::Storage::FileSystem::{
     FILE_ADD_FILE, FILE_ATTRIBUTE_NORMAL, FILE_DISPOSITION_FLAG_DELETE,
     FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
     FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_WRITE_ATTRIBUTES, FileDispositionInfo, FileDispositionInfoEx, FindClose, FindFirstFileW,
-    FindFirstStreamW, FindNextFileW, FindNextStreamW, FindStreamInfoStandard, GetDiskFreeSpaceExW,
-    GetDriveTypeW, GetVolumeInformationW, GetVolumePathNameW, MOVE_FILE_FLAGS,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_NO_BUFFERING, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_FLAGS_AND_ATTRIBUTES, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FileDispositionInfo, FileDispositionInfoEx, FindClose,
+    FindFirstFileW, FindFirstStreamW, FindNextFileW, FindNextStreamW, FindStreamInfoStandard,
+    GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeInformationW, GetVolumePathNameW, MOVE_FILE_FLAGS,
     MOVEFILE_REPLACE_EXISTING, MoveFileExW, PCOPYFILE2_PROGRESS_ROUTINE, SetFileAttributesW,
     SetFileInformationByHandle, SetFileTime, WIN32_FIND_DATAW, WIN32_FIND_STREAM_DATA,
 };
@@ -165,6 +165,10 @@ pub fn flush(path: &Path) -> Step {
 
 /// Same, and the file stays open, so that it can be done once more later, whatever may be allowed by then.
 pub fn flush_open(path: &Path) -> std::result::Result<File, Trouble> {
+    Ok(try_flush(path)??)
+}
+
+fn try_flush(path: &Path) -> std::result::Result<std::io::Result<File>, Trouble> {
     let attrs = attributes(path).unwrap_or_default();
     let read_only = attrs & ATTR_READONLY != 0;
     if read_only {
@@ -175,7 +179,31 @@ pub fn flush_open(path: &Path) -> std::result::Result<File, Trouble> {
     if read_only {
         set_attributes(path, attrs)?;
     }
-    Ok(result?)
+    Ok(result)
+}
+
+/// Has the data written, and makes the system drop what it has of the file in memory: whoever reads it next gets what is on
+/// the drive. False if the drive or its rights do not allow that. An error if the data could not be written.
+pub fn forget(path: &Path) -> std::result::Result<bool, Trouble> {
+    const UNKNOWN: [WIN32_ERROR; 3] = [
+        ERROR_INVALID_FUNCTION,
+        ERROR_NOT_SUPPORTED,
+        ERROR_INVALID_PARAMETER,
+    ];
+    let is_unknown =
+        |e: &std::io::Error| UNKNOWN.iter().any(|u| e.raw_os_error() == Some(u.0 as i32));
+    match try_flush(path) {
+        Ok(Err(e)) if is_unknown(&e) => return Ok(false),
+        Ok(Err(e)) => match e.into() {
+            Trouble::Denied => return Ok(false),
+            other => return Err(other),
+        },
+        Err(Trouble::Denied) => return Ok(false),
+        other => drop(other?),
+    }
+    // Opening it past the cache does that, unless another program has it open as well.
+    let _ = open(path, GENERIC_READ.0, FILE_FLAG_NO_BUFFERING.0);
+    Ok(true)
 }
 
 /// Same for a folder and the names in it. Some drives cannot do that, and FAT only claims to have done it.
@@ -772,6 +800,8 @@ pub struct Volume {
     pub max_file: u64,
     /// Number of files to work on at the same time.
     pub threads: usize,
+    /// See `is_fast`.
+    pub fast: bool,
     /// Nothing else should be written at the same time as a larger file.
     pub one_by_one: bool,
     /// Has new names and all other changes of that kind on the disk in the order in which they were made.
@@ -786,6 +816,7 @@ impl Volume {
             streams: true,
             max_file: u64::MAX,
             threads: threads(folder),
+            fast: is_fast(folder),
             one_by_one: one_by_one(folder),
             in_order: false,
         };
@@ -835,9 +866,10 @@ pub fn uses_our_clock(folder: &Path) -> bool {
     }
 }
 
-/// Working on many files at once only helps where reading and writing at several places costs nothing. More than six
-/// threads gained nothing in measurements (small files, NVMe): the virus scanner seems to set the pace then, and other
-/// programs need the processor as well.
+/// Working on many files at once only helps where reading and writing at several places costs nothing. Measured with small
+/// files on NVMe and 16 logical processors: twelve threads instead of six delete in three quarters of the time and copy 5 %
+/// faster, although the virus scanner takes most of the processor then. More than that gained nothing, or took longer.
+/// Other drives, external ones among them, may be slower than they say.
 pub fn threads(path: &Path) -> usize {
     let Some(volume) = root_of(path) else {
         return 2;
@@ -846,7 +878,12 @@ pub fn threads(path: &Path) -> usize {
     if unsafe { GetDriveTypeW(&volume) } != DRIVE_FIXED || seek_penalty(&volume) {
         return 2;
     }
-    std::thread::available_parallelism().map_or(4, |n| (n.get() / 2).clamp(2, 6))
+    let processors = std::thread::available_parallelism().map_or(8, usize::from);
+    if is_fast(path) {
+        (processors * 3 / 4).clamp(2, 12)
+    } else {
+        (processors / 2).clamp(2, 6)
+    }
 }
 
 /// USB sticks and memory cards become much slower when they have to change between a large file and others, and mechanical

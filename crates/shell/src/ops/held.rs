@@ -26,11 +26,12 @@ use windows::Win32::Storage::FileSystem::{
     FILE_CASE_SENSITIVE_INFO, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_ID_EXTD_DIR_INFO,
     FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
-    FILE_RENAME_INFO, FILE_STANDARD_INFO, FILE_WRITE_ATTRIBUTES, FileAttributeTagInfo,
-    FileBasicInfo, FileCaseSensitiveInfo, FileIdExtdDirectoryInfo, FileIdExtdDirectoryRestartInfo,
-    FileIdInfo, FileRenameInfo, FileRenameInfoEx, FileStandardInfo, GETFINALPATHNAMEBYHANDLE_FLAGS,
-    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
-    READ_CONTROL, SetFileInformationByHandle, WRITE_DAC,
+    FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_STANDARD_INFO,
+    FILE_WRITE_ATTRIBUTES, FileAttributeTagInfo, FileBasicInfo, FileCaseSensitiveInfo,
+    FileIdExtdDirectoryInfo, FileIdExtdDirectoryRestartInfo, FileIdInfo, FileRenameInfo,
+    FileRenameInfoEx, FileStandardInfo, GETFINALPATHNAMEBYHANDLE_FLAGS, GetFileInformationByHandle,
+    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, READ_CONTROL,
+    SetFileInformationByHandle, WRITE_DAC,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -607,6 +608,27 @@ pub fn delete(path: &Path, id: &Id) -> Step {
         return Err(Trouble::Other(CHANGED.into()));
     }
     disk::dispose(path, &file)
+}
+
+/// Deletes a file made by us, but not once somebody else has written to it. `new`: as it was when it was complete.
+pub fn delete_new(path: &Path, new: &Facts) -> Step {
+    patiently(|| {
+        if facts(path, false)?.is_still(new) {
+            delete(path, &new.id)
+        } else {
+            Err(Trouble::Other(CHANGED.into()))
+        }
+    })
+}
+
+/// Whether somebody has written to a file since it was like `before`, or may do so at any time.
+pub fn is_in_work(path: &Path, before: &Facts) -> bool {
+    let quiet = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0)
+        .open(path);
+    quiet.is_err_and(|e| is(&e, ERROR_SHARING_VIOLATION))
+        || facts(path, !before.is_link).map_or(true, |now| !now.is_still(before))
 }
 
 /// Deletes the original of a copy, but only as it was when it was copied, and not while anybody is writing to it.
