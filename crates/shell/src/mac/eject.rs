@@ -6,6 +6,9 @@ use objc2_foundation::NSURL;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+/// The system has only this number to say it.
+const IN_USE: isize = -47;
+
 /// WORKER: takes as long as the disk needs to write what is left.
 pub fn eject(root: &Path) -> Result<(), String> {
     let mounted = mount(root).ok_or("This drive is not connected any more.")?;
@@ -16,10 +19,13 @@ pub fn eject(root: &Path) -> Result<(), String> {
     let disk = disk_of(&source(&mounted));
     autoreleasepool(|_| {
         let url = NSURL::from_directory_path(root).ok_or("The name is not valid there.")?;
-        // The reason comes in the language of the user, with the name of the program that uses the drive if it is known.
+        // The other reasons come in the language of the user.
         NSWorkspace::sharedWorkspace()
             .unmountAndEjectDeviceAtURL_error(&url)
-            .map_err(|e| e.localizedDescription().to_string())
+            .map_err(|e| match e.code() {
+                IN_USE => "This drive is still in use. Close the files and programs that use it, then try again.".into(),
+                _ => e.localizedDescription().to_string(),
+            })
     })?;
     if disk.is_some_and(|disk| !is_gone(&disk)) {
         return Err("This drive is closed, but do not unplug it yet: another part of the same device is still in use. Eject that as well.".into());

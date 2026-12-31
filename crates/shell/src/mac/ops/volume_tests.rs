@@ -528,13 +528,32 @@ fn drives_can_be_ejected() {
             std::thread::sleep(std::time::Duration::from_secs(1));
             results.push(eject(&image.mounted));
         }
-        let disks = Command::new("/usr/sbin/diskutil").arg("list").output();
-        let disks = String::from_utf8_lossy(&disks.unwrap().stdout).into_owned();
-        assert_eq!(
-            results.last(),
-            Some(&Ok(())),
-            "{kind}, first {error}, {results:?}, {disks}"
-        );
+        let told = |program: &str, args: &[&str]| {
+            let output = Command::new(program).args(args).output().unwrap();
+            let text = String::from_utf8_lossy(&output.stdout).into_owned();
+            format!("{text}{}", String::from_utf8_lossy(&output.stderr))
+        };
+        if results.last() != Some(&Ok(())) {
+            let start = std::time::Instant::now();
+            let list = || {
+                let all = told("/usr/sbin/diskutil", &["list"]);
+                let at = all
+                    .find("(disk image)")
+                    .map_or(all.len(), |at| at.saturating_sub(11));
+                all[at..].split_whitespace().collect::<Vec<_>>().join(" ")
+            };
+            let mut log = format!("0 s: {}", list());
+            for _ in 0..4 {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                log += &format!(" // {:?}: {}", start.elapsed(), list());
+            }
+            let images = told("/usr/bin/hdiutil", &["info"]);
+            let images: Vec<_> = images
+                .lines()
+                .filter(|l| l.starts_with("/dev/") || l.contains("path"))
+                .collect();
+            panic!("{kind}, first {error}, {results:?}, {log}, {images:?}");
+        }
         assert!(!image.at("a.txt").exists(), "{kind}");
         // Nothing was lost.
         image.attach(&[]);
