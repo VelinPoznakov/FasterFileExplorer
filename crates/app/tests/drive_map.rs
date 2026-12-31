@@ -425,9 +425,18 @@ fn many_items_are_drawn_quickly() {
     press(&mut ui, Key::End);
     assert!(rows(&ui).last().unwrap().starts_with("folder 0: 1 byte"));
     // Nothing happens, nothing is drawn.
-    ui.run_steps(30);
-    let output = ui.output().viewport_output.values().next().unwrap();
-    assert!(output.repaint_delay > Duration::from_millis(400));
+    // (Once the window has seen the folder that was just made, which takes a moment.)
+    let start = Instant::now();
+    loop {
+        ui.run_steps(30);
+        let output = ui.output().viewport_output.values().next().unwrap();
+        if output.repaint_delay > Duration::from_millis(400) {
+            break;
+        }
+        let causes = ui.ctx.repaint_causes();
+        assert!(start.elapsed() < Duration::from_secs(20), "{causes:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let start = Instant::now();
     let count = 50;
     ui.run_steps(count);
