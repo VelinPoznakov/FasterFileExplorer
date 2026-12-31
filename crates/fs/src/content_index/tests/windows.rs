@@ -6,6 +6,9 @@ use ::windows::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_WRITE, FlushViewOfFile, MapViewOfFile, PAGE_READWRITE,
     UnmapViewOfFile,
 };
+use ::windows::Win32::System::Threading::{
+    GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_HIGHEST,
+};
 use ::windows::core::PCWSTR;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
@@ -110,6 +113,52 @@ fn after_a_gap_in_the_list_of_changes() {
         f.build(Trust::Changes);
         assert_eq!(f.find("elephant"), ["a"]);
         assert_eq!(f.ruled_out("elephant"), 1);
+    }
+}
+
+/// Whoever waits is let in soon, and the thread that was hurried is as it was before.
+#[test]
+fn a_thread_is_only_hurried_while_somebody_waits() {
+    // SAFETY: the pseudo handle of the current thread is always valid.
+    let priority = || unsafe { GetThreadPriority(GetCurrentThread()) };
+    let f = Fixture::new();
+    let path = f.write("a", "some words");
+    let _quiet = system::Quiet::new().unwrap();
+    let (quiet, usual) = (priority(), {
+        let _loud = system::Loud::new().unwrap();
+        priority()
+    });
+    assert!(quiet < usual);
+    for is_loud in [false, true] {
+        stamp(&path);
+        let mut held = system::look(&path).unwrap().unwrap();
+        assert_eq!(priority(), usual);
+        held.settle().unwrap();
+        assert!(!held.is_in_the_way());
+        assert_eq!(priority(), quiet);
+        // The alarm may come when the file is just being closed.
+        let loud = is_loud.then(|| system::Loud::new().unwrap());
+        std::thread::scope(|scope| {
+            let other = scope.spawn(|| {
+                let mut alone = OpenOptions::new();
+                alone.read(true).write(true).share_mode(0);
+                alone.open(&path).map(drop)
+            });
+            let start = Instant::now();
+            while priority() != THREAD_PRIORITY_HIGHEST.0 && start.elapsed().as_secs() < 20 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let (hurried, is_noticed) = (priority(), held.is_in_the_way());
+            drop(held);
+            other.join().unwrap().unwrap();
+            assert_eq!(hurried, THREAD_PRIORITY_HIGHEST.0);
+            assert!(is_noticed);
+        });
+        assert_eq!(priority(), if is_loud { usual } else { quiet });
+        drop(loud);
+        assert_eq!(priority(), quiet);
+        let _loud = system::Loud::new().unwrap();
+        assert_eq!(priority(), usual);
     }
 }
 

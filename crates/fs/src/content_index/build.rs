@@ -268,6 +268,10 @@ impl Builder<'_> {
             return Ok(Done::Skipped);
         }
         held.settle()?;
+        if held.is_in_the_way() {
+            close(file, held);
+            return Ok(Done::Skipped);
+        }
         local.grams.clear();
         let (interrupted, damaged) = (Cell::new(false), Cell::new(false));
         let grams = &mut local.grams;

@@ -26,9 +26,10 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{FSCTL_READ_FILE_USN_DATA, FSCTL_REQUEST_FILTER_OPLOCK};
 use windows::Win32::System::Threading::{
-    GetCurrentThreadId, INFINITE, OpenThread, RegisterWaitForSingleObject, SetThreadPriority,
-    THREAD_PRIORITY_HIGHEST, THREAD_SET_INFORMATION, UnregisterWaitEx, WT_EXECUTEINWAITTHREAD,
-    WT_EXECUTEONLYONCE, WaitForSingleObject,
+    GetCurrentThread, GetCurrentThreadId, GetThreadPriority, INFINITE, OpenThread,
+    RegisterWaitForSingleObject, SetThreadPriority, THREAD_PRIORITY, THREAD_PRIORITY_HIGHEST,
+    THREAD_SET_INFORMATION, UnregisterWaitEx, WT_EXECUTEINWAITTHREAD, WT_EXECUTEONLYONCE,
+    WaitForSingleObject,
 };
 
 pub(super) use crate::index::{
@@ -98,12 +99,15 @@ pub(super) struct Held {
     /// The request completes when somebody is waiting. Only `None` while being dropped.
     open: Option<(Arc<Handle>, Request<()>)>,
     alarm: Option<Alarm>,
+    /// The priority of this thread before any alarm.
+    priority: i32,
     /// Until there is an alarm, this is not a thread that yields to all others.
     loud: Option<Loud>,
 }
 
 impl Held {
     /// To be called before anything that takes time. From now on this thread is a quiet one again until somebody waits.
+    /// Whoever has begun to wait just before that is only noticed by asking `is_in_the_way`.
     pub fn settle(&mut self) -> io::Result<()> {
         let (_, request) = self.open.as_ref().ok_or(io::ErrorKind::NotFound)?;
         self.alarm = Some(Alarm::new(request.event())?);
@@ -125,8 +129,8 @@ impl Held {
     }
 }
 
-/// Puts this thread before others at the moment when an event is signalled, until it is `Loud`. On a busy computer a quiet thread does
-/// not get the processor for seconds, and could not even find out that somebody is waiting for it.
+/// Puts this thread before others at the moment when an event is signalled. On a busy computer a quiet thread does not get
+/// the processor for seconds, and could not even find out that somebody is waiting for it.
 struct Alarm {
     wait: HANDLE,
     /// Used by the system until `wait` is over.
@@ -173,7 +177,12 @@ impl Drop for Held {
     fn drop(&mut self) {
         // Between taking back the request and closing the file, others would be refused.
         let _loud = Loud::new();
-        self.alarm = None;
+        if self.alarm.take().is_some() {
+            // It may have gone off when the thread was not a quiet one any more, and would then have changed it for good.
+            // SAFETY: the pseudo handle of the current thread is always valid.
+            let _ =
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(self.priority)) };
+        }
         self.open = None;
     }
 }
@@ -189,6 +198,8 @@ impl Drop for Held {
 /// although it has what is wanted; without the index, it would see the memory of the other program.
 pub(super) fn look(path: &Path) -> io::Result<Option<Held>> {
     let loud = Loud::new();
+    // SAFETY: as in `drop`.
+    let priority = unsafe { GetThreadPriority(GetCurrentThread()) };
     let flags = FILE_FLAG_OVERLAPPED | FILE_FLAG_OPEN_NO_RECALL;
     let file = Arc::new(win::open_existing(path, FILE_READ_ATTRIBUTES.0, flags)?);
     let mut request = Request::new(file.clone(), ())?;
@@ -213,6 +224,7 @@ pub(super) fn look(path: &Path) -> io::Result<Option<Held>> {
             stamp: stamp(&file)?,
             open: Some((file, request)),
             alarm: None,
+            priority,
             loud,
         })),
         Err(e) if is_win32(&e, &[ERROR_OPLOCK_NOT_GRANTED]) => Ok(None),

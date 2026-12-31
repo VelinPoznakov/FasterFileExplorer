@@ -80,13 +80,19 @@ pub(super) fn while_chosen(
 }
 
 /// These folders are to be indexed from now on; the files of all others are deleted. `before`: what this window had until
-/// now. Then only the difference counts, as other windows may have changed the list as well. A folder that is not there at
-/// the moment, such as one on a drive that is not connected, loses its index and gets a new one later.
+/// now. Then only the difference counts, as other windows may have changed the list as well, or switched the index off. A
+/// folder that is not there at the moment, such as one on a drive that is not connected, loses its index and gets a new one
+/// later.
 pub fn choose(dir: &Path, before: Option<&[PathBuf]>, folders: &[PathBuf]) {
     // The files of the user are not to be written with the rights of an administrator, but what is not wanted has to go.
     if system::is_elevated() && !dir.is_dir() {
         return;
     }
+    let file_of = |folder: &Path| system::place(folder).map(|p| super::path(dir, p));
+    // A drive in the network may take long to answer, and nobody is to wait for the list meanwhile.
+    let known = read(dir).ok().flatten().unwrap_or_default();
+    let known = known.into_iter().chain(folders.iter().cloned());
+    let known: Vec<_> = known.map(|f| (file_of(&f), f)).collect();
     let mut turn = None;
     // Somebody may be deleting the folder at this moment.
     for _ in 0..3 {
@@ -97,7 +103,9 @@ pub fn choose(dir: &Path, before: Option<&[PathBuf]>, folders: &[PathBuf]) {
         }
     }
     let list = match (before, read(dir)) {
-        (Some(before), Ok(Some(mut list))) => {
+        (Some(before), list) => {
+            // Without a list, those that this window had before are not wanted any more either.
+            let mut list = list.ok().flatten().unwrap_or_default();
             list.retain(|f| !has(before, f) || has(folders, f));
             let new = folders.iter().filter(|f| !has(before, f));
             for folder in new {
@@ -107,7 +115,7 @@ pub fn choose(dir: &Path, before: Option<&[PathBuf]>, folders: &[PathBuf]) {
             }
             list
         }
-        _ => folders.to_vec(),
+        (None, _) => folders.to_vec(),
     };
     if list.is_empty() {
         drop(turn);
@@ -119,8 +127,11 @@ pub fn choose(dir: &Path, before: Option<&[PathBuf]>, folders: &[PathBuf]) {
     }
     let wanted: Vec<PathBuf> = list
         .iter()
-        .filter_map(|f| system::place(f))
-        .map(|p| super::path(dir, p))
+        .filter_map(|f| match known.iter().find(|(_, k)| k == f) {
+            Some((file, _)) => file.clone(),
+            // Added by another window just now.
+            None => file_of(f),
+        })
         .collect();
     for path in files(dir) {
         if path.extension().is_some_and(|e| e == INDEX) && !wanted.contains(&path) {
@@ -219,6 +230,14 @@ mod tests {
             off.join().unwrap();
         });
         assert!(!dir.exists());
+
+        // For the other window it is still switched on. Taking a folder away or adding one does not bring back the rest.
+        let had = [b.clone(), c.clone()];
+        choose(&dir, Some(&had), std::slice::from_ref(&b));
+        assert!(!dir.exists());
+        choose(&dir, Some(&had), &[b.clone(), c.clone(), a.clone()]);
+        assert_eq!(list(), std::slice::from_ref(&a));
+        forget(&dir);
 
         // What is not ours stays.
         choose(&dir, Some(&[]), std::slice::from_ref(&a));

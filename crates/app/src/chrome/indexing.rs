@@ -52,24 +52,40 @@ fn folders(settings: &Settings) -> &[PathBuf] {
 
 /// `before`: what this window had until now, or nothing at the start of the program.
 fn apply_content(settings: &Settings, before: Option<&Settings>, first: Duration) {
-    /// What was applied last.
-    type Applied = Option<Vec<PathBuf>>;
-    static WANTED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
-    static TURN: Mutex<Applied> = Mutex::new(None);
+    /// What has not been applied yet.
+    struct Wanted {
+        before: Option<Vec<PathBuf>>,
+        is_on: bool,
+        folders: Vec<PathBuf>,
+    }
+    static WANTED: Mutex<Option<Wanted>> = Mutex::new(None);
+    static TURN: Mutex<()> = Mutex::new(());
     let Some(dir) = CONTENT_DIR.get() else { return };
-    *WANTED.lock() = folders(settings).to_vec();
-    let is_on = settings.content_index;
-    let before = before.map(|b| folders(b).to_vec());
+    {
+        let mut wanted = WANTED.lock();
+        let before = match wanted.take() {
+            // Two changes become one.
+            Some(earlier) => earlier.before,
+            None => before.map(|b| folders(b).to_vec()),
+        };
+        *wanted = Some(Wanted {
+            before,
+            is_on: settings.content_index,
+            folders: folders(settings).to_vec(),
+        });
+    }
     let _ = std::thread::Builder::new()
         .name("fx-index-switch".into())
         .spawn(move || {
-            // See `apply`.
-            let mut applied = TURN.lock();
-            let folders = WANTED.lock().clone();
+            // One after the other, in whichever order they get here.
+            let _turn = TURN.lock();
+            let Some(wanted) = WANTED.lock().take() else {
+                return;
+            };
+            let folders = wanted.folders;
             fx_fs::content_index::stop();
-            if is_on {
-                let before = applied.take().or(before);
-                fx_fs::content_index::choose(dir, before.as_deref(), &folders);
+            if wanted.is_on {
+                fx_fs::content_index::choose(dir, wanted.before.as_deref(), &folders);
             } else {
                 // Also what other windows have added.
                 fx_fs::content_index::forget(dir);
@@ -79,9 +95,8 @@ fn apply_content(settings: &Settings, before: Option<&Settings>, first: Duration
                 let ours = dir.parent().map(PathBuf::from);
                 let settings = crate::settings_file().and_then(|f| Some(f.parent()?.into()));
                 let own = ours.into_iter().chain(settings).collect();
-                fx_fs::content_index::start(dir.clone(), folders.clone(), own, first);
+                fx_fs::content_index::start(dir.clone(), folders, own, first);
             }
-            *applied = Some(folders);
         });
 }
 
