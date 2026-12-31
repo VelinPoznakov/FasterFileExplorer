@@ -625,6 +625,191 @@ tr: Намиране на еднакви файлове
 en: Compare folders
 tr: Сравняване на папки
 
+en: Compare
+tr: Сравняване
+
+en: Shows what is different. Nothing is changed before you have seen and confirmed it.
+tr: Показва какви са разликите. Нищо не се променя, преди да сте го видели и потвърдили.
+
+en: Left folder
+tr: Лява папка
+
+en: Right folder
+tr: Дясна папка
+
+en: Open folders for the left side
+tr: Отворени папки за лявата страна
+
+en: Open folders for the right side
+tr: Отворени папки за дясната страна
+
+en: Path of a folder
+tr: Път до папка
+
+en: Swap left and right
+tr: Размяна на лявата и дясната
+
+en: Compare contents
+tr: Сравняване на съдържанието
+
+en: Files of the same size are read completely. That takes longer, but finds what the date does not show.
+tr: Файловете с еднакъв размер се прочитат изцяло. Това отнема повече време, но открива разлики, които датата не показва.
+
+en: Choose both folders first.
+tr: Първо изберете и двете папки.
+
+en: Both are the same folder. Choose two different ones.
+tr: Това е една и съща папка. Изберете две различни.
+
+en: One of these folders is inside the other one. They cannot be compared.
+tr: Едната от тези папки е вътре в другата. Те не могат да се сравнят.
+
+en: The folders could not be compared.
+tr: Папките не можаха да бъдат сравнени.
+
+en: Comparing...
+tr: Сравняване...
+
+en1: {n} item read
+en: {n} items read
+tr1: Прочетен {n} елемент
+tr: Прочетени {n} елемента
+
+en: Contents: {done} of {total}
+tr: Съдържание: {done} от {total}
+
+en: Left:
+tr: Ляво:
+
+en: Right:
+tr: Дясно:
+
+en: Only on the left
+tr: Само отляво
+
+en: Only on the right
+tr: Само отдясно
+
+en: Different
+tr: Различни
+
+en: The same
+tr: Еднакви
+
+en: Not compared
+tr: Несравнени
+
+en: Newer on the left
+tr: По-нов отляво
+
+en: Newer on the right
+tr: По-нов отдясно
+
+en: A file and a folder
+tr: Файл и папка
+
+en: Link, not followed
+tr: Връзка, не се следва
+
+en: Could not be read
+tr: Не можа да се прочете
+
+en: Names too similar
+tr: Твърде сходни имена
+
+en: Something in this folder could not be compared.
+tr: Нещо в тази папка не можа да бъде сравнено.
+
+en: Both folders are empty.
+tr: И двете папки са празни.
+
+en: There are no differences.
+tr: Няма разлики.
+
+en: Nothing to show. Switch on one of the kinds above.
+tr: Няма какво да се покаже. Включете някой от видовете по-горе.
+
+en: {chosen} of {total} ticked. Only ticked rows that are shown are copied.
+tr: Отметнати са {chosen} от {total}. Копират се само отметнатите редове, които се виждат в списъка.
+
+en: Copy to the right
+tr: Копиране надясно
+
+en: Copy to the left
+tr: Копиране наляво
+
+en: Other folders
+tr: Други папки
+
+en: Copy from "{from}" to "{to}"
+tr: Копиране от „{from}“ в „{to}“
+
+en: Only "{folder}" is changed.
+tr: Променя се само „{folder}“.
+
+en1: Also replace {n} newer file with the older one
+en: Also replace {n} newer files with the older ones
+tr1: Замяна и на {n} по-нов файл с по-стария
+tr: Замяна и на {n} по-нови файла с по-старите
+
+en: Also move to the Recycle Bin what is only in "{folder}" ({n})
+tr: Преместване в кошчето и на това, което е само в „{folder}“ ({n})
+
+en: What is only in "{folder}" stays, because this drive has no Recycle Bin.
+tr: Това, което е само в „{folder}“, остава, защото това устройство няма кошче.
+
+en: Copy and move to the Recycle Bin
+tr: Копиране и преместване в кошчето
+
+en: Copy and replace
+tr: Копиране и замяна
+
+en: Copy differences to {folder}
+tr: Копиране на разликите в {folder}
+
+en: There is nothing to copy in this direction.
+tr: Няма нищо за копиране в тази посока.
+
+en: Copied:
+tr: Копират се:
+
+en: Replaced:
+tr: Заменят се:
+
+en: Moved to the Recycle Bin:
+tr: Преместват се в кошчето:
+
+en: The old versions of replaced files go to the Recycle Bin.
+tr: Старите версии на заменените файлове отиват в кошчето.
+
+en: This drive has no Recycle Bin. The old versions of replaced files cannot be brought back.
+tr: Това устройство няма кошче. Старите версии на заменените файлове не могат да бъдат върнати.
+
+en: These go to the Recycle Bin
+tr: Това отива в кошчето
+
+en1: {n} item that cannot be compared is left alone.
+en: {n} items that cannot be compared are left alone.
+tr1: {n} елемент, който не може да се сравни, остава непроменен.
+tr: {n} елемента, които не могат да се сравнят, остават непроменени.
+
+en1: {n} folder stays, because something in it could not be compared.
+en: {n} folders stay, because something in them could not be compared.
+tr1: {n} папка остава, защото нещо в нея не можа да бъде сравнено.
+tr: {n} папки остават, защото нещо в тях не можа да бъде сравнено.
+
+en: There may not be enough space: {needed} are needed, {free} are free.
+tr: Мястото може да не стигне: нужни са {needed}, свободни са {free}.
+
+msg: This item has changed since the folders were compared. It was left alone.
+tr: Този елемент се е променил след сравняването на папките. Той е оставен непроменен.
+
+msg: This item is not missing in the other folder any more. It was left alone.
+tr: Този елемент вече не липсва в другата папка. Той е оставен непроменен.
+
+msg: Not everything could be copied. So nothing superfluous was moved to the Recycle Bin.
+tr: Не всичко можа да се копира. Затова нищо излишно не беше преместено в кошчето.
+
 # ---- Buttons ----
 
 en: Cancel

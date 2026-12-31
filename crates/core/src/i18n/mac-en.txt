@@ -76,3 +76,27 @@ tr: macOS could not start another thread.
 
 msg: Windows needs this folder. It cannot be deleted or moved.
 tr: macOS needs this folder. It cannot be deleted or moved.
+
+en: Also move to the Recycle Bin what is only in "{folder}" ({n})
+tr: Also move to the Trash what is only in "{folder}" ({n})
+
+en: What is only in "{folder}" stays, because this drive has no Recycle Bin.
+tr: What is only in "{folder}" stays, because this drive has no Trash.
+
+en: Copy and move to the Recycle Bin
+tr: Copy and move to the Trash
+
+en: Moved to the Recycle Bin:
+tr: Moved to the Trash:
+
+en: The old versions of replaced files go to the Recycle Bin.
+tr: The old versions of replaced files go to the Trash.
+
+en: This drive has no Recycle Bin. The old versions of replaced files cannot be brought back.
+tr: This drive has no Trash. The old versions of replaced files cannot be brought back.
+
+en: These go to the Recycle Bin
+tr: These go to the Trash
+
+msg: Not everything could be copied. So nothing superfluous was moved to the Recycle Bin.
+tr: Not everything could be copied. So nothing superfluous was moved to the Trash.
