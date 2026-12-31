@@ -3,7 +3,7 @@
 //! Every block becomes a piece of a DEFLATE stream that ends with a whole byte, so that the pieces only have to be written
 //! one after the other. A compressor is told what comes before its block, and can refer to it as if it had done that, too.
 use super::{CHANGED, Details, Failure, INTERNAL, Source, Writer, system, threads, unchanged};
-use crate::archive::index::Index;
+use crate::archive::index::{Content, Index};
 use crate::archive::job::Job;
 use crate::archive::output::{fill, message};
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
@@ -406,12 +406,15 @@ pub(super) fn verify(zip: &Path, large: &HashMap<String, Written>) -> Result<(),
     let len = file.metadata().map_err(|e| e.to_string())?.len();
     let wrong = |_| WRONG.to_owned();
     let index = Index::read(file, len, crate::text::oem()).map_err(|_| WRONG)?;
+    let Content::Zip(metadata) = &index.content else {
+        return Err(WRONG.into());
+    };
     let mut found = 0;
     for (at, item) in index.items.iter().enumerate() {
         let Some(expected) = large.get(&item.name) else {
             continue;
         };
-        let entry = index.metadata.entry(at).map_err(wrong)?;
+        let entry = metadata.entry(at).map_err(wrong)?;
         let there = Written {
             method: entry.compression(),
             crc: entry.crc32(),
