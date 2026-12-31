@@ -454,7 +454,12 @@ fn others_are_not_disturbed() {
 #[test]
 fn just_changed_files_are_left_for_later() {
     let f = Fixture::new();
-    f.write("a", "some words");
+    let path = f.write("a", "some words");
+    // Still new when a busy computer takes long to get to it.
+    let file = OpenOptions::new().write(true).open(path).unwrap();
+    file.set_modified(SystemTime::now() + Duration::from_secs(600))
+        .unwrap();
+    drop(file);
     let store = Store::new(f.store.dir.clone(), vec![f.root.clone()]);
     let turn = store.turn().unwrap();
     let folder = &store.folders[0];
