@@ -553,9 +553,6 @@ fn eject_patiently(root: &Path) -> Result<(), String> {
 #[test]
 fn other_volumes_of_the_device_stay_open() {
     let image = Image::new("APFS", 60);
-    let (_t, d) = temp();
-    let second = d.join("second");
-    fs::create_dir(&second).unwrap();
     let mounted = crate::mac::places::mount(&image.mounted).unwrap();
     let source = crate::mac::places::source(&mounted);
     let container = source.rsplit_once('s').unwrap().0;
@@ -566,22 +563,38 @@ fn other_volumes_of_the_device_stay_open() {
             container,
             "APFS",
             "FXTEST2",
-            "-mountpoint",
+            "-nomount",
         ])
-        .arg(&second)
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
-    write(&second.join("b.txt"), "b");
-    let first = eject_patiently(&image.mounted);
+    image.detach();
+    let (_t, d) = temp();
+    let file = image.file();
+    let mut args: Vec<&OsStr> = ["attach", "-nobrowse", "-noautoopen", "-mountroot"]
+        .iter()
+        .map(OsStr::new)
+        .collect();
+    args.extend([d.as_os_str(), file.as_os_str()]);
+    let output = hdiutil(&args);
+    let [first, second] = ["FXTEST", "FXTEST2"].map(|name| d.join(name));
+    let written = fs::write(second.join("b.txt"), "b");
+    let one = eject_patiently(&first);
     let content = fs::read_to_string(second.join("b.txt"));
-    let last = eject_patiently(&second);
+    let both = eject_patiently(&second);
+    let attached = is_attached(&image);
+    // Takes the whole image along, if it is still there.
+    for volume in [&first, &second] {
+        hdiutil(&["detach".as_ref(), volume.as_os_str(), "-force".as_ref()]);
+    }
+    assert!(output.status.success() && written.is_ok(), "{output:?}");
     assert!(
-        first.as_ref().is_err_and(|e| e.contains("do not unplug")),
-        "{first:?}"
+        one.as_ref().is_err_and(|e| e.contains("do not unplug")),
+        "{one:?}"
     );
     assert_eq!(content.unwrap(), "b");
-    assert_eq!(last, Ok(()));
+    assert_eq!(both, Ok(()));
+    assert!(!attached);
 }
 
 /// A volume that hangs in the Trash is not a part of it.
