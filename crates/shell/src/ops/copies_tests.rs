@@ -38,7 +38,8 @@ pub(super) fn recycle(shared: &Shared, paths: &[PathBuf], bin: &Path) {
         if name.starts_with("rewrite") {
             fs::write(path.with_file_name("kept"), "another").unwrap();
         } else if name.starts_with("remove") {
-            fs::remove_file(path.with_file_name("kept")).unwrap();
+            // The engine asks once more about what is left.
+            let _ = fs::remove_file(path.with_file_name("kept"));
         }
         if shared.expected.allows(Some(path)).is_err() || name.starts_with("refused") {
             if name.starts_with("refused") {
