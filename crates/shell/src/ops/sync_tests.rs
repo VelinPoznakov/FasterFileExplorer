@@ -26,6 +26,16 @@ pub(super) fn recycle(shared: &Shared, paths: &[PathBuf], bin: &Path) {
             fs::remove_file(path).unwrap();
             continue;
         }
+        // Windows deletes the oldest item for good when there is no more room.
+        if fs::read_to_string(path).is_ok_and(|text| text == "too much") {
+            let entries = fs::read_dir(bin).unwrap().map(|e| e.unwrap().path());
+            let number = |p: &PathBuf| -> Option<u32> {
+                p.file_name()?.to_str()?.split(' ').next()?.parse().ok()
+            };
+            if let Some(oldest) = entries.min_by_key(number) {
+                fs::remove_file(oldest).unwrap();
+            }
+        }
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
         let physical = bin.join(format!("{number} {name}"));
         fs::rename(path, &physical).unwrap();
@@ -480,6 +490,73 @@ fn undoing_keeps_the_new_file_when_the_old_one_is_gone() {
     let undone = handle.outcome.recv_timeout(PATIENCE).unwrap();
     assert_eq!(undone.errors.len(), 1, "{undone:?}");
     assert_eq!(all(&two.right), ["one=new one", "two=old"]);
+}
+
+/// The new versions go to the Recycle Bin when they are undone, and that drops old versions that are needed later.
+#[test]
+fn undoing_stops_when_the_recycle_bin_drops_old_versions() {
+    let two = Two::new();
+    for n in 0..sync::ROUND_FILES {
+        two.file(&format!("a{n}"), Some("new one"), Some("old"));
+    }
+    two.file("b", Some("too much"), Some("old"));
+    let outcome = two.run(two.plan(TO_RIGHT));
+    assert!(outcome.errors.is_empty(), "{outcome:?}");
+    let handle = begin(invert(&outcome).unwrap(), two.bin.clone());
+    let undone = handle.outcome.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(undone.errors.len(), 1, "{undone:?}");
+    assert!(undone.errors[0].message.contains("nothing more"));
+    // All of the first round is as it was.
+    let new = (0..sync::ROUND_FILES).all(|n| read(two.right.join(format!("a{n}"))) == "new one");
+    assert!(new);
+    assert_eq!(read(two.right.join("b")), "old");
+}
+
+/// The same, but it is the old version of the very file that is dropped.
+#[test]
+fn a_new_version_comes_back_when_the_old_one_is_dropped() {
+    let two = Two::new();
+    two.file("a", Some("too much"), Some("old"));
+    two.file("b", Some("new one"), Some("old"));
+    let outcome = two.run(two.plan(TO_RIGHT));
+    let handle = begin(invert(&outcome).unwrap(), two.bin.clone());
+    let undone = handle.outcome.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(undone.errors.len(), 1, "{undone:?}");
+    assert_eq!(all(&two.right), ["a=too much", "b=old"]);
+}
+
+#[test]
+fn other_spellings_of_a_name_are_the_same_file() {
+    let two = Two::new();
+    two.file("NAME.TXT", Some("new one"), None);
+    two.file("name.txt", None, Some("old"));
+    let outcome = two.run(two.plan(TO_RIGHT));
+    assert!(outcome.errors.is_empty(), "{outcome:?}");
+    assert_eq!(all(&two.right), ["NAME.TXT=new one"]);
+    for entry in fs::read_dir(&two.bin).unwrap() {
+        fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    let handle = begin(invert(&outcome).unwrap(), two.bin.clone());
+    let undone = handle.outcome.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(undone.errors.len(), 1, "{undone:?}");
+    assert_eq!(all(&two.right), ["NAME.TXT=new one"]);
+}
+
+#[test]
+fn a_mark_is_hidden_and_does_not_stay() {
+    let two = Two::new();
+    let mark = sync::Mark::in_folder(&two.left).unwrap();
+    let entry = fs::read_dir(&two.left).unwrap().next().unwrap().unwrap();
+    assert!(fx_core::compare::is_mark(&entry.file_name(), 0));
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        assert_eq!(entry.metadata().unwrap().file_attributes() & 2, 2);
+    }
+    #[cfg(not(windows))]
+    assert!(entry.file_name().to_str().unwrap().starts_with('.'));
+    drop(mark);
+    assert!(all(&two.left).is_empty());
 }
 
 fn link(at: &Path, target: &Path) {

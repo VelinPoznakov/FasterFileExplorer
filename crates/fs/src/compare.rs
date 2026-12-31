@@ -6,7 +6,7 @@ use crate::list::{self, RawEntry};
 use crate::read;
 use crate::walk::{self, Visitor};
 use fx_core::compare::{
-    Clock, Comparison, Found, Item, Kind, Side, State, TOP, Tree, Why, is_part, pair,
+    Clock, Comparison, Found, Item, Kind, Side, State, TOP, Tree, Why, is_mark, is_part, pair,
 };
 use fx_core::location::is_same_or_inside;
 use fx_core::{CancelToken, Entry};
@@ -70,8 +70,9 @@ pub fn compare(
     };
     let (left_root, left_real) = read(Side::Left, left)?;
     let (right_root, right_real) = read(Side::Right, right)?;
+    let tells = identities_tell(&left_real, &right_real);
     let is_in = |inner: &Path, outer: &Path| {
-        is_same_or_inside(inner, outer) || is_known_to_be_in(inner, outer)
+        is_same_or_inside(inner, outer) || (tells && is_known_to_be_in(inner, outer))
     };
     match (
         is_in(&left_real, &right_real),
@@ -114,6 +115,35 @@ pub fn compare(
         return Err(Refusal::Cancelled);
     }
     Ok(Comparison::new(left.to_owned(), right.to_owned(), tree))
+}
+
+/// The copy of a whole drive has the same numbers as the drive itself. Two folders on drives of this computer have their
+/// real paths to tell them apart; it is only on the way over the network that these say nothing.
+#[cfg(windows)]
+fn identities_tell(left: &Path, right: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    use windows::Win32::System::WindowsProgramming::DRIVE_REMOTE;
+    use windows::core::HSTRING;
+    let is_remote = |path: &Path| match path.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::UNC(..) | Prefix::VerbatimUNC(..) => true,
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+                let root = HSTRING::from(format!("{}:\\", char::from(letter)));
+                // SAFETY: valid string.
+                unsafe { GetDriveTypeW(&root) == DRIVE_REMOTE }
+            }
+            _ => false,
+        },
+        _ => false,
+    };
+    is_remote(left) || is_remote(right)
+}
+
+/// Every volume that is there has a number of its own.
+#[cfg(not(windows))]
+fn identities_tell(_: &Path, _: &Path) -> bool {
+    true
 }
 
 /// The same folder can have paths that have nothing in common, for example that of a share of this computer.
@@ -208,6 +238,9 @@ impl Reader<'_> {
                         continue;
                     }
                     let found = found(&raw);
+                    if found.kind == Kind::File && is_mark(&name, found.size) {
+                        continue;
+                    }
                     if found.kind == Kind::Folder
                         && let Some(at) = self.known.child(*at, &raw)
                     {

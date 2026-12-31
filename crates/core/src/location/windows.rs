@@ -69,7 +69,7 @@ pub(super) fn has_name(path: &Path) -> bool {
 }
 
 /// Components of a path, folded so that equal vectors mean the same path to Windows.
-pub(crate) fn identity(path: &Path) -> Vec<Vec<u8>> {
+pub fn identity(path: &Path) -> Vec<Vec<u8>> {
     let Some(abs) = Absolute::of(path) else {
         return path.components().map(|c| os_key(c.as_os_str())).collect();
     };
