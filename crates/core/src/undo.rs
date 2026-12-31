@@ -134,7 +134,7 @@ impl Destroyed {
 }
 
 /// Components, each closed by a zero byte (which no name can contain).
-fn flat_key(path: &Path) -> Vec<u8> {
+pub(crate) fn flat_key(path: &Path) -> Vec<u8> {
     let mut key = Vec::new();
     for component in identity(path) {
         key.extend(component);

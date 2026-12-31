@@ -13,6 +13,8 @@ use eframe::egui::{
 };
 use fx_core::Location;
 use fx_core::i18n::{msg, tr, trf};
+use fx_core::query::TAG_IN_BULGARIAN;
+use fx_core::text::search_key;
 
 pub fn field_id() -> Id {
     Id::unique("chrome-search-edit")
@@ -61,6 +63,11 @@ const CHIPS: &[(&str, &str, bool)] = &[
         true,
     ),
     ("is:folder", msg("Folders only; also file, hidden"), true),
+    (
+        "tag:red",
+        msg("Everything with this tag, by its colour or name"),
+        true,
+    ),
     ("ext:", msg("By extension, for example ext:pdf,docx"), false),
     ("content:", msg("Files containing this text"), false),
     ("*.txt", msg("Wildcards match the whole name"), false),
@@ -75,10 +82,10 @@ const CHIPS: &[(&str, &str, bool)] = &[
 pub fn has_operators(text: &str) -> bool {
     text.split_whitespace().any(|word| {
         let word = word.trim_start_matches('-');
-        let known = ["ext:", "kind:", "size:", "date:", "content:", "is:"];
-        known.iter().any(|k| {
-            word.get(..k.len())
-                .is_some_and(|w| w.eq_ignore_ascii_case(k))
+        let known = ["ext", "kind", "size", "date", "content", "is", "tag"];
+        word.split_once(':').is_some_and(|(name, _)| {
+            known.iter().any(|k| name.eq_ignore_ascii_case(k))
+                || search_key(name) == TAG_IN_BULGARIAN
         })
     }) || text.contains('"')
         || text

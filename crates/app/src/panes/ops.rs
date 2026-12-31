@@ -275,6 +275,7 @@ fn finish(app: &mut App, op: RunningOp, outcome: OpOutcome) {
     {
         super::transfer::finish_cut(app, cut);
     }
+    app.tags.follow(&outcome.records);
     touch(app, &outcome);
     for pane in app.tabs.iter_mut().flat_map(|t| &mut t.panes) {
         rename::settle(pane);

@@ -101,6 +101,46 @@ pub(crate) fn search_in(
     }
 }
 
+/// `Query::matches_meta` for an entry with its name as it is on the drive.
+pub fn matches_meta(query: &Query, entry: &Entry) -> bool {
+    #[cfg(target_os = "macos")]
+    if let Some(name) = crate::mac::composed(&entry.name) {
+        return query.matches_meta(&Entry {
+            name: name.into(),
+            ..entry.clone()
+        });
+    }
+    query.matches_meta(entry)
+}
+
+/// The `content` terms of a query, for files that were not found by a search.
+pub struct Contents {
+    needles: Needles,
+    buffers: Buffers,
+}
+
+impl Contents {
+    /// `None` if the query does not ask for any content.
+    pub fn new(query: &Query) -> Option<Self> {
+        let needles = Needles::new(query.content.iter().map(String::as_str));
+        (!needles.is_empty()).then(|| Self {
+            needles,
+            buffers: Buffers::new(),
+        })
+    }
+    /// `file` must have its `parent`. Like a search, this never fetches a file from the cloud.
+    pub fn match_in(&mut self, file: &Entry, cancel: &CancelToken) -> bool {
+        if file.is_dir() || file.is_link() || file.is_cloud_only() {
+            return false;
+        }
+        let path = file.path(Path::new(""));
+        let stop = || cancel.is_cancelled();
+        self.needles
+            .all_in(&path, &mut self.buffers, &stop)
+            .unwrap_or(false)
+    }
+}
+
 /// Equal for different spellings of the same path. Folders are never entered twice, so links need not be resolved.
 fn path_key(path: &Path) -> String {
     name_key(
@@ -233,14 +273,7 @@ impl Searcher<'_> {
     }
 
     fn matches(&self, entry: &Entry) -> bool {
-        #[cfg(target_os = "macos")]
-        if let Some(name) = crate::mac::composed(&entry.name) {
-            return self.query.matches_meta(&Entry {
-                name: name.into(),
-                ..entry.clone()
-            });
-        }
-        self.query.matches_meta(entry)
+        matches_meta(self.query, entry)
     }
 
     fn hit(&self, entry: Entry, hits: &mut Vec<Entry>) {

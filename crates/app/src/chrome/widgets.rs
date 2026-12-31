@@ -93,7 +93,7 @@ pub fn fade(ui: &Ui, id: Id, on: bool) -> f32 {
         .animate_bool_with_time_and_easing(id.with("fade"), on, time, ease)
 }
 
-fn focus_ring(ui: &Ui, t: &Theme, rect: Rect, resp: &Response, radius: CornerRadius) {
+pub fn focus_ring(ui: &Ui, t: &Theme, rect: Rect, resp: &Response, radius: CornerRadius) {
     if resp.has_focus() {
         let ring = Stroke::new(1.5, t.accent_text);
         ui.painter()

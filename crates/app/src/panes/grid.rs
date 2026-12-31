@@ -3,9 +3,10 @@ use super::body::{Frame, ItemState};
 use super::paint::{self, Text};
 use super::rows::Row;
 use super::{View, details, layout};
-use eframe::egui::{Align, Painter, Rect, pos2, vec2};
+use eframe::egui::{Align, Galley, Painter, Rect, pos2, vec2};
 use fx_core::Entry;
 use fx_core::view::{Column, ViewMode};
+use std::sync::Arc;
 
 pub struct Parts {
     pub icon: Rect,
@@ -148,13 +149,14 @@ pub fn paint(
         } else {
             st.ink(&v.theme, v.theme.text)
         };
+        let dots = paint::fitting(row.tags, parts.text.width());
         let (g, some_missing) = row.name(
             p,
             Text {
                 text: name,
                 font: f.name_font(st.strong() && !grid),
                 color,
-                width: parts.text.width(),
+                width: parts.text.width() - paint::dots_width(dots),
                 rows: if grid { 2 } else { 1 },
                 align: if grid { Align::Center } else { Align::Min },
                 mark: f.mark(name, &v.theme),
@@ -166,7 +168,11 @@ pub fn paint(
         } else {
             parts.text
         };
-        paint::text_in(p, area, g, v.theme.text);
+        if dots == 0 {
+            paint::text_in(p, area, g, v.theme.text);
+        } else {
+            paint_with_dots(p, area, g, row, dots, st, v);
+        }
     }
     match f.mode {
         ViewMode::Tiles => {
@@ -224,6 +230,28 @@ pub fn paint(
         paint::check_box(p, c, st.selected, st.strong() && !grid, &v.theme);
     }
     cut_off
+}
+
+/// The dots stand behind the last line of the name; both together keep their place in the middle below a large icon.
+fn paint_with_dots(
+    p: &Painter,
+    area: Rect,
+    name: Arc<Galley>,
+    row: &Row,
+    dots: usize,
+    st: &ItemState,
+    v: &View,
+) {
+    let mut area = area;
+    if name.job.halign == Align::Center {
+        area = area.translate(vec2(-paint::dots_width(dots) / 2.0, 0.0));
+    }
+    let last = name.rows.last().map(|r| r.rect());
+    let painted = paint::text_in(p, area, name.clone(), v.theme.text);
+    let end = last.map_or(painted.right_center(), |line| {
+        line.right_center() + (painted.min - name.rect.min)
+    });
+    paint::dots(p, row.tags, dots, end, st, &v.theme);
 }
 
 #[expect(clippy::too_many_arguments)]

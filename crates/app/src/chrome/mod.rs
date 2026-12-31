@@ -27,6 +27,7 @@ mod palette;
 mod places;
 mod properties;
 mod remember;
+mod saved;
 mod search;
 mod settings_page;
 mod sidebar;
@@ -35,6 +36,7 @@ mod start;
 mod startup;
 mod statusbar;
 mod tabs;
+mod tags;
 pub mod taskbar;
 mod text_view;
 mod theme;
@@ -52,6 +54,8 @@ pub use startup::{
     before_exit, initial_locations, initial_second_panes, initial_selection, initial_tab,
     open_in_new_tab,
 };
+pub use tags::TagStore;
+pub(crate) use tags::pump as pump_tags;
 pub use theme::Theme;
 // Also used by the file panes.
 pub(crate) use fonts::medium;
@@ -295,6 +299,7 @@ pub fn pump(ctx: &egui::Context, app: &mut App) {
     taskbar::pump(app);
     note_location(app);
     save_when_dirty(ctx, app);
+    pump_tags(ctx, app);
     close_request(ctx, app);
     update_title(ctx, app);
 }
@@ -626,13 +631,22 @@ pub fn handle(ctx: &egui::Context, app: &mut App, action: Action) {
             app.chrome.places.refresh_bin(ctx);
             app.chrome.dialogs.open(Dialog::EmptyBin);
         }
-        Action::ContextMenu { pos, background } => app.chrome.menus.open(pos, background),
+        Action::ContextMenu { pos, background } => {
+            let tags = tags::of_selection(app);
+            app.chrome.menus.open(pos, background, tags);
+        }
         Action::NativeMenu {
             pos,
             background,
             extended,
         } => menu::native(ctx, app, pos, background, extended),
         Action::TogglePin(path) => toggle_pin(app, path),
+        Action::SaveSearch => saved::ask(app),
+        Action::RenameSavedSearch(search) => saved::ask_new_name(app, search),
+        Action::RemoveSavedSearch(search) => saved::remove(app, &search),
+        Action::ToggleTag(tag) => tags::toggle(app, tag),
+        Action::RenameTag(tag) => saved::ask_tag_name(app, tag),
+        Action::ForgetTags(gone) => tags::forget(app, gone),
         Action::MapNetworkDrive => {
             let hwnd = app.hwnd;
             app.chrome.fire(ctx, "map-drive", move || {

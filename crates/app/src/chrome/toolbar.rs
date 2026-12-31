@@ -207,6 +207,15 @@ fn blocks(app: &App, c: Can) -> Vec<Block> {
         item(Icon::Undo, tr("Undo"), "Ctrl+Z", undo, Action::Undo),
         item(Icon::Redo, tr("Redo"), "Ctrl+Y", redo, Action::Redo),
     ]));
+    if matches!(app.pane().location(), Location::Search { .. }) {
+        v.push(Block::Text(item(
+            Icon::Search,
+            tr("Save this search"),
+            "",
+            true,
+            Action::SaveSearch,
+        )));
+    }
     if c.extract {
         let label = if c.archive && c.items > 0 {
             tr("Extract selected")

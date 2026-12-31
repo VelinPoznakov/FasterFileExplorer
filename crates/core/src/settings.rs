@@ -1,6 +1,7 @@
 mod shared;
 
 pub use shared::Origin;
+pub(crate) use shared::{parse, read, take_turn};
 
 use crate::Location;
 use crate::location::{same_path, storage_key};
@@ -15,6 +16,10 @@ use std::time::Duration;
 
 const MAX_FOLDER_VIEWS: usize = 2000;
 const MAX_RECENT: usize = 50;
+pub const MAX_SAVED_SEARCHES: usize = 100;
+/// Longer ones are damage, not something anybody has typed.
+const MAX_SEARCH_TEXT: usize = 4000;
+const MAX_SEARCH_NAME: usize = 200;
 pub const ZOOM: std::ops::RangeInclusive<f32> = 0.5..=3.0;
 const COLUMN_WIDTHS: std::ops::RangeInclusive<f32> = 24.0..=4000.0;
 
@@ -81,6 +86,45 @@ pub struct SecondPane {
     pub left: bool,
 }
 
+/// A search under a name of its own, shown in the sidebar.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedSearch {
+    #[serde(default)]
+    pub name: String,
+    /// `None`: all drives.
+    #[serde(default)]
+    pub root: Option<PathBuf>,
+    pub query: String,
+}
+
+impl SavedSearch {
+    /// Looks for the same in the same place, whatever it is called.
+    pub fn is_same(&self, other: &Self) -> bool {
+        let same_root = match (&self.root, &other.root) {
+            (Some(a), Some(b)) => same_path(a, b),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        same_root && self.query == other.query
+    }
+    pub fn location(&self) -> Location {
+        Location::Search {
+            root: self.root.clone(),
+            query: self.query.clone(),
+        }
+    }
+    /// One line, never empty and not endless.
+    fn tidy(&mut self) {
+        let line = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let name = line(&self.name);
+        let name = if name.is_empty() {
+            line(&self.query)
+        } else {
+            name
+        };
+        self.name = name.chars().take(MAX_SEARCH_NAME).collect();
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -117,6 +161,8 @@ pub struct Settings {
     pub pinned: Vec<PathBuf>,
     /// Most recent first, max 50.
     pub recent_folders: Vec<PathBuf>,
+    /// In the order in which they were saved, max `MAX_SAVED_SEARCHES`.
+    pub saved_searches: Vec<SavedSearch>,
     pub last_session: Vec<Location>,
     /// Which of them was in front.
     pub last_tab: usize,
@@ -165,6 +211,7 @@ impl Default for Settings {
             ],
             pinned: Vec::new(),
             recent_folders: Vec::new(),
+            saved_searches: Vec::new(),
             last_session: Vec::new(),
             last_tab: 0,
             second_panes: Vec::new(),
@@ -242,6 +289,19 @@ impl Settings {
         }
         self.recent_folders = recent;
 
+        let mut searches: Vec<SavedSearch> = Vec::new();
+        for mut search in std::mem::take(&mut self.saved_searches) {
+            let usable = !search.query.trim().is_empty() && search.query.len() <= MAX_SEARCH_TEXT;
+            if usable
+                && searches.len() < MAX_SAVED_SEARCHES
+                && !searches.iter().any(|s| s.is_same(&search))
+            {
+                search.tidy();
+                searches.push(search);
+            }
+        }
+        self.saved_searches = searches;
+
         let mut listed = HashSet::new();
         let views = &self.folder_views;
         self.folder_view_order
@@ -300,6 +360,8 @@ impl Settings {
         let mut copy = self.clone();
         copy.pinned.retain(|p| p.to_str().is_some());
         copy.recent_folders.retain(|p| p.to_str().is_some());
+        copy.saved_searches
+            .retain(|s| s.root.as_ref().is_none_or(|r| r.to_str().is_some()));
         copy.last_session
             .retain(|l| serde_json::to_value(l).is_ok());
         copy.second_panes
@@ -338,6 +400,22 @@ impl Settings {
         self.recent_folders.insert(0, folder.to_owned());
         self.recent_folders.truncate(MAX_RECENT);
     }
+
+    /// Adds it at the end, or gives the one that looks for the same the new name. False when there is no room.
+    pub fn save_search(&mut self, mut search: SavedSearch) -> bool {
+        search.tidy();
+        if let Some(known) = self.saved_searches.iter_mut().find(|s| s.is_same(&search)) {
+            known.name = search.name;
+            return true;
+        }
+        let fits = self.saved_searches.len() < MAX_SAVED_SEARCHES
+            && search.query.len() <= MAX_SEARCH_TEXT
+            && !search.query.trim().is_empty();
+        if fits {
+            self.saved_searches.push(search);
+        }
+        fits
+    }
 }
 
 /// The value itself if the field accepts it; otherwise what is left after dropping invalid list or map members.
@@ -367,13 +445,13 @@ fn salvage(field: &str, value: Value) -> Option<Value> {
     accepts(rest.clone()).then_some(rest)
 }
 
-fn with_suffix(file: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn with_suffix(file: &Path, suffix: &str) -> PathBuf {
     let mut name = file.as_os_str().to_owned();
     name.push(suffix);
     name.into()
 }
 
-fn write(file: &Path, json: &[u8]) -> io::Result<()> {
+pub(crate) fn write(file: &Path, json: &[u8]) -> io::Result<()> {
     static COUNTER: AtomicU32 = AtomicU32::new(0);
     let count = COUNTER.fetch_add(1, Ordering::Relaxed);
     let temp = with_suffix(file, &format!(".{}-{count}.tmp", std::process::id()));
@@ -621,6 +699,81 @@ mod tests {
         );
         assert_eq!(s.recent_folders.len(), MAX_RECENT);
         assert_eq!(s.recent_folders[1], Path::new(r"C:\1\a"));
+    }
+
+    #[test]
+    fn settings_of_version_0_4_load_unchanged() {
+        let old = r#"{"theme": "Dark", "use_system_accent": false, "language": "Bulgarian", "auto_update": false,
+            "start_with": "LastSession", "show_hidden": true, "show_system": false, "show_extensions": true,
+            "show_checkboxes": true, "folders_first": true, "single_click_open": false, "compact": true,
+            "confirm_recycle": true, "folder_sizes": true, "search_index": false, "side_pane": "Preview",
+            "sidebar_visible": true, "pinned": ["C:\\a"], "recent_folders": ["C:\\b"],
+            "last_session": ["Home", {"Search": {"root": "C:\\a", "query": "x"}}], "last_tab": 1,
+            "zoom": 1.25, "window": [1.0, 2.0, 800.0, 600.0, true]}"#;
+        let (s, dir) = load_text(old);
+        assert!(s.saved_searches.is_empty());
+        let file = dir.path().join("settings.json");
+        s.save(&file).unwrap();
+        let now: Map<String, Value> =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let old: Map<String, Value> = serde_json::from_str(old).unwrap();
+        for (name, value) in old {
+            assert_eq!(now.get(&name), Some(&value), "{name}");
+        }
+    }
+
+    #[test]
+    fn saved_searches() {
+        let search = |name: &str, root: Option<&str>, query: &str| SavedSearch {
+            name: name.into(),
+            root: root.map(path),
+            query: query.into(),
+        };
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        let mut s = Settings::default();
+        assert!(s.save_search(search("  Big\n files ", Some(r"C:\Ж"), "size:>1gb")));
+        assert!(s.save_search(search("", None, "*.pdf  x")));
+        assert!(
+            s.save_search(search("Huge", Some(r"c:\ж\"), "size:>1gb")),
+            "the same one gets the new name"
+        );
+        assert!(!s.save_search(search("nothing", None, "  ")));
+        let names: Vec<_> = s.saved_searches.iter().map(|s| &*s.name).collect();
+        assert_eq!(names, ["Huge", "*.pdf x"]);
+        s.save(&file).unwrap();
+        assert_eq!(Settings::load(&file).saved_searches, s.saved_searches);
+        for i in 0..200 {
+            s.save_search(search("n", None, &format!("q{i}")));
+        }
+        assert_eq!(s.saved_searches.len(), MAX_SAVED_SEARCHES);
+        assert!(!s.save_search(search("n", None, "one more")));
+        assert!(s.save_search(search("known", None, "q0")));
+    }
+
+    #[test]
+    fn damaged_saved_searches_do_not_harm_the_others() {
+        let many: Vec<Value> = (0..150)
+            .map(|i| serde_json::json!({"name": "n", "query": format!("q{i}")}))
+            .collect();
+        let (s, _dir) = load_text(&serde_json::json!({"saved_searches": many}).to_string());
+        assert_eq!(s.saved_searches.len(), MAX_SAVED_SEARCHES);
+        let long = "x".repeat(MAX_SEARCH_TEXT + 1);
+        let (s, _dir) = load_text(
+            &serde_json::json!({"compact": true, "saved_searches": [
+                {"query": "a"}, 7, {"name": "no query"}, {"name": "b", "query": " "},
+                {"name": "a again", "query": "a"}, {"name": "c", "root": 5, "query": "c"},
+                {"name": "long", "query": long}, {"name": "ok", "root": "C:\\x", "query": "d", "later": 1}
+            ]})
+            .to_string(),
+        );
+        assert!(s.compact);
+        let left: Vec<_> = s
+            .saved_searches
+            .iter()
+            .map(|s| (&*s.name, &*s.query))
+            .collect();
+        assert_eq!(left, [("a", "a"), ("ok", "d")]);
     }
 
     #[test]

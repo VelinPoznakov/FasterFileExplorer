@@ -14,6 +14,7 @@ pub mod query;
 pub mod rename;
 pub mod selection;
 pub mod settings;
+pub mod tags;
 pub mod text;
 pub mod undo;
 pub mod view;
