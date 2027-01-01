@@ -539,9 +539,9 @@ fn is_let_go(kind: &str) -> bool {
         Err(e) if e.contains("has not let go") => false,
         Err(e) => panic!("{kind}: {e}"),
     };
-    // The list of images is another one than that of the devices, and may be a little behind.
+    // The list of images is another one than that of the devices. It was up to 15 seconds behind on a busy computer.
     let start = std::time::Instant::now();
-    while is_let_go && is_attached(&image.file()) && start.elapsed().as_secs() < 20 {
+    while is_let_go && is_attached(&image.file()) && start.elapsed().as_secs() < 90 {
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
     println!(
