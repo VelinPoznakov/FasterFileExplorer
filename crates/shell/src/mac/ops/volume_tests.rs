@@ -512,34 +512,49 @@ fn to_the_trash_and_back() {
 /// Only disk images of our own: nothing that belongs to the person whose Mac this is.
 #[test]
 fn drives_can_be_ejected() {
-    use crate::mac::launch::eject;
     for kind in ["APFS", "ExFAT"] {
-        let image = Image::new(kind, 40);
-        write(&image.at("a.txt"), "a");
-        assert!(is_attached(&image.file()));
-        // Not while somebody uses it, and then nothing happens to it.
-        let open = fs::File::open(image.at("a.txt")).unwrap();
-        let error = eject(&image.mounted).unwrap_err();
-        assert!(error.contains("in use"), "{kind}: {error}");
-        assert_eq!(text(&image.at("a.txt")), "a", "{kind}: {error}");
-        drop(open);
-        match eject_patiently(&image.mounted) {
-            Ok(()) => {}
-            // That is true on a very busy computer.
-            Err(e) if e.contains("has not let go") => {
-                let start = std::time::Instant::now();
-                while is_attached(&image.file()) && start.elapsed().as_secs() < 60 {
-                    std::thread::sleep(std::time::Duration::from_secs(1));
-                }
-            }
-            Err(e) => panic!("{kind}: {e}"),
-        }
-        assert!(!image.at("a.txt").exists(), "{kind}");
+        // The system may keep the device while the computer is very busy, which people are told then. But not every time.
+        assert!((0..3).any(|_| is_let_go(kind)), "{kind}");
+    }
+}
+
+/// Whether the device was let go of. What is said about it has to be true in any case, and nothing may get lost.
+fn is_let_go(kind: &str) -> bool {
+    use crate::mac::launch::eject;
+    let image = Image::new(kind, 40);
+    write(&image.at("a.txt"), "a");
+    assert!(is_attached(&image.file()));
+    // Not while somebody uses it, and then nothing happens to it.
+    let open = fs::File::open(image.at("a.txt")).unwrap();
+    let error = eject(&image.mounted).unwrap_err();
+    assert!(error.contains("in use"), "{kind}: {error}");
+    assert_eq!(text(&image.at("a.txt")), "a", "{kind}: {error}");
+    drop(open);
+    let start = std::time::Instant::now();
+    let result = eject_patiently(&image.mounted);
+    let took = start.elapsed();
+    assert!(!image.at("a.txt").exists(), "{kind}: {result:?}");
+    let is_let_go = match &result {
+        Ok(()) => true,
+        Err(e) if e.contains("has not let go") => false,
+        Err(e) => panic!("{kind}: {e}"),
+    };
+    // The list of images is another one than that of the devices. It was up to 15 seconds behind on a busy computer.
+    let start = std::time::Instant::now();
+    while is_let_go && is_attached(&image.file()) && start.elapsed().as_secs() < 90 {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    println!(
+        "EJECT {kind} {result:?} after {took:?}, list {:?}",
+        start.elapsed()
+    );
+    if is_let_go {
         // The whole device, and nothing was lost.
-        assert!(!is_attached(&image.file()), "{kind}");
+        assert!(!is_attached(&image.file()), "{kind}: still in the list");
         image.attach(&[]);
         assert_eq!(text(&image.at("a.txt")), "a", "{kind}");
     }
+    is_let_go
 }
 
 fn is_attached(file: &Path) -> bool {

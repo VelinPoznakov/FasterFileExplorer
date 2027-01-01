@@ -34,9 +34,11 @@ pub fn eject(root: &Path) -> Result<(), String> {
     eject_all(root)?;
     // With APFS, the system closes the volume and leaves the device alone, even if there is nothing else on it.
     let device = device.as_deref().unwrap_or(&disk);
+    // The disk that the system makes up for APFS may go before the one that can be touched.
+    let is_gone = || is_gone(&disk) && is_gone(device);
     // A busy computer may need several seconds.
     for _ in 0..7 {
-        if is_gone(&disk) {
+        if is_gone() {
             return Ok(());
         }
         if has_others(device, root) {
@@ -44,7 +46,7 @@ pub fn eject(root: &Path) -> Result<(), String> {
         }
         diskutil(&["eject", device]);
     }
-    if is_gone(&disk) {
+    if is_gone() {
         return Ok(());
     }
     Err("This drive is closed, but macOS has not let go of the device yet. Wait a little before you unplug it.".into())
